@@ -17,8 +17,8 @@ jobs:
     timeout-minutes: 60
     env:
       PROJECT_DIR: source/starfield-v36.8-source
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /home/runner/android-sdk
+      ANDROID_SDK_ROOT: /home/runner/android-sdk
 
     steps:
       - name: Checkout repository
@@ -51,17 +51,13 @@ jobs:
           set -Eeuo pipefail
           mkdir -p "$ANDROID_HOME/cmdline-tools"
 
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          CMDLINE_ZIP="/tmp/commandlinetools-linux.zip"
+          curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "$CMDLINE_ZIP"
+          unzip -q "$CMDLINE_ZIP" -d /tmp/cmdline-extract
+          mv /tmp/cmdline-extract/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+          rm -rf "$CMDLINE_ZIP" /tmp/cmdline-extract
 
-          if [ -z "$SDKMANAGER" ]; then
-            CMDLINE_ZIP="/tmp/commandlinetools-linux.zip"
-            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "$CMDLINE_ZIP"
-            unzip -q "$CMDLINE_ZIP" -d /tmp/cmdline-extract
-            mv /tmp/cmdline-extract/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
-            rm -rf "$CMDLINE_ZIP" /tmp/cmdline-extract
-            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          fi
-
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           chmod +x "$SDKMANAGER"
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
