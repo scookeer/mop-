@@ -43,15 +43,19 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK 35 and NDK
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: |
-            cmdline-tools;latest
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
-            ndk;27.0.12077973
+
+      - name: Install Android SDK 35 and NDK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
