@@ -31,7 +31,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. 查找并解压最新源码
+      # 2. 查找并解压最新源码 ZIP
       - name: Pick newest source ZIP and extract
         shell: bash
         run: |
@@ -63,9 +63,9 @@ jobs:
           mkdir -p source
           unzip -q "$ZIP" -d source
 
-          SETTINGS=$(find source -maxdepth 6 -type f \
+          SETTINGS=$(find source -maxdepth 8 -type f \
             \( -name settings.gradle -o -name settings.gradle.kts \) \
-            | head -n 1)
+            -print -quit)
 
           if [ -z "$SETTINGS" ]; then
             echo "::error::Cannot find Gradle settings file."
@@ -75,7 +75,7 @@ jobs:
           PROJECT_DIR=$(dirname "$SETTINGS")
 
           if [ ! -d "$PROJECT_DIR/android-app" ]; then
-            echo "::error::android-app directory not found."
+            echo "::error::android-app directory not found: $PROJECT_DIR"
             exit 1
           fi
 
@@ -98,11 +98,16 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      # 4. 配置 Android SDK
+      # 4. 初始化 Android SDK
+      # 不安装旧版 tools 包
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
 
-      # 5. 安装 Android SDK 和 NDK
+      # 5. 安装 Android SDK、Build Tools 和 NDK
       - name: Install Android SDK and NDK
         shell: bash
         run: |
@@ -110,20 +115,27 @@ jobs:
 
           echo "ANDROID_HOME=$ANDROID_HOME"
 
-          yes | sdkmanager --licenses >/dev/null || true
-
-          sdkmanager \
+          sdkmanager --install \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "ndk;$NDK_VERSION"
+
+          if [ ! -d "$ANDROID_HOME/platforms/android-35" ]; then
+            echo "::error::Android SDK Platform 35 installation failed."
+            exit 1
+          fi
 
           if [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then
             echo "::error::NDK installation failed."
             exit 1
           fi
 
-          echo "Android SDK and NDK ready."
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+          echo "Android SDK and NDK installation completed."
 
       # 6. 配置 Rust
       - name: Setup Rust
@@ -144,28 +156,36 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      # 9. 检查环境
+      # 9. 检查构建环境
       - name: Verify build environment
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set -Eeuo pipefail
 
+          echo "===== Java ====="
           java -version
+
+          echo "===== Rust ====="
           rustc --version
           cargo --version
+
+          echo "===== Gradle ====="
           gradle --version
 
-          echo "NDK version: $NDK_VERSION"
-          echo "Gradle version: $GRADLE_VERSION"
+          echo "===== Android SDK ====="
+          echo "$ANDROID_HOME"
 
-          test -d "$ANDROID_HOME/ndk/$NDK_VERSION"
+          echo "===== NDK ====="
+          echo "$ANDROID_NDK_HOME"
+
+          test -d "$ANDROID_HOME/platforms/android-35"
+          test -d "$ANDROID_NDK_HOME"
           test -f scripts/build_rust_android.sh
-          test -f settings.gradle.kts || test -f settings.gradle
 
-          echo "Environment verification passed."
+          echo "Build environment verification passed."
 
-      # 10. Rust 测试
+      # 10. Rust 单元测试
       - name: Run Rust tests
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
@@ -178,7 +198,7 @@ jobs:
             --lib \
             --tests
 
-      # 11. 编译 Android APK
+      # 11. 编译 Android Debug APK
       - name: Build Android Debug APK
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
@@ -191,7 +211,7 @@ jobs:
             -PndkVersion="$NDK_VERSION" \
             :android-app:assembleDebug
 
-      # 12. 检查 APK
+      # 12. 检查并整理 APK
       - name: Verify APK
         id: apk
         working-directory: ${{ env.PROJECT_DIR }}
@@ -199,14 +219,21 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          APK=$(find android-app/build/outputs/apk/debug \
+          APK_DIR="android-app/build/outputs/apk/debug"
+
+          if [ ! -d "$APK_DIR" ]; then
+            echo "::error::APK output directory not found."
+            exit 1
+          fi
+
+          APK=$(find "$APK_DIR" \
             -maxdepth 1 \
             -type f \
             -name "*.apk" \
-            | head -n 1)
+            -print -quit)
 
           if [ -z "$APK" ]; then
-            echo "::error::APK file not found."
+            echo "::error::APK file was not generated."
             exit 1
           fi
 
@@ -230,7 +257,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # 14. 发布 GitHub Release
+      # 14. 发布到 GitHub Releases
       - name: Publish APK to Releases
         env:
           GH_TOKEN: ${{ github.token }}
@@ -261,8 +288,8 @@ jobs:
           {
             echo "## StarStack APK Build Successful"
             echo ""
-            echo "- Version: $SOURCE_VERSION"
             echo "- Source: $SOURCE_ZIP"
+            echo "- Version: $SOURCE_VERSION"
             echo "- Java: 17"
             echo "- Gradle: $GRADLE_VERSION"
             echo "- NDK: $NDK_VERSION"
