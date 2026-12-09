@@ -1,0 +1,21 @@
+
+name: Export StarStack v66.21
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract source
+        run: |
+          mkdir -p /tmp/starstack
+          unzip -q starfield-v66.21-source.zip -d /tmp/starstack
+          test -n "$(find /tmp/starstack -type f -print -quit)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: starstack-v66.21-unpacked
+          path: /tmp/starstack/
+          retention-days: 3
