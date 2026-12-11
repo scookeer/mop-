@@ -21,8 +21,13 @@ jobs:
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          api-level: 35
-          ndk-version: "27.0.12077973"
+          cmdline-tools-version: "16.0.0"
+          accept-android-sdk-licenses: true
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
+            ndk;27.0.12077973
 
       - name: Install Rust & cargo-ndk
         uses: dtolnay/rust-toolchain@stable
