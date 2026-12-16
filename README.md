@@ -7,7 +7,7 @@ It aligns frames on the stars, averages them to suppress noise, and keeps the
 foreground frozen instead of smeared by the sky's motion — the workflow
 landscape astrophotographers know from desktop tools, done entirely on-device.
 
-当前版本：v67.4.23（versionName `6.11.14-starstack-v67.4.23`）
+当前版本：v67.4.25（versionName `6.11.16-starstack-v67.4.25`）
 
 ## 为什么做这个
 
@@ -29,10 +29,15 @@ landscape astrophotographers know from desktop tools, done entirely on-device.
 
 ## 输入与输出
 
-- **输入**：DNG（无压缩或无损压缩）走完整的线性 RAW 流程；
+- **输入**：DNG（无压缩或无损压缩）与相机原生 RAW 都走完整的线性流程，
+  无需先转 DNG。相机 RAW 由内置 LibRaw 解码，已用索尼、佳能、尼康、
+  富士、OM System、松下、宾得七家样本验收：20 张 Bayer 样本可直接进
+  管线，包括尼康 Z 9 的 HE/HE\*；富士 X-Trans、索尼无损压缩中/小档与
+  ARQ、佳能 mRAW/sRAW 等非 Bayer 数据会明确报错，不会静默降级为预览图。
   JPEG/PNG 同样支持堆栈、去光污染、降噪与轨迹清单，按原图观感输出。
-  相机原生 RAW（CR3/NEF/ARW 等）当前请先转换为 DNG（直读正在开发，见路线图）。
-- **校准帧**：支持暗场 / 偏置 / 平场。暗场与偏置用于在原始拜耳数据上
+  RAW 与 DNG/JPEG 混合帧组暂不支持（全景模式的 RAW 渲染图可与 JPEG 混合）。
+- **校准帧**：支持暗场 / 偏置 / 平场，整组 DNG 或整组相机 RAW 均可，
+  与亮场走同一解码器。暗场与偏置用于在原始拜耳数据上
   检测并修补固定热像素，平场做粗网格增益校正；DNG 自带的镜头暗角
   校正图（GainMap）会自动应用。
 - **输出**：16 位 PNG / TIFF（带 ICC）保留完整线性成果，也可导出 JPEG。
@@ -50,8 +55,10 @@ landscape astrophotographers know from desktop tools, done entirely on-device.
 
 ## 技术构成
 
-- 图像引擎：Rust（`sfengine`，cdylib + rlib + 命令行 `sfcli`），无第三方依赖，
-  经 JNI 与界面通信；主机端可独立运行与测试。
+- 图像引擎：Rust（`sfengine`，cdylib + rlib + 命令行 `sfcli`），
+  经 JNI 与界面通信；主机端可独立运行与测试。相机 RAW 解码使用
+  vendored LibRaw（独立原生库 `libsfraw.so`，CDDL-1.0），
+  Rust 侧为薄 FFI 封装。
 - 界面：Kotlin + Jetpack Compose。
 - 构建需要 JDK 17、Android SDK 35、Android NDK、Gradle 与 Rust
   （`aarch64-linux-android` target）；细节见源码内 `BUILD_README.md`，
@@ -61,18 +68,18 @@ landscape astrophotographers know from desktop tools, done entirely on-device.
 
 这是一个持续迭代中的个人项目，功能面已基本完整，验证面仍在补齐，请如实看待：
 
-- 已在小米 17 真机运行确认（原生库加载成功）；完整功能回归仍在进行。
+- 已在小米 17 真机运行确认（v67.4.22，原生库加载成功）；
+  v67.4.25 的相机 RAW 直读已在主机端用七家 28 张样本验收，
+  真机选图、RAW 堆栈与 HE 内存峰值仍待验证，完整功能回归仍在进行。
 - 地面冻结已用真实地景序列在主机端验证；不同机型的 DNG 版式仍需逐个确认。
-- 尚未实现：相机 RAW 直读（原型已在副本上用七家样本验收，待合入）、
-  JPEG-XL 压缩 DNG、Drizzle、独立镜头畸变校正。
+- 尚未实现：富士 X-Trans、JPEG-XL 压缩 DNG、Drizzle、独立镜头畸变校正。
 - 全景拼接的近景前景可能出现重影（视差所致），地景部分可能错位。
 
 ## 路线图
 
-1. 相机 RAW 直读：基于 LibRaw 的帧源，覆盖索尼、佳能、尼康、富士、
-   松下、OM System、宾得等主流品牌（原型验收完成，合入中）。
+1. v67.4.25 真机回归：相机 RAW 选图与堆栈、HE 内存、校准帧与全景。
 2. 富士 X-Trans 支持。
-3. 真机功能回归与更多机型 DNG 验证。
+3. 更多机型 RAW/DNG 验证。
 
 ## 致谢与署名
 
@@ -86,3 +93,5 @@ landscape astrophotographers know from desktop tools, done entirely on-device.
   鲁棒多档检测、多项式细化配准、链式对齐救援、天空蒙版与冻结地面
   合成、背景梯度拉平、流星最大值融合等适配。
   MIT 许可证全文见应用内置 NOTICE 与 OpenSkyStacker 仓库。
+- 相机 RAW 解码使用 [LibRaw](https://www.libraw.org/)，
+  按 CDDL-1.0 随源码 vendored 并独立成库，许可证见源码内文件。
