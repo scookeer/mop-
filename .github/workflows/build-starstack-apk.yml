@@ -34,11 +34,12 @@ jobs:
           rm -rf source
           mkdir -p source
           unzip -q "$SOURCE_ZIP_PATH" -d source
-          PROJECT_DIR="$(find source -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: Failed to locate extracted project directory." >&2
+          SETTINGS_FILE="$(find source -maxdepth 3 -name 'settings.gradle.kts' | head -n 1)"
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: settings.gradle.kts not found in extracted source." >&2
             exit 1
           fi
+          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
           echo "SOURCE_ZIP=$SOURCE_ZIP" >> "$GITHUB_ENV"
           echo "SOURCE_VERSION=${SOURCE_VERSION:-dev}" >> "$GITHUB_ENV"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
@@ -53,7 +54,7 @@ jobs:
       - name: Set up Android NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "ndk;${{ env.NDK_VERSION }} cmake;3.22.1"
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;${{ env.NDK_VERSION }} cmake;3.22.1"
 
       - name: Export Android SDK/NDK env
         shell: bash
@@ -72,24 +73,6 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
-
-      - name: Build optional skyseg_ncnn native library (arm64-v8a)
-        shell: bash
-        run: |
-          SCRIPT="${PROJECT_DIR}/scripts/build_skyseg_ncnn_android.sh"
-          OUT_JNI="${PROJECT_DIR}/android-app/build/generated/jniLibs/arm64-v8a"
-          mkdir -p "$OUT_JNI"
-          if [ -f "$SCRIPT" ]; then
-            chmod +x "$SCRIPT"
-            if bash "$SCRIPT" "$ANDROID_NDK_HOME" "$OUT_JNI"; then
-              echo "NCNN_STATUS=enabled" >> "$GITHUB_ENV"
-            else
-              echo "::warning::skyseg_ncnn build failed; continuing with DP + Motion + Guided Filter fallback."
-              echo "NCNN_STATUS=fallback" >> "$GITHUB_ENV"
-            fi
-          else
-            echo "NCNN_STATUS=not_present" >> "$GITHUB_ENV"
-          fi
 
       - name: Build debug APK
         working-directory: ${{ env.PROJECT_DIR }}
@@ -129,7 +112,7 @@ jobs:
             Gradle: `${{ env.GRADLE_VERSION }}`
             NDK: `${{ env.NDK_VERSION }}`
             架构: `arm64-v8a`
-            skyseg_ncnn: `${{ env.NCNN_STATUS }}`
+            skyseg_ncnn: `built by Gradle preBuild`
 
       - name: Write build summary
         shell: bash
@@ -143,6 +126,5 @@ jobs:
             echo "- Gradle: $GRADLE_VERSION"
             echo "- NDK: $NDK_VERSION"
             echo "- Architecture: arm64-v8a"
-            echo "- skyseg_ncnn: ${NCNN_STATUS:-unknown}"
             echo "- APK: $OUT_APK"
           } >> "$GITHUB_STEP_SUMMARY"
