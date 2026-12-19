@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 env:
   NDK_VERSION: 27.0.12077973
   GRADLE_VERSION: 8.9
@@ -108,6 +111,25 @@ jobs:
         with:
           name: StarStack-${{ env.SOURCE_VERSION }}-debug
           path: ${{ env.OUT_APK }}
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}-${{ env.SOURCE_VERSION }}
+          name: StarStack ${{ env.SOURCE_VERSION }} Build ${{ github.run_number }}
+          prerelease: true
+          make_latest: "true"
+          files: ${{ env.OUT_APK }}
+          body: |
+            自动化 StarStack Android APK 构建。
+
+            源代码: `${{ env.SOURCE_ZIP }}`
+            版本: `${{ env.SOURCE_VERSION }}`
+            Java: `17`
+            Gradle: `${{ env.GRADLE_VERSION }}`
+            NDK: `${{ env.NDK_VERSION }}`
+            架构: `arm64-v8a`
+            skyseg_ncnn: `${{ env.NCNN_STATUS }}`
 
       - name: Write build summary
         shell: bash
