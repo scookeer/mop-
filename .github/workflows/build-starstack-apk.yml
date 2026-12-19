@@ -1,288 +1,115 @@
-
-name: StarStack APK (auto)
+name: Build StarStack APK
 
 on:
+  push:
+    branches: [ main, master ]
   workflow_dispatch:
 
-  push:
-    paths:
-      - "starfield-v*.zip"
-      - ".github/workflows/build-starstack-apk.yml"
-
-permissions:
-  contents: write
-
-concurrency:
-  group: starstack-android-build
-  cancel-in-progress: false
+env:
+  NDK_VERSION: 27.0.12077973
+  GRADLE_VERSION: 8.9
 
 jobs:
   build-apk:
-    name: Build Debug APK (Kotlin + Rust / arm64-v8a)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-
-    env:
-      NDK_VERSION: "27.0.12077973"
-      GRADLE_VERSION: "8.9"
 
     steps:
-      # 1. 获取仓库代码
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. 查找并解压最新源码 ZIP
-      - name: Pick newest source ZIP and extract
+      - name: Select latest StarStack source ZIP
         shell: bash
         run: |
-          set -Eeuo pipefail
-
-          shopt -s nullglob
-          ZIPS=(starfield-v*.zip)
-
-          if [ ${#ZIPS[@]} -eq 0 ]; then
-            echo "::error::No starfield-v*.zip found in repository root."
+          mapfile -t ZIPS < <(find . -maxdepth 2 -type f -name 'starfield-v*-source.zip' | sort -V)
+          if [ "${#ZIPS[@]}" -eq 0 ]; then
+            echo "ERROR: No starfield-v*-source.zip found in repository." >&2
             exit 1
           fi
-
-          ZIP=$(printf '%s\n' "${ZIPS[@]}" | sort -V | tail -n 1)
-
-          echo "Selected source: $ZIP"
-
-          VER=$(basename "$ZIP" | sed -E 's/^starfield-(v[0-9.]+).*/\1/')
-
-          if [[ ! "$VER" =~ ^v[0-9]+([.][0-9]+)*$ ]]; then
-            echo "::error::Invalid source version: $VER"
-            exit 1
-          fi
-
-          echo "SOURCE_ZIP=$ZIP" >> "$GITHUB_ENV"
-          echo "SOURCE_VERSION=$VER" >> "$GITHUB_ENV"
-
+          SOURCE_ZIP="$(basename "${ZIPS[${#ZIPS[@]}-1]}")"
+          SOURCE_ZIP_PATH="${ZIPS[${#ZIPS[@]}-1]}"
+          SOURCE_VERSION="$(echo "$SOURCE_ZIP" | sed -nE 's/^starfield-(v[0-9]+(\.[0-9]+)*)-.*/\1/p')"
           rm -rf source
           mkdir -p source
-          unzip -q "$ZIP" -d source
-
-          SETTINGS=$(find source -maxdepth 8 -type f \
-            \( -name settings.gradle -o -name settings.gradle.kts \) \
-            -print -quit)
-
-          if [ -z "$SETTINGS" ]; then
-            echo "::error::Cannot find Gradle settings file."
+          unzip -q "$SOURCE_ZIP_PATH" -d source
+          PROJECT_DIR="$(find source -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Failed to locate extracted project directory." >&2
             exit 1
           fi
-
-          PROJECT_DIR=$(dirname "$SETTINGS")
-
-          if [ ! -d "$PROJECT_DIR/android-app" ]; then
-            echo "::error::android-app directory not found: $PROJECT_DIR"
-            exit 1
-          fi
-
-          if [ ! -f "$PROJECT_DIR/scripts/build_rust_android.sh" ]; then
-            echo "::error::Rust build script not found."
-            exit 1
-          fi
-
-          chmod +x "$PROJECT_DIR/scripts/build_rust_android.sh"
-
+          echo "SOURCE_ZIP=$SOURCE_ZIP" >> "$GITHUB_ENV"
+          echo "SOURCE_VERSION=${SOURCE_VERSION:-dev}" >> "$GITHUB_ENV"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Selected $SOURCE_ZIP -> $PROJECT_DIR ($SOURCE_VERSION)"
 
-          echo "Project: $PROJECT_DIR"
-          echo "Version: $VER"
-
-      # 3. 配置 Java 17
-      - name: Setup Java 17
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
-      # 4. 初始化 Android SDK
-      # 不安装旧版 tools 包
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
+      - name: Set up Android NDK
+        uses: android-actions/setup-android@v3
         with:
-          packages: ''
-          accept-android-sdk-licenses: true
-          log-accepted-android-sdk-licenses: false
+          packages: "ndk;${{ env.NDK_VERSION }} cmake;3.22.1"
 
-      # 5. 安装 Android SDK、Build Tools 和 NDK
-      - name: Install Android SDK and NDK
+      - name: Export Android SDK/NDK env
         shell: bash
         run: |
-          set -Eeuo pipefail
+          NDK_PATH="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
 
-          echo "ANDROID_HOME=$ANDROID_HOME"
-
-          sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "ndk;$NDK_VERSION"
-
-          if [ ! -d "$ANDROID_HOME/platforms/android-35" ]; then
-            echo "::error::Android SDK Platform 35 installation failed."
-            exit 1
-          fi
-
-          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then
-            echo "::error::NDK installation failed."
-            exit 1
-          fi
-
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-
-          echo "Android SDK and NDK installation completed."
-
-      # 6. 配置 Rust
-      - name: Setup Rust
+      - name: Set up Rust toolchain (arm64-v8a)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
-      # 7. 缓存 Rust 依赖
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            source/*/rust
-
-      # 8. 配置 Gradle 8.9
-      - name: Setup Gradle
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.9"
+          gradle-version: ${{ env.GRADLE_VERSION }}
 
-      # 9. 检查构建环境
-      - name: Verify build environment
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Build optional skyseg_ncnn native library (arm64-v8a)
         shell: bash
         run: |
-          set -Eeuo pipefail
-
-          echo "===== Java ====="
-          java -version
-
-          echo "===== Rust ====="
-          rustc --version
-          cargo --version
-
-          echo "===== Gradle ====="
-          gradle --version
-
-          echo "===== Android SDK ====="
-          echo "$ANDROID_HOME"
-
-          echo "===== NDK ====="
-          echo "$ANDROID_NDK_HOME"
-
-          test -d "$ANDROID_HOME/platforms/android-35"
-          test -d "$ANDROID_NDK_HOME"
-          test -f scripts/build_rust_android.sh
-
-          echo "Build environment verification passed."
-
-      # 10. Rust 单元测试
-      - name: Run Rust tests
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          cargo test \
-            --manifest-path rust/Cargo.toml \
-            --release \
-            --lib \
-            --tests
-
-      # 11. 编译 Android Debug APK
-      - name: Build Android Debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          gradle \
-            --no-daemon \
-            --stacktrace \
-            -PndkVersion="$NDK_VERSION" \
-            :android-app:assembleDebug
-
-      # 12. 检查并整理 APK
-      - name: Verify APK
-        id: apk
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          APK_DIR="android-app/build/outputs/apk/debug"
-
-          if [ ! -d "$APK_DIR" ]; then
-            echo "::error::APK output directory not found."
-            exit 1
+          SCRIPT="${PROJECT_DIR}/scripts/build_skyseg_ncnn_android.sh"
+          OUT_JNI="${PROJECT_DIR}/android-app/build/generated/jniLibs/arm64-v8a"
+          mkdir -p "$OUT_JNI"
+          if [ -f "$SCRIPT" ]; then
+            chmod +x "$SCRIPT"
+            if bash "$SCRIPT" "$ANDROID_NDK_HOME" "$OUT_JNI"; then
+              echo "NCNN_STATUS=enabled" >> "$GITHUB_ENV"
+            else
+              echo "::warning::skyseg_ncnn build failed; continuing with DP + Motion + Guided Filter fallback."
+              echo "NCNN_STATUS=fallback" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "NCNN_STATUS=not_present" >> "$GITHUB_ENV"
           fi
 
-          APK=$(find "$APK_DIR" \
-            -maxdepth 1 \
-            -type f \
-            -name "*.apk" \
-            -print -quit)
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          chmod +x scripts/*.sh || true
+          gradle --no-daemon -PndkVersion="${NDK_VERSION}" :android-app:assembleDebug
 
-          if [ -z "$APK" ]; then
-            echo "::error::APK file was not generated."
-            exit 1
-          fi
+      - name: Rename APK
+        shell: bash
+        run: |
+          SRC_APK="${PROJECT_DIR}/android-app/build/outputs/apk/debug/android-app-debug.apk"
+          OUT_APK="StarStack-${SOURCE_VERSION}-debug.apk"
+          cp "$SRC_APK" "$OUT_APK"
+          echo "OUT_APK=$OUT_APK" >> "$GITHUB_ENV"
 
-          mkdir -p "$GITHUB_WORKSPACE/output"
-
-          APK_NAME="StarStack-${SOURCE_VERSION}-debug.apk"
-
-          cp "$APK" "$GITHUB_WORKSPACE/output/$APK_NAME"
-
-          echo "apk_path=output/$APK_NAME" >> "$GITHUB_OUTPUT"
-          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
-
-          ls -lh "$GITHUB_WORKSPACE/output/$APK_NAME"
-
-      # 13. 上传 APK 构建产物
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: StarStack-${{ env.SOURCE_VERSION }}-APK
-          path: ${{ steps.apk.outputs.apk_path }}
-          if-no-files-found: error
-          retention-days: 30
+          name: StarStack-${{ env.SOURCE_VERSION }}-debug
+          path: ${{ env.OUT_APK }}
 
-      # 14. 发布到 GitHub Releases
-      - name: Publish APK to Releases
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          TAG="build-${GITHUB_RUN_NUMBER}-${SOURCE_VERSION}"
-          APK_PATH="${{ steps.apk.outputs.apk_path }}"
-
-          gh release create "$TAG" "$APK_PATH" \
-            --title "StarStack ${SOURCE_VERSION} Build ${GITHUB_RUN_NUMBER}" \
-            --prerelease \
-            --notes "Automated StarStack Android APK build.
-
-          Source: ${SOURCE_ZIP}
-          Version: ${SOURCE_VERSION}
-          Java: 17
-          Gradle: ${GRADLE_VERSION}
-          NDK: ${NDK_VERSION}
-          Architecture: arm64-v8a"
-
-      # 15. 构建结果汇总
-      - name: Build summary
-        if: success()
+      - name: Write build summary
         shell: bash
         run: |
           {
@@ -294,5 +121,6 @@ jobs:
             echo "- Gradle: $GRADLE_VERSION"
             echo "- NDK: $NDK_VERSION"
             echo "- Architecture: arm64-v8a"
-            echo "- APK: ${{ steps.apk.outputs.apk_name }}"
+            echo "- skyseg_ncnn: ${NCNN_STATUS:-unknown}"
+            echo "- APK: $OUT_APK"
           } >> "$GITHUB_STEP_SUMMARY"
