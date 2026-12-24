@@ -1,0 +1,230 @@
+package com.muse.starfieldstacker
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 诊断落盘：每次 stack 任务结束后，把 spec、输入帧清单与引擎 result 合并成文本。
+ * 主通道为应用缓存，Pictures/StarField/diag 仅作为尽力而为的副本。
+ */
+object DiagDump {
+    @Volatile private var appCtx: Context? = null
+    @Volatile private var lastText: String? = null
+
+    @JvmStatic
+    fun init(ctx: Context?) {
+        if (ctx != null) appCtx = ctx.applicationContext
+    }
+
+    /** 当前构建的版本头两行；engineCrateVersion 为引擎自报实际值（可空）。 */
+    @JvmStatic
+    fun currentVersionLines(engineCrateVersion: String?): String =
+        VersionHeader.versionLines(
+            BuildConfig.VERSION_NAME,
+            BuildConfig.VERSION_CODE,
+            engineCrateVersion,
+            BuildConfig.ENGINE_CRATE_VERSION
+        )
+
+    /** 给引擎 summary 前置版本头（应用版本/versionCode/crate），供对账。 */
+    @JvmStatic
+    fun withVersionHeader(summary: String, engineCrateVersion: String?): String =
+        VersionHeader.withVersionHeader(
+            summary,
+            BuildConfig.VERSION_NAME,
+            BuildConfig.VERSION_CODE,
+            engineCrateVersion,
+            BuildConfig.ENGINE_CRATE_VERSION
+        )
+
+    @JvmStatic fun lastDiagText(): String? = lastText
+    @JvmStatic fun clearLastDiag() { lastText = null }
+
+    @JvmStatic
+    fun diagCacheFile(): File? {
+        val context = appCtx ?: return null
+        return File(File(context.cacheDir, "diag"), "last-diag.txt")
+    }
+
+    @JvmStatic
+    fun appendNote(note: String?) {
+        try {
+            val line = "\n[备注 ${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())}] $note\n"
+            lastText?.let { lastText = it + line }
+            val file = diagCacheFile()
+            if (file != null && file.exists()) {
+                FileOutputStream(file, true).use { it.write(line.toByteArray(StandardCharsets.UTF_8)) }
+            }
+            CrashLog.append("DIAG 备注: $note")
+        } catch (_: Throwable) {
+        }
+    }
+
+    @JvmStatic
+    fun appendBlock(block: String?) {
+        try {
+            if (block.isNullOrEmpty()) return
+            val addition = "\n===== 应用自检 =====\n$block\n"
+            lastText?.let { lastText = it + addition }
+            val file = diagCacheFile()
+            if (file != null && file.exists()) {
+                FileOutputStream(file, true).use { it.write(addition.toByteArray(StandardCharsets.UTF_8)) }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    @JvmStatic
+    fun readLastDiagFromDisk(): String? {
+        return try {
+            val file = diagCacheFile()
+            if (file == null || !file.exists()) null
+            else String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** errorInfo 为 null 表示成功；resultText 为 null 表示没有 result 文件。 */
+    @JvmStatic
+    fun writeStackDiag(
+        specBody: String?,
+        frames: List<NativeEngine.FrameRef>?,
+        displayNames: Array<String>?,
+        resultText: String?,
+        errorInfo: String?
+    ) {
+        try {
+            val builder = StringBuilder()
+            builder.append("星野堆栈诊断记录（诊断格式 ").append(VersionHeader.DIAG_FORMAT)
+                .append("，非应用版本）\n")
+            builder.append(currentVersionLines(VersionHeader.parseEngineCrateVersion(resultText)))
+                .append('\n')
+            builder.append("时间: ").append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())).append('\n')
+            builder.append("状态: ").append(if (errorInfo == null) "成功" else "失败: $errorInfo").append("\n\n")
+
+            builder.append("===== =====\n")
+            builder.append(specBody ?: "(无)\n")
+            if (specBody == null || !specBody.endsWith("\n")) builder.append('\n')
+
+            builder.append("\n===== =====\n")
+            val count = frames?.size ?: 0
+            builder.append("共 ").append(count).append(" 帧 (序号\tkind\tdisplayName\t路径\t字节数\tMD5)\n")
+            for (index in 0 until count) {
+                val frame = frames!![index]
+                val name = displayNames?.getOrNull(index) ?: "(无)"
+                val file = frame.file
+                var bytes = -1L
+                var md5 = "(读取失败)"
+                try {
+                    if (file != null && file.exists()) {
+                        bytes = file.length()
+                        md5 = md5Hex(file)
+                    }
+                } catch (_: Throwable) {
+                }
+                builder.append(index).append('\t')
+                    .append(frame.kind).append('\t')
+                    .append(name).append('\t')
+                    .append(file?.absolutePath ?: "(null)").append('\t')
+                    .append(bytes).append('\t')
+                    .append(md5).append('\n')
+            }
+
+            builder.append("\n===== =====\n")
+            if (resultText == null) {
+                builder.append("(无 result 文件)\n")
+            } else {
+                builder.append(resultText)
+                if (!resultText.endsWith("\n")) builder.append('\n')
+            }
+
+            val completeText = builder.toString()
+            lastText = completeText
+            val content = completeText.toByteArray(StandardCharsets.UTF_8)
+            val cacheOk = writeToCache(content)
+            val filename = "diag_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.txt"
+            val picturesOk = writeToPictures(filename, content)
+            CrashLog.append("DIAG 诊断记录: 缓存=${if (cacheOk) "已写" else "失败"} 相册=${if (picturesOk) "已写 $filename" else "失败"}")
+        } catch (error: Throwable) {
+            try {
+                CrashLog.append("DIAG 组装失败: $error")
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun writeToCache(bytes: ByteArray): Boolean {
+        return try {
+            val file = diagCacheFile() ?: return false
+            val directory = file.parentFile
+            if (directory != null && !directory.exists() && !directory.mkdirs()) return false
+            FileOutputStream(file).use { it.write(bytes) }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @Throws(Exception::class)
+    private fun md5Hex(file: File): String {
+        val digest = MessageDigest.getInstance("MD5")
+        val buffer = ByteArray(1 shl 16)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val count = input.read(buffer)
+                if (count <= 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return buildString {
+            digest.digest().forEach { byte ->
+                append(Character.forDigit((byte.toInt() shr 4) and 0xF, 16))
+                append(Character.forDigit(byte.toInt() and 0xF, 16))
+            }
+        }
+    }
+
+    private fun writeToPictures(name: String, bytes: ByteArray): Boolean {
+        val context = appCtx ?: return false
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Files.FileColumns.DISPLAY_NAME, name)
+                    put(MediaStore.Files.FileColumns.MIME_TYPE, "text/plain")
+                    put(MediaStore.Files.FileColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/StarField/diag")
+                }
+                val uri: Uri = context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
+                    ?: return false
+                val output = context.contentResolver.openOutputStream(uri, "w") ?: return false
+                output.use { it.write(bytes) }
+                true
+            } else {
+                val directory = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                    "StarField/diag"
+                )
+                if (!directory.exists() && !directory.mkdirs()) return false
+                Files.write(File(directory, name).toPath(), bytes)
+                true
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+}
