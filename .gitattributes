@@ -1,0 +1,5 @@
+*.spccpack binary
+*.bin binary
+*.png binary
+*.param text eol=lf
+*.sh text eol=lf
