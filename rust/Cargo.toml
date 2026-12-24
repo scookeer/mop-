@@ -1,0 +1,31 @@
+[package]
+name = "sfengine"
+version = "6.11.39"
+edition = "2021"
+
+[features]
+# 开发/验收工具 (sfcli gates 等, 见 src/gates.rs, 约 2700 行)。默认关闭, 不进入 Android 动态库。
+# 使用: cargo run --features devtools --bin sfcli -- gates ...
+devtools = []
+# 相机 RAW 直读 (LibRaw FFI, 见 src/camraw.rs / native/sfraw_shim.c,
+# LibRaw vendored 于 ../third_party/libraw, CDDL-1.0)。
+# Android 构建脚本默认启用; 主机 sfcli 需显式 --features camraw
+# (需系统 C++ 编译器与 zlib, build.rs 编 vendored LibRaw 静态链入)。
+camraw = []
+
+[lib]
+name = "sfengine"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "sfcli"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+debug = false
+lto = "fat"
+codegen-units = 1
+
+# 注意: 严禁设置 panic = "abort"。取消机制 (lib.rs UserCancel 类型化 unwind) 与
+# 引擎 panic 拦截都依赖 catch_unwind; abort 会把取消/内部错误变成闪退。
