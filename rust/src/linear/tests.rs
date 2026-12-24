@@ -691,7 +691,7 @@ mod laccum_checkpoint_bridge_tests {
             p_sig: -1, p_cov: -1, p_fp_flag: -1,
             noise_sig: 0.0, valid: 2, skipped: 0, plans: vec![],
             gated: false, p_silhouette: -1, p_partial: -1, clip_applied: false, chroma_gw: 0, chroma_gh: 0,
-            chroma_cell: 0.0, decode_secs: 0.0,
+            chroma_cell: 0.0, decode_secs: 0.0, var_shifted: false, reject_path: String::new(), reject_kept: 0, reject_rejected: 0,
         };
         finalize_pass_a(&mut store, &mut acc, 2, 2).unwrap();
         assert_eq!([acc.p_sum_r, acc.p_sum_g, acc.p_sum_b, acc.p_sum_w], [-1; 4]);
@@ -741,7 +741,7 @@ mod laccum_checkpoint_bridge_tests {
             p_fp_flag: ids[plane_slot::FIXED_PATTERN_FLAG], noise_sig: 0.0125, valid: 2, skipped: 1,
             plans, gated: true, p_silhouette: ids[plane_slot::SILHOUETTE], p_partial: -1,
             clip_applied: false, chroma_gw: 4,
-            chroma_gh: 4, chroma_cell: 2.0, decode_secs: 12.0,
+            chroma_gh: 4, chroma_cell: 2.0, decode_secs: 12.0, var_shifted: false, reject_path: String::new(), reject_kept: 0, reject_rejected: 0,
         };
         let journal_path = journal_path_in(&dir);
         save_accum_generation(&dir, &journal_path, &store, &acc, StackPhase::PassA,
@@ -794,7 +794,7 @@ mod laccum_checkpoint_bridge_tests {
             p_sig: -1, p_cov: -1, p_fp_flag: -1, noise_sig: 0.0,
             valid: 2, skipped: 0, plans: vec![], gated: false, p_silhouette: -1, p_partial: -1,
             clip_applied: false, chroma_gw: 0, chroma_gh: 0,
-            chroma_cell: 0.0, decode_secs: 0.0,
+            chroma_cell: 0.0, decode_secs: 0.0, var_shifted: false, reject_path: String::new(), reject_kept: 0, reject_rejected: 0,
         };
         assert!(checkpoint_journal_from_accum(&acc, StackPhase::Planned,
             8, 8, 3, "fingerprint", vec![], vec![]).is_err());
@@ -1071,11 +1071,11 @@ mod invalid_sample_accumulation_tests {
         let mut b = [0.0f32; 1];
         let mut w = [0.0f32; 1];
         let mut sq = [0.0f32; 1];
-        stage_sample(&mut r, &mut g, &mut b, &mut w, Some(&mut sq), 0, 1.0, f32::NAN, 2.0, 3.0);
-        stage_sample(&mut r, &mut g, &mut b, &mut w, Some(&mut sq), 0, 1.0, 1.0, f32::INFINITY, 3.0);
-        stage_sample(&mut r, &mut g, &mut b, &mut w, Some(&mut sq), 0, f32::NAN, 1.0, 2.0, 3.0);
+        stage_sample(&mut r, &mut g, &mut b, &mut w, Some(&mut sq), None, 0, 1.0, f32::NAN, 2.0, 3.0);
+        stage_sample(&mut r, &mut g, &mut b, &mut w, Some(&mut sq), None, 0, 1.0, 1.0, f32::INFINITY, 3.0);
+        stage_sample(&mut r, &mut g, &mut b, &mut w, Some(&mut sq), None, 0, f32::NAN, 1.0, 2.0, 3.0);
         assert_eq!((r[0], g[0], b[0], w[0], sq[0]), (0.0, 0.0, 0.0, 0.0, 0.0));
-        stage_sample(&mut r, &mut g, &mut b, &mut w, Some(&mut sq), 0, 1.0, 2.0, 3.0, 4.0);
+        stage_sample(&mut r, &mut g, &mut b, &mut w, Some(&mut sq), None, 0, 1.0, 2.0, 3.0, 4.0);
         assert_eq!((r[0], g[0], b[0], w[0]), (2.0, 3.0, 4.0, 1.0));
         assert!(sq[0].is_finite());
     }
@@ -1551,5 +1551,175 @@ mod phase1_tests {
         let few: Vec<Star> = (0..10).map(|i| mk(50.0 + i as f32 * 30.0, 100.0))
             .chain((0..5).map(|_| mk(100.0, 900.0))).collect();
         assert_eq!(sky_filtered_or(&few, &model).len(), 15, "过滤后 <20 保留原表");
+    }
+}
+
+#[cfg(test)]
+mod b07_variance_winsor_tests {
+    use super::*;
+
+    // 确定性伪噪声: 无外部依赖, 均值约 0、幅度约 1。
+    fn noise(i: usize) -> f32 {
+        let x = ((i as f64) * 12.9898).sin() * 43758.5453;
+        ((x - x.floor()) as f32 - 0.5) * 3.4641 // 近似单位方差均匀分布
+    }
+
+    #[test]
+    fn shifted_variance_beats_legacy_in_bright_low_sigma() {
+        // 亮区 mu=0.8, sigma=0.001 (sigma/mu=0.00125): 旧 f32
+        // E[X^2]-E[X]^2 抵消严重, 首样本偏移应接近真值。
+        let n = 100usize;
+        let (mut sr, mut sg, mut sb, mut sw) = ([0f32], [0f32], [0f32], [0f32]);
+        let mut sq_legacy = [0f32];
+        let mut sq_shift = [0f32];
+        let mut k = [f32::NAN];
+        let mut sr2 = [0f32]; let mut sg2 = [0f32]; let mut sb2 = [0f32]; let mut sw2 = [0f32];
+        for i in 0..n {
+            let v = 0.8 + if i % 2 == 0 { 0.001 } else { -0.001 };
+            stage_sample(&mut sr, &mut sg, &mut sb, &mut sw, Some(&mut sq_legacy), None, 0, 1.0, v, v, v);
+            stage_sample(&mut sr2, &mut sg2, &mut sb2, &mut sw2, Some(&mut sq_shift), Some(&mut k), 0, 1.0, v, v, v);
+        }
+        let mean = sr[0] as f64 / sw[0] as f64;
+        let var_legacy = sq_legacy[0] as f64 / sw[0] as f64 - mean * mean;
+        let dmean = mean - k[0] as f64;
+        let var_shift = sq_shift[0] as f64 / sw2[0] as f64 - dmean * dmean;
+        let true_var = 1e-6f64;
+        assert!((var_shift / true_var - 1.0).abs() < 0.02,
+            "shifted var {var_shift:e} vs true {true_var:e}");
+        assert!((var_legacy / true_var - 1.0).abs() > (var_shift / true_var - 1.0).abs(),
+            "legacy var {var_legacy:e} should be worse than shifted {var_shift:e}");
+    }
+
+    // 单像素 Winsorized 全流程模拟 (与带内实现同公式/初值/上限)。
+    fn winsor_pixel(samples: &[[f32; 3]], iters: usize, cap_f: f32) -> ([f32; 3], [f32; 4], usize, [f32; 3]) {
+        let n = samples.len() as f32;
+        let mut cen = [0f32; 3];
+        for s in samples { for c in 0..3 { cen[c] += s[c] / n; } }
+        let cen_l = 0.299 * cen[0] + 0.587 * cen[1] + 0.114 * cen[2];
+        let var_l: f32 = samples.iter().map(|s| {
+            let l = 0.299 * s[0] + 0.587 * s[1] + 0.114 * s[2];
+            (l - cen_l) * (l - cen_l) / n
+        }).sum();
+        let floor = 0.0026f32;
+        let sig_l0 = var_l.sqrt() * unbiased_corr(samples.len() as i32) as f32 + floor;
+        let mut sig = [sig_l0 * 1.35, sig_l0 * 1.35, sig_l0 * 1.35, sig_l0];
+        if cap_f > 0.0 {
+            // noise_sig 近似干净背景 sigma+floor, bg=0.02
+            let cap = cap_f * 0.0066 * (cen_l.max(0.0) / 0.02).max(1.0).sqrt();
+            if sig[3] > cap {
+                let f = cap / sig[3];
+                for c in 0..4 { sig[c] *= f; }
+            }
+        }
+        let corr = winsor_corr(1.5) * unbiased_corr(samples.len() as i32);
+        for _ in 0..iters {
+            let mut sd = [0f32; 3];
+            let mut sq = [0f32; 4];
+            let mut sw = 0f32;
+            let cl = 0.299 * cen[0] + 0.587 * cen[1] + 0.114 * cen[2];
+            for s in samples {
+                let lum = 0.299 * s[0] + 0.587 * s[1] + 0.114 * s[2];
+                let xs = [s[0], s[1], s[2], lum];
+                let cs = [cen[0], cen[1], cen[2], cl];
+                for c in 0..4 {
+                    let lim = 1.5 * sig[c].abs();
+                    let d = (xs[c] - cs[c]).clamp(-lim, lim);
+                    if c < 3 { sd[c] += d; }
+                    sq[c] += d * d;
+                }
+                sw += 1.0;
+            }
+            winsor_update_pixel(&mut cen, &mut sig, sd, sq, sw, corr, floor);
+        }
+        let cen_v = [vec![cen[0]], vec![cen[1]], vec![cen[2]]];
+        let sig_v = [vec![sig[0]], vec![sig[1]], vec![sig[2]], vec![sig[3]]];
+        let (mut sr, mut sg, mut sb, mut sw) = ([0f32], [0f32], [0f32], [0f32]);
+        let mut cnt = [0u16];
+        let mut kept = 0usize;
+        for s in samples {
+            if clip_sample_winsor(&cen_v, &sig_v, &mut sr, &mut sg, &mut sb, &mut sw,
+                                  &mut cnt, 0, 1.0, s[0], s[1], s[2], 2.5) {
+                kept += 1;
+            }
+        }
+        let mean = if sw[0] > 0.0 { [sr[0] / sw[0], sg[0] / sw[0], sb[0] / sw[0]] } else { cen };
+        (cen, sig, kept, mean)
+    }
+
+    #[test]
+    fn winsor_rejects_masked_wing_that_legacy_keeps() {
+        // 26 帧背景 (mu=0.02, sigma=0.004) + 强离群 +0.30 (卫星核)
+        // + 翼部 +0.03: 旧单遍 sigma 被抬高, 翼部漏检; Winsorized
+        // 2 轮 + 初值上限应双拒, 且保留均值接近背景真值。
+        let mut samples: Vec<[f32; 3]> = (0..26)
+            .map(|i| { let v = 0.02 + 0.004 * noise(i); [v, v, v] })
+            .collect();
+        samples.push([0.32, 0.32, 0.32]);
+        samples.push([0.05, 0.05, 0.05]);
+        // legacy
+        let n = samples.len() as f32;
+        let mean = samples.iter().map(|s| s[0]).sum::<f32>() / n;
+        let var = samples.iter().map(|s| (s[0] - mean).powi(2)).sum::<f32>() / n;
+        let sig = var.sqrt() + 0.0026;
+        let (mut sr, mut sg, mut sb, mut sw) = ([0f32], [0f32], [0f32], [0f32]);
+        let mut cnt = [0u16];
+        let m = [mean];
+        let sgma = [sig];
+        let mut legacy_kept = 0;
+        for s in &samples {
+            if clip_sample(&m, &m, &m, &sgma, &mut sr, &mut sg, &mut sb, &mut sw,
+                           &mut cnt, 0, 1.0, s[0], s[1], s[2], 2.5) {
+                legacy_kept += 1;
+            }
+        }
+        assert_eq!(legacy_kept, 27, "legacy 应漏检翼部 (只拒强离群)");
+        let (_cen, _sig, kept2, mean2) = winsor_pixel(&samples, 2, 2.0);
+        assert_eq!(kept2, 26, "winsor 2 轮应双拒");
+        assert!((mean2[0] - 0.02).abs() < 0.002, "保留均值 {mean2:?} 应近背景");
+        let (_c, _s, kept1, _m) = winsor_pixel(&samples, 1, 0.0);
+        assert!(kept1 >= 27, "无上限 1 轮翼部仍漏 (记录收敛速度, kept={kept1})");
+    }
+
+    #[test]
+    fn winsor_per_channel_rejects_pure_red_cosmic() {
+        // 纯红宇宙线: 亮度增量仅 0.299*delta, 分通道 sigma 应拒。
+        let mut samples: Vec<[f32; 3]> = (0..28)
+            .map(|i| { let v = 0.02 + 0.004 * noise(i + 100); [v, v, v] })
+            .collect();
+        samples[7] = [0.20, 0.02, 0.02];
+        let (_cen, sig, kept, mean) = winsor_pixel(&samples, 2, 2.0);
+        assert_eq!(kept, 27);
+        assert!(sig[0] < 0.02, "R 通道 sigma 应去掩蔽: {sig:?}");
+        assert!((mean[0] - 0.02).abs() < 0.002);
+    }
+
+    #[test]
+    fn winsor_clean_pixel_keeps_nearly_all() {
+        let samples: Vec<[f32; 3]> = (0..28)
+            .map(|i| { let v = 0.02 + 0.004 * noise(i + 200); [v, v, v] })
+            .collect();
+        let (_cen, _sig, kept, _mean) = winsor_pixel(&samples, 2, 2.0);
+        assert!(kept >= 27, "干净像素误拒过多 kept={kept}");
+    }
+
+    #[test]
+    fn winsor_count_survives_300_frames() {
+        let cen = [vec![0.10f32], vec![0.10], vec![0.10]];
+        let sig = [vec![0.01f32], vec![0.01], vec![0.01], vec![0.01]];
+        let (mut sr, mut sg, mut sb, mut sw) = ([0f32], [0f32], [0f32], [0f32]);
+        let mut cnt = [0u16];
+        for _ in 0..300 {
+            assert!(clip_sample_winsor(&cen, &sig, &mut sr, &mut sg, &mut sb, &mut sw,
+                                       &mut cnt, 0, 1.0, 0.10, 0.10, 0.10, 2.5));
+        }
+        assert_eq!(cnt[0], 300);
+    }
+
+    #[test]
+    fn winsor_corr_and_unbiased_values() {
+        assert!((winsor_corr(1.5) - 1.134).abs() < 0.002);
+        assert!((winsor_corr(3.0) - 1.0025).abs() < 0.002);
+        assert!((unbiased_corr(28) - (28.0f64 / 27.0).sqrt()).abs() < 1e-12);
+        assert_eq!(unbiased_corr(1), 1.0);
     }
 }

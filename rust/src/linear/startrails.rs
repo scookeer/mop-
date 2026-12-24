@@ -100,8 +100,11 @@ pub(super) fn stack_trails(
     let mut t_decode = 0f64;
     let mut t_export = 0f64;
     let mut input_diag = TrailInputDiagnostics::default();
+    r.interp_kernel = "none".to_string(); // 星轨不做对齐 warp
+    r.interp_kernel_requested = opt.interp_kernel_requested.clone();
     let mut sum = String::new();
     sum.push_str(&format!("线性堆栈 · 星轨模式: {} 张 · {}×{}\n", n, w, h));
+    sum.push_str("重采样核: none (星轨无 warp)\n");
     sum.push_str(&fallback_note(src));
     let mut store = new_band_store(opt, w, h)?;
     let fade_k = trail_fade_factor(opt.trail_fade, n);

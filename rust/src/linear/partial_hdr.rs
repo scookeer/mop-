@@ -190,7 +190,7 @@ pub(super) fn median_blend_pass(
     let plans = &acc.plans;
     let n_plans = plans.len();
     let (p_mean_r, p_mean_g, p_mean_b) = (acc.p_mean_r, acc.p_mean_g, acc.p_mean_b);
-    let cubic = opt.interp_cubic;
+    let kernel = opt.interp_kernel;
     let hdr = opt.hdr_bracket;
     let (sat_lo, sat_hi) = (hdr_sat_lo(), hdr_sat_hi());
     // 带高: 暂存 = rows*w*n_plans*3*f32 ≤ 24MB
@@ -245,11 +245,7 @@ pub(super) fn median_blend_pass(
                     let mut s_b = vec![0f32; sn];
                     let mut s_valid = vec![0u8; sn];
                     s.read_band_with_mask(sy0, sy1, &mut s_r, &mut s_g, &mut s_b, &mut s_valid)?;
-                    let mut wr = if cubic {
-                        warp_band_sub_f_cubic(&s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1)
-                    } else {
-                        warp_band_sub_f(&s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1)
-                    };
+                    let mut wr = warp_band_sub_f_kernel(kernel, &s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1);
                     let valid_f: Vec<f32> = s_valid.iter().map(|&v| if v != 0 { 1.0 } else { 0.0 }).collect();
                     let warped_valid = warp_band_sub_f(&valid_f, None, None, sy0, w, h, tf, FEATHER_PX, y0, y1);
                     if plan.gain != 1.0 {

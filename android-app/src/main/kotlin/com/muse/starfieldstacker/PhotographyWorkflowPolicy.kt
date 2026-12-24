@@ -20,6 +20,10 @@ internal data class EffectivePhotographyOptions(
     val darkSubtract: Boolean,
     val toneDeepsky: Boolean,
     val spcc: Boolean,
+    /** Winsorized 离群拒绝 (默认关=legacy); 星点对齐模式生效。 */
+    val rejectWinsor: Boolean,
+    /** CFA 拜耳域校准 (实验 opt-in, 默认关=legacy RGB 路径)。 */
+    val calibCfa: Boolean,
     /** 深空 drizzle 倍数 (0=关, 1.5/2.0); 仅深空模式生效。 */
     val drizzleScale: Float,
     /** drizzle drop 边长 pixfrac (0.6..1.0)。 */
@@ -59,6 +63,8 @@ internal object PhotographyWorkflowPolicy {
             toneDeepsky = mode.supportsDeepsky && (options["tone_deepsky"] ?: true),
             // SPCC 只在纯天空 (深空) 模式生效 (广角地景盲解不承诺)
             spcc = mode.supportsDeepsky && (options["spcc"] ?: false),
+            rejectWinsor = aligned && (options["reject_winsor"] ?: false),
+            calibCfa = aligned && (options["calib_cfa"] ?: false),
             // v68.45 drizzle 只在纯天空 (深空) 模式生效, 默认关;
             // 与部分冻结/HDR 同开时引擎明确报错 (界面同区提示)。
             drizzleScale = if (mode.supportsDeepsky) {

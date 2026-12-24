@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "sfengine"
-version = "6.11.39"
+version = "6.12.0"

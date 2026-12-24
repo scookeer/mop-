@@ -10,23 +10,27 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 
-/** 前台服务仅负责维持任务期间的前台状态和进度通知，计算仍由现有工作线程执行。 */
+/**
+ * 前台服务仅负责维持任务期间的前台状态和进度通知，计算仍由现有工作线程执行。
+ * 堆栈/全景拼接/延时合成共用本服务 (三任务在 MainActivity 互斥, 不会同时占用);
+ * 通知标题由启动方传入, 缺省为堆栈口径。
+ */
 class StackService : Service() {
     override fun onCreate() {
         super.onCreate()
         if (Build.VERSION.SDK_INT >= 26) {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            if (manager?.getNotificationChannel(CHANNEL_ID) == null) {
-                val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    "堆栈进度",
-                    NotificationManager.IMPORTANCE_LOW
-                ).apply {
-                    description = "堆栈任务运行期间的常驻进度通知"
-                    setShowBadge(false)
-                }
-                manager?.createNotificationChannel(channel)
+            // 同 ID 重复 create 只更新名称/描述 (老安装的「堆栈进度」随之改名),
+            // 不覆盖用户改过的重要性和开关。
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "任务进度",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "堆栈/全景拼接/延时合成任务运行期间的常驻进度通知"
+                setShowBadge(false)
             }
+            manager?.createNotificationChannel(channel)
         }
     }
 
@@ -63,26 +67,43 @@ class StackService : Service() {
         const val CHANNEL_ID = "stacking"
         const val NOTIF_ID = 7001
 
+        @Volatile private var lastTitle = "星野堆栈 · 正在堆栈"
         @Volatile private var lastText = "正在处理…"
         @Volatile private var lastDone = 0
         @Volatile private var lastTotal = 0
 
-        /** 堆栈保活服务是否在运行（进程重启后自动归 false，用于判断是否有任务在跑）。 */
+        /** 保活服务是否在运行（进程重启后自动归 false，用于判断是否有任务在跑）。 */
         @Volatile private var running = false
 
         @JvmStatic
         fun isRunning(): Boolean = running
 
-        /** 保持原 Java 静态调用形式：StackService.start(context)。 */
+        /**
+         * 启动保活。须在应用前台时调用 (Android 12+ 后台启动前台服务受限,
+         * 抛 ForegroundServiceStartNotAllowedException); 失败时 running 复位
+         * 再抛出, 由调用方决定是否继续跑任务, 不留「服务在跑」的假状态。
+         * [title]/[text] 为通知初始标题/正文, 缺省堆栈口径 (原调用形式不变)。
+         */
         @JvmStatic
-        fun start(context: Context) {
-            lastText = "正在处理…"
+        @JvmOverloads
+        fun start(
+            context: Context,
+            title: String = "星野堆栈 · 正在堆栈",
+            text: String = "正在处理…"
+        ) {
+            lastTitle = title
+            lastText = text
             lastDone = 0
             lastTotal = 0
             running = true
-            val intent = Intent(context, StackService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
-            else context.startService(intent)
+            try {
+                val intent = Intent(context, StackService::class.java)
+                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+                else context.startService(intent)
+            } catch (t: Throwable) {
+                running = false
+                throw t
+            }
         }
 
         @JvmStatic
@@ -117,7 +138,7 @@ class StackService : Service() {
                 @Suppress("DEPRECATION")
                 Notification.Builder(context)
             }
-            builder.setContentTitle("星野堆栈 · 正在堆栈")
+            builder.setContentTitle(lastTitle)
                 .setContentText(lastText)
                 .setSmallIcon(com.muse.starfieldstacker.R.drawable.ic_stat_star)
                 .setContentIntent(pendingIntent)

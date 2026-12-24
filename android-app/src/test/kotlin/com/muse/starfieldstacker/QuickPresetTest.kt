@@ -14,8 +14,10 @@ class QuickPresetTest {
         assertEquals(true, s.options["quality_reject"])
         assertEquals(true, s.options["quality_weight"])
         assertEquals(true, s.options["normalize_bg"])
-        assertEquals(false, s.options["despeckle"])
-        assertEquals(false, s.options["star_round"])
+        // v70 第①期: 幽灵参数已清状态, 预设不再携带
+        assertFalse(s.options.containsKey("despeckle"))
+        assertFalse(s.options.containsKey("star_round"))
+        assertFalse(s.options.containsKey("cubic"))
         assertEquals(false, s.options["fast"])
         assertEquals(0, s.choices["chroma_nr"])
     }
@@ -33,7 +35,7 @@ class QuickPresetTest {
         val s = base.withPreset(QuickPreset.STANDARD)
         assertEquals(s.options, d.options)
         assertEquals(1, d.choices["chroma_nr"])
-        assertFalse(d.options["star_round"]!!)
+        assertFalse(d.options.containsKey("star_round"))
     }
 
     @Test fun presetsKeepModeHorizonAndUnrelatedChoices() {

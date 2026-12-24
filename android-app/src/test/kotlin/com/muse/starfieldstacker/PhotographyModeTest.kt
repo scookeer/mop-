@@ -18,7 +18,7 @@ class PhotographyModeTest {
     }
 
     @Test fun panoramaIsSelectableAsIndependentWorkflow() {
-        // 全景管线已接入: 六个可选模式之一, 点按走独立流程 (无单一引擎模式)。
+        // 全景管线已接入: 六个可选模式之一, v70 第④期并入三步向导, 引擎走 job=pano (无单一引擎模式)。
         val panorama = PhotographyMode.PANORAMA
         assertTrue(panorama.available)
         assertNull(panorama.engineMode)
@@ -32,10 +32,24 @@ class PhotographyModeTest {
         assertEquals(PhotographyMode.LANDSCAPE, PhotographyMode.fromWorkflowId(5))
     }
 
-    @Test fun selectableModesAreExactlySixWithoutNarrowband() {
-        assertEquals(listOf(0, 1, 2, 3, 4, 6),
+    @Test fun selectableModesAreExactlySevenWithoutNarrowband() {
+        // 进阶延时 workflowId=7 落地后七个可选模式, 窄带 5 仍隐藏不复用
+        assertEquals(listOf(0, 1, 2, 3, 4, 6, 7),
             PhotographyMode.selectable.map { it.workflowId })
         assertFalse(PhotographyMode.selectable.contains(PhotographyMode.NARROWBAND))
+    }
+
+    @Test fun timelapseWorkflowSevenIsIndependent() {
+        val mode = PhotographyMode.fromWorkflowId(7)
+        assertEquals(PhotographyMode.TIMELAPSE, mode)
+        assertTrue(mode.available)
+        assertNull(mode.engineMode) // 不走引擎堆栈 job, 与全景同类
+        assertTrue(mode.usesHorizonMask) // 地面冻结共用引擎蒙版链
+        assertFalse(mode.supportsRawFrameQuality)
+        assertFalse(mode.supportsDeepsky)
+        // 旧快照兼容: 无 workflowId 时按 engineMode 回退, 不误判延时
+        assertEquals(PhotographyMode.LANDSCAPE,
+            PhotographyMode.fromPersisted(null, NativeEngine.MODE_LANDSCAPE))
     }
 
     @Test fun modeCapabilitiesAreScopedToTheirWorkflow() {

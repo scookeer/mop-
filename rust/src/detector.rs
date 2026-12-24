@@ -19,6 +19,32 @@ pub struct DetectionResult {
     pub sigma_robust: f32,
     pub threshold: f32,
     pub min_peak: f32,
+    /// 审计 Phase2-1 诊断 (旧路径恒 0): 二阶矩形状剔除 / 饱和剔除 /
+    /// 分峰净增星数 / 本档实际 MAX_AREA。失败与过滤不静默, 由
+    /// summary/diag 明示。
+    pub rejected_shape: i32,
+    pub rejected_sat: i32,
+    pub split_added: i32,
+    pub max_area: i32,
+}
+
+/// 检测配置 (审计 B-12): shape=true 时启用二阶矩圆度/偏心率、
+/// 饱和占比与局部极大值分峰过滤; max_area<=0 时用固定 MAX_AREA。
+#[derive(Debug, Clone, Copy)]
+pub struct DetectCfg {
+    pub shape: bool,
+    pub max_area: i32,
+}
+
+impl DetectCfg {
+    pub fn legacy() -> Self { DetectCfg { shape: false, max_area: 0 } }
+}
+
+/// 动态 MAX_AREA: 以旧代理上限图 (~2048×1365≈2.8MP, MAX_AREA=1000)
+/// 为锚随检测图面积缩放, 封顶 4000 防低分图吞星云块、高分图丢亮星。
+pub fn dynamic_max_area(w: i32, h: i32) -> i32 {
+    let np = (w.max(0) as f64) * (h.max(0) as f64);
+    ((1000.0 * np / 2_800_000.0).round() as i32).clamp(1000, 4000)
 }
 
 pub const DEFAULT_THRESHOLD_COEFF: f32 = 20.0;
@@ -46,6 +72,12 @@ pub fn detect(gray: &[f32], w: i32, h: i32, threshold_coeff: f32) -> DetectionRe
 /// Validity-aware star detection. Invalid pixels are excluded from background/noise
 /// statistics and cannot join or seed a flood-filled star component.
 pub fn detect_masked(gray: &[f32], w: i32, h: i32, threshold_coeff: f32, valid: Option<&[u8]>) -> DetectionResult {
+    detect_masked_cfg(gray, w, h, threshold_coeff, valid, None, DetectCfg::legacy())
+}
+
+/// 带形状/饱和过滤与动态 MAX_AREA 的检测 (线性高分路径用)。
+/// saturated: 与 gray 同尺寸的饱和掩码 (1=剪切), None 时不做饱和剔除。
+pub fn detect_masked_cfg(gray: &[f32], w: i32, h: i32, threshold_coeff: f32, valid: Option<&[u8]>, saturated: Option<&[u8]>, cfg: DetectCfg) -> DetectionResult {
     // Validate dimensions before any signed multiplication or image-sized allocation.
     // The flood-fill implementation uses i32 pixel indices, so keep the pixel count
     // within that representable range as well as matching the supplied buffer.
@@ -58,6 +90,7 @@ pub fn detect_masked(gray: &[f32], w: i32, h: i32, threshold_coeff: f32, valid: 
     if valid.map_or(false, |m| m.len() != pixel_count) {
         return empty_detection();
     }
+    let saturated = saturated.filter(|m| m.len() == pixel_count);
     let valid_count = valid.map_or(pixel_count, |m| m.iter().filter(|&&v| v != 0).count());
     if valid_count < 64 { return empty_detection(); }
     // Background interpolation requires a dense image. Fill invalid locations with
@@ -96,6 +129,8 @@ pub fn detect_masked(gray: &[f32], w: i32, h: i32, threshold_coeff: f32, valid: 
         st.sigma_robust as f32,
         &st,
         valid,
+        saturated,
+        cfg,
     );
     if is_acceptable(&r0) {
         return r0;
@@ -105,7 +140,7 @@ pub fn detect_masked(gray: &[f32], w: i32, h: i32, threshold_coeff: f32, valid: 
         let thr = (st.sigma_robust * (LADDER[li][0] as f64)) as f32;
         let peak = (st.sigma_robust * (LADDER[li][1] as f64)) as f32;
         let min_area = LADDER[li][2] as i32;
-        let r = run_level(&residual, w, h, thr, peak, min_area, (li + 1) as i32, st.sigma_robust as f32, &st, valid);
+        let r = run_level(&residual, w, h, thr, peak, min_area, (li + 1) as i32, st.sigma_robust as f32, &st, valid, saturated, cfg);
         if is_acceptable(&r) {
             return r;
         }
@@ -126,7 +161,7 @@ pub fn detect_masked(gray: &[f32], w: i32, h: i32, threshold_coeff: f32, valid: 
             let thr = (st.sigma_robust * (lad[0] as f64)) as f32;
             let peak = (st.sigma_robust * (lad[1] as f64)) as f32;
             let r = run_level(&residual, w, h, thr, peak, lad[2] as i32,
-                (LADDER.len() + li + 1) as i32, st.sigma_robust as f32, &st, valid);
+                (LADDER.len() + li + 1) as i32, st.sigma_robust as f32, &st, valid, saturated, cfg);
             if is_acceptable(&r) {
                 return r;
             }
@@ -158,6 +193,10 @@ fn empty_detection() -> DetectionResult {
         sigma_robust: 0.0,
         threshold: 0.0,
         min_peak: 0.0,
+        rejected_shape: 0,
+        rejected_sat: 0,
+        split_added: 0,
+        max_area: MAX_AREA,
     }
 }
 
@@ -181,8 +220,11 @@ fn run_level(
     sigma_used: f32,
     st: &Stats,
     valid: Option<&[u8]>,
+    saturated: Option<&[u8]>,
+    cfg: DetectCfg,
 ) -> DetectionResult {
-    let stars = flood_detect_masked(&mut residual.to_vec(), w, h, threshold, min_peak, min_area, valid);
+    let max_area = if cfg.max_area > 0 { cfg.max_area } else { MAX_AREA };
+    let (stars, fst) = flood_detect_cfg(&mut residual.to_vec(), residual, w, h, threshold, min_peak, min_area, valid, saturated, cfg, max_area);
     DetectionResult {
         stars,
         level,
@@ -191,6 +233,10 @@ fn run_level(
         sigma_robust: st.sigma_robust as f32,
         threshold,
         min_peak,
+        rejected_shape: fst.rejected_shape,
+        rejected_sat: fst.rejected_sat,
+        split_added: fst.split_added,
+        max_area,
     }
 }
 
@@ -301,8 +347,102 @@ fn flood_detect(work: &mut [f32], w: i32, h: i32, threshold: f32, min_peak: f32,
 }
 
 fn flood_detect_masked(work: &mut [f32], w: i32, h: i32, threshold: f32, min_peak: f32, min_area: i32, valid: Option<&[u8]>) -> Vec<Star> {
+    let orig = work.to_vec();
+    flood_detect_cfg(work, &orig, w, h, threshold, min_peak, min_area, valid, None, DetectCfg::legacy(), MAX_AREA).0
+}
+
+#[derive(Default)]
+struct FloodStats {
+    rejected_shape: i32,
+    rejected_sat: i32,
+    split_added: i32,
+}
+
+/// 连通域二阶矩 (权重 u=v-threshold, 削翼部噪声对形状的拉扯)。
+struct CompMoments {
+    area: i32,
+    peak: f32,
+    sum_v: f64,
+    cx: f64,
+    cy: f64,
+    elong: f64,
+    sat: i32,
+    bbox_area: i32,
+}
+
+fn comp_moments(pix: &[(i32, f32)], w: i32, threshold: f32, saturated: Option<&[u8]>) -> CompMoments {
+    let (mut sv, mut sx, mut sy) = (0f64, 0f64, 0f64);
+    let (mut su, mut sxx, mut syy, mut sxy) = (0f64, 0f64, 0f64, 0f64);
+    let (mut peak, mut sat) = (0f32, 0i32);
+    let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    for &(idx, v) in pix {
+        let px = idx % w;
+        let py = idx / w;
+        x0 = x0.min(px); x1 = x1.max(px); y0 = y0.min(py); y1 = y1.max(py);
+        sv += v as f64;
+        sx += (px as f64 + 0.5) * v as f64;
+        sy += (py as f64 + 0.5) * v as f64;
+        if v > peak { peak = v; }
+        if saturated.map_or(false, |m| m[idx as usize] != 0) { sat += 1; }
+        let u = ((v - threshold) as f64).max(0.0);
+        su += u;
+        sxx += u * (px as f64 + 0.5) * (px as f64 + 0.5);
+        syy += u * (py as f64 + 0.5) * (py as f64 + 0.5);
+        sxy += u * (px as f64 + 0.5) * (py as f64 + 0.5);
+    }
+    let (cx, cy) = if sv > 0.0 { (sx / sv, sy / sv) } else { (0.0, 0.0) };
+    // u 加权质心与协方差特征值比 = 伸长率 (圆=1, 划痕/树枝边缘 >>1)
+    let elong = if su > 0.0 {
+        let mx = pix.iter().map(|&(i, v)| (i % w) as f64 + 0.5).zip(pix.iter().map(|&(_, v)| ((v - threshold) as f64).max(0.0)))
+            .map(|(x, u)| x * u).sum::<f64>() / su;
+        let my = pix.iter().map(|&(i, v)| (i / w) as f64 + 0.5).zip(pix.iter().map(|&(_, v)| ((v - threshold) as f64).max(0.0)))
+            .map(|(y, u)| y * u).sum::<f64>() / su;
+        let cxx = (sxx / su - mx * mx).max(0.0);
+        let cyy = (syy / su - my * my).max(0.0);
+        let cxy = sxy / su - mx * my;
+        let tr = cxx + cyy;
+        let disc = ((cxx - cyy) * (cxx - cyy) / 4.0 + cxy * cxy).sqrt();
+        let lmax = tr / 2.0 + disc;
+        let lmin = (tr / 2.0 - disc).max(1e-9);
+        (lmax / lmin).sqrt()
+    } else { 1.0 };
+    CompMoments {
+        area: pix.len() as i32, peak, sum_v: sv, cx, cy, elong, sat,
+        bbox_area: if pix.is_empty() { 0 } else { (x1 - x0 + 1) * (y1 - y0 + 1) },
+    }
+}
+
+/// 形状/饱和门 (仅 shape 路径): 返回 Some(剔除原因) 表示剔除。
+/// 阈值保守: 小连通域 (area<8) 二阶矩不可靠不剔; 拖线星 elong
+/// 通常 <3, 卫星划痕/灯火/树枝边缘 >4。饱和只剔大面积削顶
+/// (质心已被剪切主导), 普通饱和亮星保留作对齐锚 (精修时
+/// 排除饱和像素, 见 refine_stars_masked_excl)。
+fn shape_reject(m: &CompMoments) -> Option<&'static str> {
+    let sat_frac = if m.area > 0 { m.sat as f64 / m.area as f64 } else { 0.0 };
+    if (sat_frac > 0.5 && m.area > 200) || (sat_frac > 0.85 && m.area >= 30) {
+        return Some("sat");
+    }
+    if m.area >= 8 && m.elong > 4.0 {
+        return Some("shape");
+    }
+    if m.area >= 30 && m.bbox_area > 0 && (m.area as f64) < 0.12 * (m.bbox_area as f64) {
+        return Some("shape");
+    }
+    None
+}
+
+fn flood_detect_cfg(
+    work: &mut [f32], orig: &[f32], w: i32, h: i32,
+    threshold: f32, min_peak: f32, min_area: i32,
+    valid: Option<&[u8]>, saturated: Option<&[u8]>,
+    cfg: DetectCfg, max_area: i32,
+) -> (Vec<Star>, FloodStats) {
     let mut stars: Vec<Star> = Vec::new();
+    let mut fst = FloodStats::default();
     let mut stack: Vec<i32> = vec![0; 8192];
+    // shape 路径才收集连通域像素 (二阶矩/分峰); 旧路径零额外分配,
+    // 逐像素行为与旧 flood_detect_masked 一致。
+    let mut comp: Vec<(i32, f32)> = Vec::new();
     for sy in 0..h {
         let row_base = sy * w;
         for sx in 0..w {
@@ -316,6 +456,7 @@ fn flood_detect_masked(work: &mut [f32], w: i32, h: i32, threshold: f32, min_pea
             let (mut sum_v, mut sum_x, mut sum_y) = (0f64, 0f64, 0f64);
             let mut peak = 0f32;
             let mut area = 0i32;
+            comp.clear();
             while sp > 0 {
                 sp -= 1;
                 let p = stack[sp];
@@ -333,6 +474,9 @@ fn flood_detect_masked(work: &mut [f32], w: i32, h: i32, threshold: f32, min_pea
                     peak = v;
                 }
                 area += 1;
+                if cfg.shape {
+                    comp.push((p, v));
+                }
                 if sp + 4 >= stack.len() {
                     let nl = stack.len() * 2;
                     stack.resize(nl, 0);
@@ -354,7 +498,10 @@ fn flood_detect_masked(work: &mut [f32], w: i32, h: i32, threshold: f32, min_pea
                     sp += 1;
                 }
             }
-            if peak > min_peak && sum_v > 0.0 && area >= min_area && area <= MAX_AREA {
+            if !(peak > min_peak && sum_v > 0.0 && area >= min_area && area <= max_area) {
+                continue;
+            }
+            if !cfg.shape {
                 stars.push(Star {
                     x: (sum_x / sum_v) as f32,
                     y: (sum_y / sum_v) as f32,
@@ -362,11 +509,98 @@ fn flood_detect_masked(work: &mut [f32], w: i32, h: i32, threshold: f32, min_pea
                     peak,
                     area,
                 });
+                continue;
+            }
+            // ---- shape 路径: 分峰优先, 否则单星形状/饱和门 ----
+            let subs = split_component(&comp, orig, w, h, threshold, min_peak, min_area, saturated);
+            if subs.len() >= 2 {
+                fst.split_added += subs.len() as i32 - 1;
+                stars.extend(subs);
+                continue;
+            }
+            let m = comp_moments(&comp, w, threshold, saturated);
+            match shape_reject(&m) {
+                Some("sat") => { fst.rejected_sat += 1; }
+                Some(_) => { fst.rejected_shape += 1; }
+                None => stars.push(Star {
+                    x: m.cx as f32, y: m.cy as f32,
+                    value: m.sum_v as f32, peak: m.peak, area: m.area,
+                }),
             }
         }
     }
     stars.sort_by(|a, b| b.value.total_cmp(&a.value));
-    stars
+    (stars, fst)
+}
+
+/// 轻量分峰: 连通域内找显著局部极大值 (≥阈值+0.4×(峰-阈值)、
+/// 8 邻域极大、彼此 ≥4px), 按最近峰分配像素后逐子域验
+/// area/peak/形状门。子域 <2 或覆盖 <70% 面积时返回空 (走单星)。
+fn split_component(
+    comp: &[(i32, f32)], orig: &[f32], w: i32, h: i32,
+    threshold: f32, min_peak: f32, min_area: i32,
+    saturated: Option<&[u8]>,
+) -> Vec<Star> {
+    if comp.len() < 12 {
+        return Vec::new();
+    }
+    let peak = comp.iter().map(|&(_, v)| v).fold(0f32, f32::max);
+    let cand_floor = threshold + 0.4 * (peak - threshold);
+    let mut cands: Vec<(i32, f32)> = comp.iter().copied().filter(|&(idx, v)| {
+        if v < cand_floor || v <= min_peak * 0.9 {
+            return false;
+        }
+        let (px, py) = (idx % w, idx / w);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if dx == 0 && dy == 0 { continue; }
+                let (nx, ny) = (px + dx, py + dy);
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { continue; }
+                if orig[(ny * w + nx) as usize] > v { return false; }
+            }
+        }
+        true
+    }).collect();
+    cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut peaks: Vec<(i32, i32)> = Vec::new();
+    for (idx, _) in cands {
+        let (px, py) = (idx % w, idx / w);
+        if peaks.iter().all(|&(qx, qy)| (px - qx).abs() >= 4 || (py - qy).abs() >= 4) {
+            // 切比雪夫距离 ≥4 才算独立峰 (并星/双星)
+            if peaks.iter().all(|&(qx, qy)| (px - qx).abs().max((py - qy).abs()) >= 4) {
+                peaks.push((px, py));
+                if peaks.len() >= 4 { break; }
+            }
+        }
+    }
+    if peaks.len() < 2 {
+        return Vec::new();
+    }
+    let mut groups: Vec<Vec<(i32, f32)>> = vec![Vec::new(); peaks.len()];
+    for &(idx, v) in comp {
+        let (px, py) = (idx % w, idx / w);
+        let mut best = 0usize;
+        let mut bd = i64::MAX;
+        for (gi, &(qx, qy)) in peaks.iter().enumerate() {
+            let d = ((px - qx) as i64).pow(2) + ((py - qy) as i64).pow(2);
+            if d < bd { bd = d; best = gi; }
+        }
+        groups[best].push((idx, v));
+    }
+    let mut out: Vec<Star> = Vec::new();
+    let mut covered = 0i32;
+    for g in &groups {
+        let m = comp_moments(g, w, threshold, saturated);
+        if m.area >= min_area && m.peak > min_peak && m.sum_v > 0.0 && shape_reject(&m).is_none() {
+            covered += m.area;
+            out.push(Star { x: m.cx as f32, y: m.cy as f32, value: m.sum_v as f32, peak: m.peak, area: m.area });
+        }
+    }
+    if out.len() >= 2 && covered as f64 >= 0.7 * comp.len() as f64 {
+        out
+    } else {
+        Vec::new()
+    }
 }
 
 pub fn generate_sky_background(image: &[f32], w: i32, h: i32) -> Vec<f32> {
@@ -605,6 +839,104 @@ mod tests {
         assert!(refine_centroid(&img, w, h, 12.5, 12.5, 1.5).is_none());
         assert!(refine_centroid(&img, w, h, f32::NAN, 12.5, 1.5).is_none());
     }
+
+    fn gauss_img(w: i32, h: i32, stars: &[(f32, f32, f32, f32)]) -> Vec<f32> {
+        // (cx, cy, peak, sigma); 背景 10 + 确定性小噪声
+        let mut img = vec![10f32; (w * h) as usize];
+        let mut seed = 999u64;
+        for v in img.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v += (((seed >> 33) as f64) / (1u64 << 31) as f64 - 0.5) as f32 * 0.6;
+        }
+        for &(cx, cy, peak, sig) in stars {
+            for y in 0..h { for x in 0..w {
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                img[(y * w + x) as usize] += peak * (-(dx * dx + dy * dy) / (2.0 * sig * sig)).exp();
+            }}
+        }
+        img
+    }
+
+    #[test]
+    fn shape_filter_rejects_streak_keeps_round_stars() {
+        let (w, h) = (256i32, 256i32);
+        let mut stars: Vec<(f32, f32, f32, f32)> = (0..20)
+            .map(|k| (30.0 + (k % 5) as f32 * 50.0, 30.0 + (k / 5) as f32 * 50.0, 80.0, 1.4))
+            .collect();
+        let mut img = gauss_img(w, h, &stars);
+        stars.clear();
+        // 卫星划痕: 长 120px、宽 ~1px 的斜线
+        for t in 0..120 {
+            let x = 60 + t;
+            let y = 215 + t / 6;
+            for dy in -1..=1 {
+                img[((y + dy) * w + x) as usize] += if dy == 0 { 60.0 } else { 15.0 };
+            }
+        }
+        let legacy = detect_masked(&img, w, h, DEFAULT_THRESHOLD_COEFF, None);
+        let shaped = detect_masked_cfg(&img, w, h, DEFAULT_THRESHOLD_COEFF, None, None,
+            DetectCfg { shape: true, max_area: dynamic_max_area(w, h) });
+        assert!(shaped.rejected_shape >= 1, "rejected_shape={}", shaped.rejected_shape);
+        assert!(shaped.stars.len() < legacy.stars.len(),
+            "shaped={} legacy={}", shaped.stars.len(), legacy.stars.len());
+        assert!(shaped.stars.len() >= 18, "round stars kept: {}", shaped.stars.len());
+    }
+
+    #[test]
+    fn split_component_separates_merged_double() {
+        let (w, h) = (256i32, 256i32);
+        // 一对相距 7px 的并星 + 18 颗孤星
+        let mut stars: Vec<(f32, f32, f32, f32)> = vec![(128.0, 128.0, 90.0, 1.6), (135.0, 128.0, 80.0, 1.6)];
+        for k in 0..18 {
+            stars.push((25.0 + (k % 6) as f32 * 42.0, 25.0 + (k / 6) as f32 * 30.0, 70.0, 1.4));
+        }
+        let img = gauss_img(w, h, &stars);
+        let shaped = detect_masked_cfg(&img, w, h, DEFAULT_THRESHOLD_COEFF, None, None,
+            DetectCfg { shape: true, max_area: dynamic_max_area(w, h) });
+        let near: Vec<&Star> = shaped.stars.iter()
+            .filter(|s| (s.y - 128.0).abs() < 4.0 && s.x > 120.0 && s.x < 145.0).collect();
+        assert_eq!(near.len(), 2, "split double: {:?}", near);
+        assert!(shaped.split_added >= 1);
+    }
+
+    #[test]
+    fn dynamic_max_area_scales_with_image_area() {
+        assert_eq!(dynamic_max_area(2048, 1365), 1000);
+        assert!(dynamic_max_area(2601, 1732) > 1400);
+        assert_eq!(dynamic_max_area(9504, 6336), 4000);
+        assert_eq!(dynamic_max_area(640, 480), 1000);
+    }
+
+    #[test]
+    fn saturated_bloated_component_rejected() {
+        let (w, h) = (256i32, 256i32);
+        let mut stars: Vec<(f32, f32, f32, f32)> = (0..20)
+            .map(|k| (30.0 + (k % 5) as f32 * 50.0, 30.0 + (k / 5) as f32 * 40.0, 80.0, 1.4))
+            .collect();
+        stars.push((128.0, 225.0, 400.0, 6.0));
+        let img = gauss_img(w, h, &stars);
+        let mut sat = vec![0u8; (w * h) as usize];
+        for y in 205..245 { for x in 108..148 { sat[(y * w + x) as usize] = 1; } }
+        let shaped = detect_masked_cfg(&img, w, h, DEFAULT_THRESHOLD_COEFF, None, Some(&sat),
+            DetectCfg { shape: true, max_area: dynamic_max_area(w, h) });
+        assert!(shaped.rejected_sat >= 1, "rejected_sat={}", shaped.rejected_sat);
+        assert!(shaped.stars.iter().all(|s| (s.y - 225.0).abs() > 10.0));
+    }
+
+    #[test]
+    fn refine_excluding_saturated_core_still_centers() {
+        let (w, h) = (41i32, 41i32);
+        let mut img = gauss_img(w, h, &[(20.7, 19.3, 100.0, 1.8)]);
+        // 钳平饱和核 (不对称钳制模拟剪切)
+        let mut sat = vec![0u8; (w * h) as usize];
+        for y in 0..h { for x in 0..w {
+            let i = (y * w + x) as usize;
+            if img[i] > 55.0 { img[i] = 55.0; sat[i] = 1; }
+        }}
+        let (rx, ry) = refine_centroid_excl(&img, w, h, 20.5, 19.5, 1.8, Some(&sat)).unwrap();
+        assert!((rx - 20.7).abs() < 0.25 && (ry - 19.3).abs() < 0.25, "({rx},{ry})");
+    }
 }
 
 
@@ -616,6 +948,15 @@ mod tests {
 /// 减去窗口边缘一圈的中位数作局部背景, 以 sigma 宽的高斯为权重迭代到收敛。
 /// 坐标约定同 `flood_detect` (像素 i 的中心在 i+0.5)。窗口越界或通量非正时返回 None。
 pub fn refine_centroid(img: &[f32], w: i32, h: i32, x: f32, y: f32, sigma: f32) -> Option<(f32, f32)> {
+    refine_centroid_excl(img, w, h, x, y, sigma, None)
+}
+
+/// 同 refine_centroid, 但 excl 掩码像素 (饱和剪切) 不进质心和与
+/// 背景环中位数。注意: 排除饱和核后若仍用中心高斯权重, 有效
+/// PSF 成 donut 形、迭代质心沿初始偏差方向发散 (单测实测);
+/// 故窗口含饱和像素时改无权重 bg 扣除截断质心, 由未饱和翼部
+/// 对称性定心。可用像素过少时返回 None (调用方保留原位置)。
+pub fn refine_centroid_excl(img: &[f32], w: i32, h: i32, x: f32, y: f32, sigma: f32, excl: Option<&[u8]>) -> Option<(f32, f32)> {
     if !x.is_finite() || !y.is_finite() || !sigma.is_finite() {
         return None;
     }
@@ -634,23 +975,30 @@ pub fn refine_centroid(img: &[f32], w: i32, h: i32, x: f32, y: f32, sigma: f32) 
         }
         // 局部背景: 窗口最外一圈的中位数
         let mut ring: Vec<f32> = Vec::with_capacity((8 * r) as usize);
+        let excl_at = |xx: i32, yy: i32| excl.map_or(false, |m| m.get((yy * w + xx) as usize).copied().unwrap_or(0) != 0);
         for d in -r..=r {
-            ring.push(img[((iy - r) * w + ix + d) as usize]);
-            ring.push(img[((iy + r) * w + ix + d) as usize]);
+            if !excl_at(ix + d, iy - r) { ring.push(img[((iy - r) * w + ix + d) as usize]); }
+            if !excl_at(ix + d, iy + r) { ring.push(img[((iy + r) * w + ix + d) as usize]); }
             if d > -r && d < r {
-                ring.push(img[((iy + d) * w + ix - r) as usize]);
-                ring.push(img[((iy + d) * w + ix + r) as usize]);
+                if !excl_at(ix - r, iy + d) { ring.push(img[((iy + d) * w + ix - r) as usize]); }
+                if !excl_at(ix + r, iy + d) { ring.push(img[((iy + d) * w + ix + r) as usize]); }
             }
         }
-        if ring.iter().any(|v| !v.is_finite()) {
+        if ring.len() < 8 || ring.iter().any(|v| !v.is_finite()) {
             return None;
         }
         ring.sort_by(|a, b| a.total_cmp(b));
         let bg = ring[ring.len() / 2] as f64;
         let inv = 1.0 / (2.0 * (sig as f64) * (sig as f64));
+        let has_excl = excl.is_some() && (iy - r + 1..=iy + r - 1)
+            .any(|yy| (ix - r + 1..=ix + r - 1).any(|xx| excl_at(xx, yy)));
         let (mut sf, mut sx, mut sy) = (0f64, 0f64, 0f64);
+        let (mut kept_px, mut total_px) = (0i32, 0i32);
         for yy in (iy - r + 1)..=(iy + r - 1) {
             for xx in (ix - r + 1)..=(ix + r - 1) {
+                total_px += 1;
+                if excl_at(xx, yy) { continue; }
+                kept_px += 1;
                 let px = xx as f64 + 0.5;
                 let py = yy as f64 + 0.5;
                 let d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
@@ -659,11 +1007,18 @@ pub fn refine_centroid(img: &[f32], w: i32, h: i32, x: f32, y: f32, sigma: f32) 
                 if !pix.is_finite() {
                     return None;
                 }
-                let v = (pix as f64 - bg) * wgt;
+                let v = if has_excl {
+                    (pix as f64 - bg).max(0.0)
+                } else {
+                    (pix as f64 - bg) * wgt
+                };
                 sf += v;
                 sx += v * px;
                 sy += v * py;
             }
+        }
+        if excl.is_some() && kept_px * 5 < total_px * 2 {
+            return None;
         }
         // NaN 时 sf<=0.0 为 false, 旧逻辑会返回 Some((NaN,NaN)) 靠外层碰巧拦截。
         if !sf.is_finite() || sf <= 0.0 || !sx.is_finite() || !sy.is_finite() {
@@ -730,4 +1085,36 @@ pub fn refine_stars_masked(
         }
     }).collect()
 
+}
+
+/// Mask-aware refinement that also excludes saturated pixels from the
+/// centroid sums (see refine_centroid_excl). Stars whose window is not
+/// fully valid, or that move >1.5px, keep their detection position.
+pub fn refine_stars_masked_excl(
+    gray: &[f32], w: i32, h: i32, stars: &[Star], sigma: f32, valid: &[u8], excl: Option<&[u8]>,
+) -> Vec<Star> {
+    let Some(n) = checked_pixel_count(w, h) else { return stars.to_vec(); };
+    if gray.len() != n || valid.len() != n {
+        return stars.to_vec();
+    }
+    let excl = excl.filter(|m| m.len() == n);
+    let r = (3.0 * sigma.clamp(0.6, 6.0)).ceil() as i32 + 2;
+    stars.iter().map(|s| {
+        let ix = s.x.floor() as i32;
+        let iy = s.y.floor() as i32;
+        if ix - r < 0 || iy - r < 0 || ix + r >= w || iy + r >= h {
+            return *s;
+        }
+        for yy in (iy-r)..=(iy+r) {
+            let start = (yy * w + ix-r) as usize;
+            let end = start + (2*r+1) as usize;
+            if valid[start..end].iter().any(|&v| v == 0) {
+                return *s;
+            }
+        }
+        match refine_centroid_excl(gray, w, h, s.x, s.y, sigma, excl) {
+            Some((rx, ry)) if (rx-s.x).hypot(ry-s.y) <= 1.5 => Star { x: rx, y: ry, ..*s },
+            _ => *s,
+        }
+    }).collect()
 }

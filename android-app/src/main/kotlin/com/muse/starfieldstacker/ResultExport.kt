@@ -217,6 +217,77 @@ internal class ResultExporter(private val context: Context) {
         }
     }
 
+    /**
+     * 延时 MP4 保存到相册 Movies/StarField (API>=29 MediaStore.Video,
+     * IS_PENDING 防半截文件; 旧版写公共 Movies 目录并扫描)。
+     * 返回写入字节数; 失败抛异常由调用方明示, 不静默。
+     */
+    fun saveVideoFile(name: String, source: File): Long {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val cv = ContentValues()
+            cv.put(MediaStore.Video.Media.DISPLAY_NAME, name)
+            cv.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            cv.put(MediaStore.Video.Media.IS_PENDING, 1)
+            cv.put(
+                MediaStore.Video.Media.RELATIVE_PATH,
+                Environment.DIRECTORY_MOVIES + "/StarField"
+            )
+            val uri = context.contentResolver.insert(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv
+            ) ?: throw java.io.IOException("无法创建相册视频文件")
+            val os = context.contentResolver.openOutputStream(uri)
+            if (os == null) {
+                try { context.contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                throw java.io.IOException("无法打开相册视频文件")
+            }
+            var count = 0L
+            try {
+                os.use { out ->
+                    FileInputStream(source).use { input ->
+                        val buf = ByteArray(1 shl 16)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n > 0) { out.write(buf, 0, n); count += n }
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                try { context.contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                throw e
+            }
+            try {
+                val done = ContentValues()
+                done.put(MediaStore.Video.Media.IS_PENDING, 0)
+                context.contentResolver.update(uri, done, null, null)
+            } catch (_: Exception) {}
+            return count
+        } else {
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_MOVIES
+                ), "StarField"
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val f = File(dir, name)
+            var count = 0L
+            FileOutputStream(f).use { out ->
+                FileInputStream(source).use { input ->
+                    val buf = ByteArray(1 shl 16)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (n > 0) { out.write(buf, 0, n); count += n }
+                    }
+                }
+            }
+            MediaScannerConnection.scanFile(
+                context, arrayOf(f.absolutePath), arrayOf("video/mp4"), null
+            )
+            return count
+        }
+    }
+
     private fun copyFileToStream(f: File, os: OutputStream) {
         FileInputStream(f).use { it.copyTo(os, 1 shl 16) }
     }

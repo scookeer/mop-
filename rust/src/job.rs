@@ -434,10 +434,13 @@ pub fn run_job(spec_path: &Path, result_path: &Path, prog: JobProg) -> i32 {
     };
     let spec = parse_spec(&text);
     // v3.1.4-diag 诊断开关管道: spec 键 diag_no_a1 / diag_no_chroma_stack
-    // 存在时为准, 翻译成引擎既有的 SF_NO_A1 / SF_NO_CHROMA_STACK 环境
-    // 开关 (§25 主机控制跑同语义, 引擎数值代码零改动); 键缺省时不动
-    // 环境, 主机 env 口径工作流保持。壳 (NativeEngine) 每次 stack 都
-    // 显式写两键 (0/1), 故真机上每趟状态都被钉死, 不受进程内残留影响。
+    // / tone_deepsky 存在时为准, 翻译成引擎既有的环境开关 (§25 主机
+    // 控制跑同语义, 引擎数值代码零改动)。壳 (NativeEngine) 每次 stack
+    // 恒写 tone_deepsky=0/1 钉死每趟状态; diag 两键壳不写, 仅主机用。
+    // 键缺省时: 主机预置的 env 保持 (env 口径 A/B 工作流), 但上一趟
+    // spec 写进 env 的值必须清掉 —— 否则同进程内上一趟纯天空的
+    // SF_TONE_DEEPSKY=1 会串到后续地景/手动关开关的趟次 (旧版壳
+    // 关时不写键 + 此处缺省不动 env, 深空调性关不掉, 强停才恢复)。
     apply_diag_switches(&spec);
     let mut result = JobResult::new();
     result.set("engine_crate_version", ENGINE_CRATE_VERSION);
@@ -480,29 +483,45 @@ pub fn run_job(spec_path: &Path, result_path: &Path, prog: JobProg) -> i32 {
 }
 
 /// v3.1.4-diag: 把 spec 的诊断开关翻译到引擎环境开关 (见 run_job)。
+///
+/// 残留守卫: 记录哪些 env 是上一趟 spec 写进去的。键缺省时只清
+/// 这类残留, 主机在进程启动前预置的 env (A/B 工作流) 不动; 键
+/// 显式给出时以 spec 为准并更新记录。旧实现缺省不动 env, 而壳
+/// 旧版 tone_deepsky 关时不写键, 导致深空调性同进程内关不掉。
 fn apply_diag_switches(spec: &Spec) {
-    // v68.34: jpg_neut 为强度值 (0 关), 原样透传 env
-    if let Some(v) = spec.get("jpg_neut") {
-        std::env::set_var("SF_JPG_NEUT", v);
-    }
-    // v68.37: ds_bg_sub 深空背景扣除量 (0 关, 缺省自适应), 透传 env
-    if let Some(v) = spec.get("ds_bg_sub") {
-        std::env::set_var("SF_DS_BG_SUB", v);
-    }
-    // v68.39: ds_tex 深空纹理保全 (0 关回旧口径, 缺省深空档开), 透传 env
-    if let Some(v) = spec.get("ds_tex") {
-        std::env::set_var("SF_DS_TEX", v);
-    }
-    for (key, env_name) in [
-        ("diag_no_a1", "SF_NO_A1"),
-        ("diag_no_chroma_stack", "SF_NO_CHROMA_STACK"),
-        ("tone_deepsky", "SF_TONE_DEEPSKY"),
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SPEC_SET: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut spec_set = SPEC_SET
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // (spec 键, env 名, 布尔语义: 值=="1" 才 set, 否则 remove;
+    //  非布尔为强度值原样透传: jpg_neut v68.34 / ds_bg_sub
+    //  v68.37 深空背景扣除量 / ds_tex v68.39 深空纹理保全)
+    for (key, env_name, is_bool) in [
+        ("jpg_neut", "SF_JPG_NEUT", false),
+        ("ds_bg_sub", "SF_DS_BG_SUB", false),
+        ("ds_tex", "SF_DS_TEX", false),
+        ("diag_no_a1", "SF_NO_A1", true),
+        ("diag_no_chroma_stack", "SF_NO_CHROMA_STACK", true),
+        ("tone_deepsky", "SF_TONE_DEEPSKY", true),
+        // v70: Winsorized 拒绝高级选项 (默认关=legacy 保锚)
+        ("reject_winsor", "SF_REJECT_MODE", true),
     ] {
-        if let Some(v) = spec.get(key) {
-            if v == "1" {
-                std::env::set_var(env_name, "1");
-            } else {
+        match spec.get(key) {
+            Some(v) if !is_bool || v == "1" => {
+                std::env::set_var(env_name, if is_bool { "1" } else { v });
+                spec_set.insert(key);
+            }
+            Some(_) => {
                 std::env::remove_var(env_name);
+                spec_set.remove(key);
+            }
+            None => {
+                if spec_set.remove(key) {
+                    std::env::remove_var(env_name);
+                }
             }
         }
     }
@@ -539,7 +558,185 @@ fn diag_summary_line() -> String {
 
 #[cfg(test)]
 mod engine_crate_version_tests {
-    use super::{run_job, ENGINE_CRATE_VERSION};
+    use super::{apply_diag_switches, parse_spec, run_job, ENGINE_CRATE_VERSION};
+
+    /// env 是进程全局状态: 两个 tone_deepsky 测试串行跑, 防互相串扰。
+    fn tone_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+
+    /// env 是进程全局状态, 而 cargo test 并行跑其它渲染测试:
+    /// tone 测试在子进程里跑本体 (重跑自身单个测试), 父进程
+    /// 不碰 SF_TONE_DEEPSKY, 免得串扰并行测试的调性输出。
+    /// 返回 true = 已在子进程完成 (父进程直接通过)。
+    fn tone_test_in_child(name: &str) -> bool {
+        if std::env::var("SF_TONE_TEST_CHILD").as_deref() == Ok(name) {
+            return false;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture"])
+            .env("SF_TONE_TEST_CHILD", name)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "子进程 {name} 失败:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        true
+    }
+
+    /// 深空调性关不掉回归: 同进程内纯天空趟 (tone_deepsky=1) 后,
+    /// 下一趟 spec 不带键 (旧壳关时不写 / 地景) 或显式 0, env 残留
+    /// 必须清掉; 主机预置 env 且无前趟 spec 写入时缺省保持。
+    #[test]
+    fn tone_deepsky_env_residue_cleared_between_jobs() {
+        if tone_test_in_child("job::engine_crate_version_tests::tone_deepsky_env_residue_cleared_between_jobs") {
+            return;
+        }
+        let _guard = tone_env_lock();
+        let saved = std::env::var("SF_TONE_DEEPSKY").ok();
+        // 主机预置 + 缺省: 保持 (env 口径 A/B 工作流)
+        std::env::set_var("SF_TONE_DEEPSKY", "1");
+        apply_diag_switches(&parse_spec("job=stack\nmode=0\n"));
+        assert_eq!(std::env::var("SF_TONE_DEEPSKY").as_deref(), Ok("1"));
+        // 纯天空趟开 -> 地景趟缺省: 残留清除
+        apply_diag_switches(&parse_spec("job=stack\nmode=1\ntone_deepsky=1\n"));
+        assert_eq!(std::env::var("SF_TONE_DEEPSKY").as_deref(), Ok("1"));
+        apply_diag_switches(&parse_spec("job=stack\nmode=0\n"));
+        assert!(std::env::var("SF_TONE_DEEPSKY").is_err());
+        // 开 -> 手动关显式 0: 清除; 再缺省仍关
+        apply_diag_switches(&parse_spec("job=stack\nmode=1\ntone_deepsky=1\n"));
+        apply_diag_switches(&parse_spec("job=stack\nmode=1\ntone_deepsky=0\n"));
+        assert!(std::env::var("SF_TONE_DEEPSKY").is_err());
+        apply_diag_switches(&parse_spec("job=stack\nmode=1\n"));
+        assert!(std::env::var("SF_TONE_DEEPSKY").is_err());
+        match saved {
+            Some(v) => std::env::set_var("SF_TONE_DEEPSKY", v),
+            None => std::env::remove_var("SF_TONE_DEEPSKY"),
+        }
+    }
+
+    /// 同进程连续两任务回归 (用户报告原景): 先纯天空深空调性开,
+    /// 再地景关 (spec 不带 tone_deepsky 键 = 旧壳关时写法; 新壳写
+    /// 显式 0 亦须同结果), 第二趟输出须与冷启动单独跑地景逐字节
+    /// 一致。修复前第二趟带 SF_TONE_DEEPSKY 残留, 本测试失败。
+    /// 合成地景帧: 天空渐变 + 星点逐帧漂移 + 固定山脊剪影。
+    #[test]
+    fn consecutive_sky_then_landscape_matches_cold_landscape() {
+        if tone_test_in_child("job::engine_crate_version_tests::consecutive_sky_then_landscape_matches_cold_landscape") {
+            return;
+        }
+        let _guard = tone_env_lock();
+        let saved = std::env::var("SF_TONE_DEEPSKY").ok();
+        std::env::remove_var("SF_TONE_DEEPSKY");
+        let dir = temp_path("tone-leak");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (384usize, 288usize);
+        // 确定性伪随机星表 (xorshift64*)
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = move || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            ((seed.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let stars: Vec<(f64, f64, f64)> = (0..140)
+            .map(|_| (10.0 + rnd() * (w as f64 - 20.0), 8.0 + rnd() * h as f64 * 0.54, 60.0 + rnd() * 140.0))
+            .collect();
+        let mut frame_paths = Vec::new();
+        for i in 0..4 {
+            let (dx, dy) = (i as f64 * 1.5, i as f64 * 0.7);
+            let mut buf = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let horizon = h as f64 * 0.70 + 14.0 * (x as f64 / w as f64 * 5.0).sin();
+                    let v = if y as f64 > horizon {
+                        9.0 + (y as f64 - horizon) * 0.02
+                    } else {
+                        34.0 - 16.0 * (y as f64 / h as f64)
+                    };
+                    let o = (y * w + x) * 4;
+                    buf[o] = (v * 1.15).clamp(0.0, 255.0) as u8; // B
+                    buf[o + 1] = v.clamp(0.0, 255.0) as u8; // G
+                    buf[o + 2] = (v * 0.92).clamp(0.0, 255.0) as u8; // R
+                    buf[o + 3] = 255;
+                }
+            }
+            for &(sx, sy, amp) in &stars {
+                let (cx, cy) = (sx + dx, sy + dy);
+                for yy in (cy as i32 - 6)..=(cy as i32 + 6) {
+                    for xx in (cx as i32 - 6)..=(cx as i32 + 6) {
+                        if xx >= 0 && (xx as usize) < w && yy >= 0 && (yy as usize) < h {
+                            let d2 = (xx as f64 + 0.5 - cx).powi(2) + (yy as f64 + 0.5 - cy).powi(2);
+                            let add = amp * (-d2 / (2.0 * 1.4f64.powi(2))).exp();
+                            let o = (yy as usize * w + xx as usize) * 4;
+                            for c in 0..3 {
+                                buf[o + c] = (buf[o + c] as f64 + add).min(255.0) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            let p = dir.join(format!("f{i}.argb"));
+            std::fs::write(&p, &buf).unwrap();
+            frame_paths.push(p);
+        }
+        // tone: None = spec 不带键 (旧壳关), Some(0/1) = 显式
+        let run = |name: &str, mode: i32, tone: Option<i32>| -> Vec<u8> {
+            let mut spec = format!(
+                "job=stack\nengine=linear\nmode={mode}\nground_denoise=1\n\
+                 remove_gradient=1\nmeteor=1\npurity=1\nenhance=1\nmw=1\n\
+                 sky_flatten=1\nexport_float=0\n"
+            );
+            if let Some(t) = tone {
+                spec.push_str(&format!("tone_deepsky={t}\n"));
+            }
+            spec.push_str(&format!(
+                "horizon_offset=0.0\ngradient_level=1\ndenoise_level=0\n\
+                 width={w}\nheight={h}\ntemp_dir={}\nout_prefix={}\n",
+                dir.display(),
+                dir.join(name).display()
+            ));
+            for p in &frame_paths {
+                spec.push_str(&format!("frame=argb:{}\n", p.display()));
+            }
+            let spec_path = dir.join(format!("{name}.spec"));
+            let result_path = dir.join(format!("{name}.result"));
+            std::fs::write(&spec_path, spec).unwrap();
+            let mut prog = |_: i32, _: i32, _: &str| {};
+            assert_eq!(run_job(&spec_path, &result_path, &mut prog), 0, "{name} 应成功");
+            let result = std::fs::read_to_string(&result_path).unwrap();
+            assert!(result.lines().any(|l| l == "ok=1"), "{name} result: {result}");
+            std::fs::read(dir.join(format!("{name}.argb"))).unwrap()
+        };
+        // 冷启动地景 (进程内此前无纯天空趟)
+        let cold = run("land_cold", 0, None);
+        // 同进程: 纯天空深空调性开 -> 地景关 (不带键 / 显式 0 各一趟)
+        let _sky = run("sky_on", 1, Some(1));
+        let after_absent = run("land_after_absent", 0, None);
+        let _sky2 = run("sky_on2", 1, Some(1));
+        let after_explicit0 = run("land_after_expl0", 0, Some(0));
+        let diff = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+        assert_eq!(
+            diff(&cold, &after_absent), 0,
+            "纯天空后地景(不带键)与冷启动地景应逐字节一致, 实差 {}/{} 字节",
+            diff(&cold, &after_absent), cold.len()
+        );
+        assert_eq!(
+            diff(&cold, &after_explicit0), 0,
+            "纯天空后地景(显式0)与冷启动地景应逐字节一致, 实差 {}/{} 字节",
+            diff(&cold, &after_explicit0), cold.len()
+        );
+        match saved {
+            Some(v) => std::env::set_var("SF_TONE_DEEPSKY", v),
+            None => std::env::remove_var("SF_TONE_DEEPSKY"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn temp_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -982,6 +1179,95 @@ fn job_export_float(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
     rc
 }
 
+/// 重采样核解析 (纯函数, 可单测): 优先级 env SF_INTERP_KERNEL >
+/// spec interp_kernel > 旧键 interp_cubic=0/1 (Android 壳现行
+/// 下发) > 分模式默认。返回 (实际核, requested 来源明示, note);
+/// 无效值回退默认且 note 非空进 summary, 不静默。
+fn resolve_interp_kernel(
+    env_v: Option<&str>,
+    spec_v: Option<&str>,
+    cubic_v: Option<&str>,
+    default_kernel: crate::aligner::ResampleKernel,
+) -> (crate::aligner::ResampleKernel, String, String) {
+    use crate::aligner::ResampleKernel;
+    fn clean<'a>(v: Option<&'a str>) -> Option<&'a str> {
+        v.filter(|x| !x.trim().is_empty())
+    }
+    if let Some(v) = clean(env_v) {
+        return match ResampleKernel::parse(v) {
+            Some(k) => (k, format!("env:{v}"), String::new()),
+            None => (
+                default_kernel,
+                format!("env:{v}"),
+                format!(
+                    "SF_INTERP_KERNEL={v} 无法识别 (bilinear/cubic/lanczos3), 已回退默认 {}",
+                    default_kernel.name()
+                ),
+            ),
+        };
+    }
+    if let Some(v) = clean(spec_v) {
+        return match ResampleKernel::parse(v) {
+            Some(k) => (k, format!("spec:{v}"), String::new()),
+            None => (
+                default_kernel,
+                format!("spec:{v}"),
+                format!(
+                    "interp_kernel={v} 无法识别 (bilinear/cubic/lanczos3), 已回退默认 {}",
+                    default_kernel.name()
+                ),
+            ),
+        };
+    }
+    if let Some(v) = cubic_v {
+        let k = if v == "1" {
+            ResampleKernel::Cubic
+        } else {
+            ResampleKernel::Bilinear
+        };
+        return (k, format!("spec:interp_cubic={v}"), String::new());
+    }
+    (default_kernel, "default".to_string(), String::new())
+}
+
+#[cfg(test)]
+mod interp_kernel_tests {
+    use super::resolve_interp_kernel;
+    use crate::aligner::ResampleKernel::*;
+
+    #[test]
+    fn priority_env_spec_legacy_default() {
+        // env 压 spec 与旧键
+        let (k, req, note) = resolve_interp_kernel(Some("lanczos3"), Some("bilinear"), Some("1"), Cubic);
+        assert_eq!((k, req.as_str(), note.is_empty()), (Lanczos3, "env:lanczos3", true));
+        // spec 压旧键
+        let (k, req, _) = resolve_interp_kernel(None, Some("cubic"), Some("0"), Bilinear);
+        assert_eq!((k, req.as_str()), (Cubic, "spec:cubic"));
+        // 旧键兼容
+        let (k, req, _) = resolve_interp_kernel(None, None, Some("1"), Bilinear);
+        assert_eq!((k, req.as_str()), (Cubic, "spec:interp_cubic=1"));
+        let (k, _, _) = resolve_interp_kernel(None, None, Some("0"), Cubic);
+        assert_eq!(k, Bilinear);
+        // 默认
+        let (k, req, _) = resolve_interp_kernel(None, None, None, Cubic);
+        assert_eq!((k, req.as_str()), (Cubic, "default"));
+        // 空值视为未设
+        let (k, req, _) = resolve_interp_kernel(Some(" "), Some(""), None, Bilinear);
+        assert_eq!((k, req.as_str()), (Bilinear, "default"));
+    }
+
+    #[test]
+    fn invalid_value_falls_back_with_note() {
+        let (k, req, note) = resolve_interp_kernel(None, Some("sinc"), None, Cubic);
+        assert_eq!(k, Cubic);
+        assert_eq!(req, "spec:sinc");
+        assert!(note.contains("无法识别") && note.contains("cubic"), "{note}");
+        let (k, _, note) = resolve_interp_kernel(Some("x"), Some("lanczos3"), None, Bilinear);
+        assert_eq!(k, Bilinear);
+        assert!(!note.is_empty());
+    }
+}
+
 fn lin_options(spec: &Spec) -> LinOptions {
     let mut opt = LinOptions::default();
     opt.mode = spec.get_i32("mode", 0);
@@ -1107,14 +1393,29 @@ fn lin_options(spec: &Spec) -> LinOptions {
         }
     }
     opt.exclude_aspect = spec.get("excl_aspect").and_then(|s| s.trim().parse().ok()).unwrap_or(0.0);
-    // 重采样核: interp_cubic=1 启用 Catmull-Rom 双三次。
-    // v68.42 M45 线定版: 深空档 (mode1+tone_deepsky) 默认开 —
-    // 双线性 warp 吃像素尺度是 hp 超 Siril 的结构性来源之一
-    // (cubic 全量臂 lap/hp 2.10->2.22, rel_noise +17% 为代价,
-    // 与 B19/色度弱化/频带再平衡组合后 hp13.5/lap35.9/p40 184
-    // 对 Siril 13.51/33.38/172); interp_cubic=0 可回双线性。
-    // 地景/纯天空档默认不变 (双线性基线逐字节)。
-    opt.interp_cubic = spec.get_bool("interp_cubic", opt.mode == 1 && opt.deepsky);
+    // 重采样核三态 (审计 Phase2/3 第3项): 优先级与默认策略
+    // 见 resolve_interp_kernel; v70 策略 A (用户拍板): 深空档
+    // (mode=1 且 tone_deepsky 开, 含纯天空深空档) 默认 Lanczos3
+    // (全量验证 lap/prom40 四组胜 cubic, 代价 warp 2.89x cubic/
+    // 叠加段 +16~18%/hp +2~5%); 地景与纯天空非深空档 Bilinear
+    // (锚逐字节不变); cubic 保留 spec/env 可选。
+    {
+        use crate::aligner::ResampleKernel;
+        let default_kernel = if opt.mode == 1 && opt.deepsky {
+            ResampleKernel::Lanczos3
+        } else {
+            ResampleKernel::Bilinear
+        };
+        let (kernel, requested, note) = resolve_interp_kernel(
+            std::env::var("SF_INTERP_KERNEL").ok().as_deref(),
+            spec.get("interp_kernel"),
+            spec.get("interp_cubic"),
+            default_kernel,
+        );
+        opt.interp_kernel = kernel;
+        opt.interp_kernel_requested = requested;
+        opt.interp_kernel_note = note;
+    }
     // v68.45 深空 drizzle: spec drizzle_scale=1.5/2.0 (0/1 关,
     // 默认关逐字节不变) + drizzle_pixfrac (默认 0.8, 钳 0.3..1)。
     // env SF_DRIZZLE_SCALE/SF_DRIZZLE_PIXFRAC 覆盖 (主机 A/B)。
@@ -1130,7 +1431,7 @@ fn lin_options(spec: &Spec) -> LinOptions {
             opt.drizzle_pixfrac = x.clamp(0.3, 1.0);
         }
     }
-    // drizzle 核替代 warp 重采样: interp_cubic 在 drizzle 下无作用
+    // drizzle 核替代 warp 重采样: interp_kernel 在 drizzle 下无作用
     // (核样本不走 warp), 保持原值供摘要/指纹区分, 不静默改参。
     // 彩噪: 色度收缩档位 0..3 (0 = 现行基线) / 单通道彩点抑制。
     opt.chroma_nr = spec.get_i32("chroma_nr", 0).clamp(0, 3);
@@ -1523,6 +1824,26 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
     {
         return Err("已开启主暗场相减 (dark_subtract) 但未选择暗场/偏置帧; 请先选暗场帧 (深空同曝光同温), 或关闭该开关。".into());
     }
+    // 校准路径: v70 用户拍板默认旧 RGB 路径 (legacy), CFA 拜耳域
+    // 为实验 opt-in (SF_CALIB_CFA=1/spec calib_cfa=1; 全量验证
+    // M31 掉帧/过校正与 M42 边缘亮点两异常归因中); 显式要求
+    // CFA 却无校准帧时报错不静默。
+    let calib_counts = (
+        calib_list(spec, "calib_dark").len(),
+        calib_list(spec, "calib_bias").len(),
+        calib_list(spec, "calib_flat").len(),
+    );
+    let has_calib = calib_counts.0 + calib_counts.1 + calib_counts.2 > 0;
+    let (calib_cfa, calib_cfa_forced) = calib_cfa_mode(spec)?;
+    if calib_cfa_forced && !has_calib {
+        return Err("已显式要求 CFA 校准 (SF_CALIB_CFA=1/calib_cfa=1) 但未选择暗场/偏置/平场帧; 请先选校准帧, 或去掉该要求。".into());
+    }
+    set_calib_diag(
+        result,
+        if !has_calib { "none" } else if calib_cfa { "cfa" } else { "rgb-legacy" },
+        calib_counts,
+        None,
+    );
     let mut prog2 = |d: i32, t: i32, s: &str| prog(d, t, s);
     // diag: 逐帧顺时针旋转角 (0=不旋转); 归一路径在 stack_mixed
     // 内覆盖为实际值, 其余路径全 0。
@@ -1534,7 +1855,7 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
     // 同宽高比不同分辨率仍按旧口径报错 (不借旋转路径静默缩放)。
     if pure_group_needs_rotation(spec) {
         return stack_mixed(spec, result, &mut opt, w_spec, h_spec,
-            dark_subtract, &ckpt_note, &out_prefix, true, &mut prog2);
+            dark_subtract, calib_cfa, &ckpt_note, &out_prefix, true, &mut prog2);
     }
     if all_dng {
         let paths: Vec<PathBuf> = spec.frames.iter().map(|(_, p)| PathBuf::from(p)).collect();
@@ -1570,10 +1891,7 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
             r.summary.push_str(&gaps);
             return finish_linear(result, r, &out_prefix);
         }
-        let (w, h) = (linear::LinearSource::width(&src), linear::LinearSource::height(&src));
-        let (cal, note, defects) = build_calib(&dark_paths, &bias_paths, &flat_paths, w, h, src.probes[0].orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
         let mut light = DngSource::new(src.paths.clone(), opt.hot_filter)?;
-        light.defects = defects;
         if !vignette {
             strip_gain_maps(&mut light);
         }
@@ -1582,8 +1900,23 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
         let cache_guard = light.cache_tag().map(|(dir, tag)| DngCacheCleanup {
             dir, tag, frames: light.paths.len(),
         });
-        let mut csrc = calib::CalibSource::new(Box::new(light), std::sync::Arc::new(cal));
-        let rr = linear::stack(&mut csrc, &opt, &mut prog2);
+        let (mut csrc, note): (Box<dyn LinearSource>, String) = if calib_cfa {
+            let (cal, note, defects) = build_calib_cfa(
+                &dark_paths, &bias_paths, &flat_paths, &src.probes, 0,
+                vignette, dark_subtract, &mut prog2)?;
+            set_calib_diag(result, "cfa",
+                (dark_paths.len(), bias_paths.len(), flat_paths.len()),
+                Some(&cal.stats));
+            light.cfa = Some(cal);
+            light.defects = defects;
+            (Box::new(light), note)
+        } else {
+            let (w, h) = (linear::LinearSource::width(&src), linear::LinearSource::height(&src));
+            let (cal, note, defects) = build_calib(&dark_paths, &bias_paths, &flat_paths, w, h, src.probes[0].orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
+            light.defects = defects;
+            (Box::new(calib::CalibSource::new(Box::new(light), std::sync::Arc::new(cal))), note)
+        };
+        let rr = linear::stack(csrc.as_mut(), &opt, &mut prog2);
         drop(csrc);
         drop(cache_guard);
         let mut r = rr?;
@@ -1614,19 +1947,32 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
                 let probe_src = crate::camraw::CameraRawSource::new(paths.clone(), opt.hot_filter)?;
                 let (w, h) = (linear::LinearSource::width(&probe_src), linear::LinearSource::height(&probe_src));
                 let light_orientation = probe_src.probes[0].orientation;
+                let light_probes = probe_src.probes.clone();
                 drop(probe_src);
                 let vignette = spec.get_bool("vignette", true);
-                let (cal, note, defects) =
-                    build_calib(&dark_paths, &bias_paths, &flat_paths, w, h, light_orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
                 let mut light = crate::camraw::CameraRawSource::new(paths, opt.hot_filter)?;
-                light.defects = defects;
                 let (cache_note, reserved) = maybe_enable_cache_camraw(&mut light, &opt.temp_dir);
                 opt.space_reserved_bytes = reserved;
                 let cache_guard = light.cache_tag().map(|(dir, tag)| DngCacheCleanup {
                     dir, tag, frames: light.paths.len(),
                 });
-                let mut csrc = calib::CalibSource::new(Box::new(light), std::sync::Arc::new(cal));
-                let rr = linear::stack(&mut csrc, &opt, &mut prog2);
+                let (mut csrc, note): (Box<dyn LinearSource>, String) = if calib_cfa {
+                    let (cal, note, defects) = build_calib_cfa(
+                        &dark_paths, &bias_paths, &flat_paths, &light_probes, 0,
+                        vignette, dark_subtract, &mut prog2)?;
+                    set_calib_diag(result, "cfa",
+                        (dark_paths.len(), bias_paths.len(), flat_paths.len()),
+                        Some(&cal.stats));
+                    light.cfa = Some(cal);
+                    light.defects = defects;
+                    (Box::new(light), note)
+                } else {
+                    let (cal, note, defects) =
+                        build_calib(&dark_paths, &bias_paths, &flat_paths, w, h, light_orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
+                    light.defects = defects;
+                    (Box::new(calib::CalibSource::new(Box::new(light), std::sync::Arc::new(cal))), note)
+                };
+                let rr = linear::stack(csrc.as_mut(), &opt, &mut prog2);
                 drop(csrc);
                 drop(cache_guard);
                 let mut r = rr?;
@@ -1654,7 +2000,7 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
         let r = linear::stack(&mut src, &opt, &mut prog2)?;
         finish_linear(result, r, &out_prefix)
     } else {
-        stack_mixed(spec, result, &mut opt, w_spec, h_spec, dark_subtract, &ckpt_note, &out_prefix, false, &mut prog2)
+        stack_mixed(spec, result, &mut opt, w_spec, h_spec, dark_subtract, calib_cfa, &ckpt_note, &out_prefix, false, &mut prog2)
     }
 }
 
@@ -1781,6 +2127,7 @@ fn stack_mixed(
     w_spec: i32,
     h_spec: i32,
     dark_subtract: bool,
+    calib_cfa: bool,
     ckpt_note: &str,
     out_prefix: &str,
     pure_rotate: bool,
@@ -1882,28 +2229,50 @@ fn stack_mixed(
     let rr = if dark_paths.is_empty() && bias_paths.is_empty() && flat_paths.is_empty() {
         linear::stack(&mut src, opt, &mut prog2)
     } else {
-        // 校准主帧须变换到画布 (多数帧) 方向, 不是首帧方向:
-        // 首帧横幅时按首帧方向建主帧会与竖画布逐像素错位。
-        let light_orientation = if src.canvas_orientation() != 0 {
-            src.canvas_orientation()
+        if calib_cfa {
+            // CFA 主帧在传感器坐标, 与画布方向/旋转无关; RAW 亮场
+            // 传感器须一致, JPG 帧跳过并明示。
+            let mut light_probes: Vec<dng::Probe> = Vec::new();
+            if let Some(d) = src.dng_mut() {
+                light_probes.extend(d.probes.iter().cloned());
+            }
+            #[cfg(feature = "camraw")]
+            if let Some(r) = src.raw_mut() {
+                light_probes.extend(r.probes.iter().cloned());
+            }
+            let (cal, cal_note, defects) = build_calib_cfa(
+                &dark_paths, &bias_paths, &flat_paths, &light_probes, n_argb,
+                vignette, dark_subtract, &mut prog2)?;
+            set_calib_diag(result, "cfa",
+                (dark_paths.len(), bias_paths.len(), flat_paths.len()),
+                Some(&cal.stats));
+            note.push_str(&cal_note);
+            src.set_cfa(Some(cal), defects);
+            linear::stack(&mut src, opt, &mut prog2)
         } else {
-            (0..src.count())
-                .map(|i| src.frame_orientation(i))
-                .find(|&o| o != 0)
-                .unwrap_or(1)
-        };
-        let (cal, cal_note, defects) = build_calib(
-            &dark_paths, &bias_paths, &flat_paths, src.w, src.h,
-            light_orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
-        note.push_str(&cal_note);
-        if n_argb > 0 {
-            note.push_str("校准注明: 平场/主暗场按画布逐像素作用于全部帧, JPG 帧为已成像数据, 该校正对其为近似\n");
+            // 校准主帧须变换到画布 (多数帧) 方向, 不是首帧方向:
+            // 首帧横幅时按首帧方向建主帧会与竖画布逐像素错位。
+            let light_orientation = if src.canvas_orientation() != 0 {
+                src.canvas_orientation()
+            } else {
+                (0..src.count())
+                    .map(|i| src.frame_orientation(i))
+                    .find(|&o| o != 0)
+                    .unwrap_or(1)
+            };
+            let (cal, cal_note, defects) = build_calib(
+                &dark_paths, &bias_paths, &flat_paths, src.w, src.h,
+                light_orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
+            note.push_str(&cal_note);
+            if n_argb > 0 {
+                note.push_str("校准注明: 平场/主暗场按画布逐像素作用于全部帧, JPG 帧为已成像数据, 该校正对其为近似\n");
+            }
+            src.set_defects(defects);
+            let mut csrc = calib::CalibSource::new(Box::new(src), std::sync::Arc::new(cal));
+            let r = linear::stack(&mut csrc, opt, &mut prog2);
+            drop(csrc);
+            r
         }
-        src.set_defects(defects);
-        let mut csrc = calib::CalibSource::new(Box::new(src), std::sync::Arc::new(cal));
-        let r = linear::stack(&mut csrc, opt, &mut prog2);
-        drop(csrc);
-        r
     };
     drop(guards);
     let mut r = rr?;
@@ -2435,6 +2804,316 @@ fn calib_mem_budget() -> u64 {
     1024 * 1024 * 1024
 }
 
+
+/// 校准路径选择 (审计 Phase3-1): v70 默认旧 RGB 路径 (去马赛克后
+/// f16 暗场 + 16px 粗平场); SF_CALIB_CFA=1 或 spec calib_cfa=1
+/// 显式开 CFA 拜耳域逐像素 (实验 opt-in, 无校准帧时报错,
+/// 不静默当无校准)。env 优先于 spec; 非法值明确报错。
+/// 返回 (是否 CFA, 是否显式要求)。
+fn calib_cfa_mode(spec: &Spec) -> Result<(bool, bool), String> {
+    if let Ok(v) = std::env::var("SF_CALIB_CFA") {
+        return match v.trim() {
+            "1" => Ok((true, true)),
+            "0" => Ok((false, false)),
+            other => Err(format!(
+                "SF_CALIB_CFA 取值非法: {:?} (应为 1=CFA 拜耳域校准, 0=旧 RGB 校准)",
+                other
+            )),
+        };
+    }
+    match spec.get("calib_cfa") {
+        None => Ok((false, false)),
+        Some("1") => Ok((true, true)),
+        Some("0") => Ok((false, false)),
+        Some(other) => Err(format!(
+            "spec calib_cfa 取值非法: {:?} (应为 1 或 0)",
+            other
+        )),
+    }
+}
+
+/// diag 校准键 (恒写 calib_path; 有校准帧时带帧数, CFA 时带
+/// 坏点/平场统计): 界面/对账据此区分实际生效路径, 不静默。
+fn set_calib_diag(
+    result: &mut JobResult,
+    path: &str,
+    counts: (usize, usize, usize),
+    stats: Option<&calib::CfaStats>,
+) {
+    result.kv.retain(|(k, _)| !k.starts_with("calib_"));
+    result.set("calib_path", path);
+    // v70: requested/effective 明示 (CFA 为实验 opt-in)
+    result.set("calib_effective", path);
+    result.set(
+        "calib_requested",
+        match path {
+            "cfa" => "cfa(opt-in)",
+            "none" => "none",
+            _ => "legacy(default)",
+        },
+    );
+    result.set_i64("calib_dark_frames", counts.0 as i64);
+    result.set_i64("calib_bias_frames", counts.1 as i64);
+    result.set_i64("calib_flat_frames", counts.2 as i64);
+    if let Some(st) = stats {
+        result.set_i64("calib_dark_subtracted", if st.dark_subtracted { 1 } else { 0 });
+        result.set_i64("calib_bias_subtracted", if st.bias_subtracted { 1 } else { 0 });
+        result.set_i64("calib_defects_hot", st.hot_defects as i64);
+        result.set_i64("calib_defects_cold", st.cold_defects as i64);
+        result.set_i64("calib_defects_flat", st.flat_defects as i64);
+        result.set_i64("calib_defects_rejected", if st.defects_rejected { 1 } else { 0 });
+        result.set("calib_flat_corner_center", &format!("{:.4}", st.flat_corner_center));
+        result.set_i64("calib_flat_clamped", st.flat_clamped as i64);
+    }
+}
+
+/// 校准帧 Bayer 加载 (DNG 原生 / 相机 RAW LibRaw, 与亮场同口径)。
+fn load_calib_bayer(path: &Path) -> Result<(dng::Probe, Vec<u16>), String> {
+    if calib_is_dng(path) {
+        let data = std::fs::read(path)
+            .map_err(|e| format!("读取失败 ({}): {}", path.display(), e))?;
+        let p = dng::probe(&data);
+        if !p.supported {
+            return Err(format!("不是受支持的 RAW DNG ({})", path.display()));
+        }
+        let bayer = dng::decode_bayer(&data, &p).map_err(|e| e.0)?;
+        return Ok((p, bayer));
+    }
+    #[cfg(feature = "camraw")]
+    {
+        let (meta, kind, bayer) = crate::camraw::decode(path)?;
+        if kind != 0 {
+            return Err(format!(
+                "数据为 {} 通道而非 Bayer 单通道 ({}), CFA 校准不支持",
+                crate::camraw::kind_name(kind),
+                path.display()
+            ));
+        }
+        let p = crate::camraw::meta_to_probe(&meta)?;
+        Ok((p, bayer))
+    }
+    #[cfg(not(feature = "camraw"))]
+    {
+        Err(format!(
+            "校准帧为相机 RAW 但此构建未启用直读 ({}; 主机 sfcli 需 --features camraw)",
+            path.display()
+        ))
+    }
+}
+
+/// CFA 拜耳域校准构建: 三类主帧 (传感器坐标 f32 截尾均值) ->
+/// calib::build_cfa (坏点检测/subtract/flat_norm)。light_probes
+/// 为全部 RAW 亮场探针, 传感器尺寸/CFA 相位须一致, 否则明确
+/// 报错 (JPG 帧无拜耳域, 由调用方计数并在摘要明示跳过)。
+#[allow(clippy::too_many_arguments)]
+fn build_calib_cfa(
+    dark: &[PathBuf],
+    bias: &[PathBuf],
+    flat: &[PathBuf],
+    light_probes: &[dng::Probe],
+    n_argb: usize,
+    vignette: bool,
+    dark_subtract: bool,
+    prog: &mut linear::Prog,
+) -> Result<
+    (
+        std::sync::Arc<calib::CfaCalib>,
+        String,
+        Option<std::sync::Arc<Vec<u32>>>,
+    ),
+    String,
+> {
+    let light = light_probes
+        .first()
+        .ok_or("CFA 校准需要至少一张 RAW/DNG 亮场")?;
+    for (i, p) in light_probes.iter().enumerate() {
+        if p.width != light.width || p.height != light.height || p.cfa_ch != light.cfa_ch {
+            return Err(format!(
+                "CFA 校准亮场传感器不一致: 第 {} 张 RAW 亮场 {}×{} 相位 {:?}, 基准 {}×{} 相位 {:?}; \
+                 CFA 主帧只能校准同传感器帧, 请分组处理或 SF_CALIB_CFA=0 回旧 RGB 校准路径",
+                i + 1, p.width, p.height, p.cfa_ch, light.width, light.height, light.cfa_ch
+            ));
+        }
+    }
+    let (w, h) = (light.width, light.height);
+    let px = (w.max(0) as u64).saturating_mul(h.max(0) as u64);
+    // 峰值估算 (B/px): 已保留主帧 (每类 4) + 建主帧瞬时
+    // (sum4+max2+min2+输出4+当前帧 Bayer2+文件字节约2) + 坏点标记1
+    let retained = 4 * (!dark.is_empty() as u64 + !bias.is_empty() as u64 + !flat.is_empty() as u64);
+    let peak = px.saturating_mul(retained + 17);
+    let budget = calib_mem_budget();
+    if peak > budget {
+        return Err(format!(
+            "CFA 校准内存不足: {}×{} 峰值估算约 {} MiB, 超过预算 {} MiB。\
+             可行降法: 减少校准种类 (如只选平场)、或确认设备内存充足时调高 SF_CALIB_MEM_BUDGET_MB 重试。",
+            w, h, peak / (1024 * 1024), budget / (1024 * 1024)
+        ));
+    }
+    let mut note = format!(
+        "校准路径: CFA 拜耳域逐像素 f32 (去马赛克前减暗/偏、除全分辨率平场; 实验 opt-in，calib_cfa=0 回旧 RGB 路径（默认）)\n\
+         校准内存预检: 峰值估算约 {} MiB / 预算 {} MiB\n",
+        peak / (1024 * 1024),
+        budget / (1024 * 1024)
+    );
+    let mut stage = |n: usize, what: &str| {
+        crate::progress::check();
+        crate::progress::new_stage();
+        prog(0, n as i32, &format!("正在处理{} ({} 张)…", what, n));
+    };
+    let master = |paths: &[PathBuf], what: &str| -> Result<Option<(Vec<f32>, dng::Probe)>, String> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let paths_owned: Vec<PathBuf> = paths.to_vec();
+        let (m, p) = calib::master_cfa_with(
+            paths_owned.len(),
+            w,
+            h,
+            light.cfa_ch,
+            what,
+            |i| load_calib_bayer(&paths_owned[i]),
+        )?;
+        Ok(Some((m, p)))
+    };
+    if !dark.is_empty() { stage(dark.len(), "暗场帧"); }
+    let dark_m = master(dark, "暗场")?;
+    if !bias.is_empty() { stage(bias.len(), "偏置帧"); }
+    let bias_m = master(bias, "偏置")?;
+    if !flat.is_empty() { stage(flat.len(), "平场帧"); }
+    let flat_m = master(flat, "平场")?;
+    // 相机 RAW 构建期探针 (LibRaw identify) 常不报告黑电平
+    // (Canon T6i 实测 0, 解码后 2048), 校准帧主帧探针来自
+    // 解码故有真值。亮场黑电平未报告时按校准帧补齐, 否则
+    // build_cfa 的平场扣黑/暗缩放基底与存储偏移全错位。
+    let mut light_eff = light.clone();
+    if light_eff.black.iter().flatten().any(|&b| b <= 0.0) {
+        for m in [&dark_m, &bias_m, &flat_m] {
+            if let Some((_, p)) = m {
+                if p.black.iter().flatten().all(|&b| b > 0.0) {
+                    light_eff.black = p.black;
+                    note.push_str(&format!(
+                        "校准注明: 亮场探针未报告黑电平, 按校准帧黑电平 {:.0} 校准 (同传感器口径)\n",
+                        p.black[0][0]
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    let light = &light_eff;
+    if light_probes.iter().any(|p| {
+        (p.white_level - light.white_level).abs() > 0.01 * light.white_level
+            || p.black.iter().flatten().zip(light.black.iter().flatten())
+                .any(|(a, b)| *a > 0.0 && (a - b).abs() > 1.0)
+    }) {
+        note.push_str("校准注明: RAW 亮场间黑/白电平不一致 (可能不同机身/ISO), CFA 主帧按首帧电平校准, 请确认同机同 ISO\n");
+    }
+    for (what, m) in [("暗场", &dark_m), ("偏置", &bias_m), ("平场", &flat_m)] {
+        if let Some((_, p)) = m {
+            if (p.white_level - light.white_level).abs() > 0.01 * light.white_level
+                || p.black.iter().flatten().zip(light.black.iter().flatten())
+                    .any(|(a, b)| *a > 0.0 && *b > 0.0 && (a - b).abs() > 1.0)
+            {
+                note.push_str(&format!(
+                    "{}黑/白电平与亮场不一致 (black {:.0} vs {:.0}, white {:.0} vs {:.0}): 可能不同 ISO/机身, 校准精度受影响\n",
+                    what, p.black[0][0], light.black[0][0], p.white_level, light.white_level
+                ));
+            }
+            if p.orientation != light.orientation {
+                note.push_str(&format!(
+                    "{}方向与亮场不同 (EXIF {} vs {}): CFA 主帧在传感器坐标对齐, 无需旋转\n",
+                    what, p.orientation, light.orientation
+                ));
+            }
+        }
+    }
+    let scale = std::env::var("SF_DARK_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(1.0);
+    let (cal, defects) = calib::build_cfa(
+        dark_m.map(|(m, _)| m),
+        bias_m.map(|(m, _)| m),
+        flat_m.map(|(m, _)| m),
+        (dark.len(), bias.len(), flat.len()),
+        light,
+        dark_subtract,
+        scale,
+    )?;
+    let st = &cal.stats;
+    if st.dark_subtracted {
+        note.push_str(&format!(
+            "主暗场相减: 已启用 ({} 张 CFA 主暗场逐像素扣除, scale={:.3}, 基底中位相位 DN={:.1}/{:.1}/{:.1}/{:.1})\n",
+            dark.len(), scale,
+            st.subtract_phase_median[0], st.subtract_phase_median[1],
+            st.subtract_phase_median[2], st.subtract_phase_median[3]
+        ));
+    } else if !dark.is_empty() {
+        note.push_str(&format!(
+            "暗场: {} 张, 仅坏点检测 (主暗场全量相减未开启; 深空同曝光同温暗场可开 dark_subtract)\n",
+            dark.len()
+        ));
+    }
+    if st.bias_subtracted {
+        note.push_str(&format!(
+            "主偏置相减: 已启用 ({} 张 CFA 主偏置逐像素扣除, 基底中位相位 DN={:.1}/{:.1}/{:.1}/{:.1})\n",
+            bias.len(),
+            st.subtract_phase_median[0], st.subtract_phase_median[1],
+            st.subtract_phase_median[2], st.subtract_phase_median[3]
+        ));
+    } else if !bias.is_empty() && st.dark_subtracted {
+        note.push_str(&format!(
+            "偏置: {} 张, 已用于平场扣偏置 (亮场减暗场已含偏置, 不重复扣除)\n",
+            bias.len()
+        ));
+    }
+    if !flat.is_empty() {
+        note.push_str(&format!(
+            "平场校正: 已启用 ({} 张 CFA 全分辨率逐像素平场, {}扣偏置后按相位均值归一; \
+             相位信号均值 DN={:.0}/{:.0}/{:.0}/{:.0}, 角/中心={:.3}, 归一值 p1/p99={:.3}/{:.3}{})\n",
+            flat.len(),
+            if bias.is_empty() { "未" } else { "" },
+            st.flat_phase_mean_signal[0], st.flat_phase_mean_signal[1],
+            st.flat_phase_mean_signal[2], st.flat_phase_mean_signal[3],
+            st.flat_corner_center, st.flat_norm_p01, st.flat_norm_p99,
+            if st.flat_clamped > 0 {
+                format!(", {} 个像素归一值钳制到 [0.05,20]", st.flat_clamped)
+            } else {
+                String::new()
+            }
+        ));
+        let range = light.white_level - light.black[0][0];
+        if range > 0.0 && st.flat_phase_mean_signal.iter().any(|&v| v as f64 > 0.9 * range) {
+            note.push_str("平场警告: 相位信号均值接近白电平, 平场可能饱和, 归一精度受影响 (建议降低平场曝光)\n");
+        }
+        if vignette && light_probes.iter().any(|p| !p.gain_maps.is_empty()) {
+            note.push_str("暗角增益图: 已跳过 (平场已含暗角, 防双重校正)\n");
+        }
+    }
+    let total_defects = st.hot_defects + st.cold_defects + st.flat_defects;
+    if st.defects_rejected {
+        note.push_str(&format!(
+            "坏点检测: 热 {} / 冷 {} / 平场 {} 个, 超过 1% 像是图样而非离散坏点, 未修补 (请检查校准帧)\n",
+            st.hot_defects, st.cold_defects, st.flat_defects
+        ));
+    } else if total_defects == 0 {
+        note.push_str("坏点检测: 未发现固定热/冷/平场坏点\n");
+    } else {
+        note.push_str(&format!(
+            "坏点检测: 热 {} / 冷 {} / 平场 {} 个, 已在原始拜耳数据上用同色邻点修补 (主帧对应位置已消毒)\n",
+            st.hot_defects, st.cold_defects, st.flat_defects
+        ));
+    }
+    if n_argb > 0 {
+        note.push_str(&format!(
+            "校准注明: {} 张 JPG/PNG 已成像帧无拜耳域, 不做 CFA 校准 (仅 RAW 亮场校准)\n",
+            n_argb
+        ));
+    }
+    Ok((std::sync::Arc::new(cal), note, defects))
+}
+
 fn build_calib(
     dark: &[PathBuf],
     bias: &[PathBuf],
@@ -2506,7 +3185,7 @@ fn build_calib(
     };
     let mut cal = calib::Calib::empty(w, h);
     let mut note = format!(
-        "校准内存预检: 峰值估算约 {} MiB / 预算 {} MiB\n",
+        "校准路径: 旧 RGB 路径 (去马赛克后 f16 暗场 + 16px 粗平场; calib_cfa=1 可开 CFA 拜耳域逐像素（实验 opt-in）)\n校准内存预检: 峰值估算约 {} MiB / 预算 {} MiB\n",
         peak / (1024 * 1024),
         budget / (1024 * 1024)
     );
@@ -2573,6 +3252,9 @@ fn finish_linear(
     // v3.1.4-diag: 摘要在函数末尾组装 (诊断模式首行 + 引擎摘要 +
     // 耗时末行), 需先完成平面物化以计入导出耗时, 故不在此处写。
     result.set_i64("valid", r.valid_frames as i64);
+    // 实际重采样核恒写 (含 drizzle/none), requested 带来源。
+    result.set("interp_kernel", &r.interp_kernel);
+    result.set("interp_kernel_requested", &r.interp_kernel_requested);
     if r.drizzle_scale > 0.0 {
         result.set("drizzle_scale", &format!("{:.2}", r.drizzle_scale));
         result.set("drizzle_pixfrac", &format!("{:.2}", r.drizzle_pixfrac));
@@ -2599,6 +3281,16 @@ fn finish_linear(
     result.set_i64("skipped", r.skipped_frames as i64);
     // HDR diag (恒写, 关时 requested=0): 界面/对账据此区分
     // 未开 / 开了未检出包围 / 已生效, 不靠摘要文案猜。
+    // 检测路径 diag (恒写): linear-hires / gamma-proxy + 代理尺寸/
+    // 星数范围/形状·饱和剔除/分峰净增, 对账不靠摘要文案猜。
+    result.set("detect_path", if r.detect_path.is_empty() { "unknown" } else { &r.detect_path });
+    result.set_i64("detect_pw", r.detect_pw as i64);
+    result.set_i64("detect_ph", r.detect_ph as i64);
+    result.set_i64("detect_stars_min", r.detect_stars_min as i64);
+    result.set_i64("detect_stars_max", r.detect_stars_max as i64);
+    result.set_i64("detect_rejected_shape", r.detect_rejected_shape as i64);
+    result.set_i64("detect_rejected_sat", r.detect_rejected_sat as i64);
+    result.set_i64("detect_split_added", r.detect_split_added as i64);
     result.set_i64("hdr_requested", if r.hdr_requested { 1 } else { 0 });
     result.set_i64("hdr_effective", if r.hdr_effective { 1 } else { 0 });
     result.set("hdr_groups_b64", &b64_encode(r.hdr_groups.as_bytes()));
@@ -2633,6 +3325,28 @@ fn finish_linear(
     result.set_i64("weak_kept", r.weak_kept_components as i64);
     result.set_i64("weak_rejected", r.weak_rejected_components as i64);
     result.set("clip_applied", if r.purity_clip_applied { "1" } else { "0" });
+    result.set("reject_path", &r.reject_path);
+    // v70: 拒绝路径 requested/effective 明示, 不静默
+    result.set(
+        "reject_requested",
+        if std::env::var("SF_REJECT_MODE").map(|v| v == "1").unwrap_or(false) {
+            "winsorized"
+        } else {
+            "legacy(default)"
+        },
+    );
+    result.set(
+        "reject_effective",
+        if r.reject_path.starts_with("winsorized") {
+            "winsorized"
+        } else if r.reject_path.is_empty() {
+            "none"
+        } else {
+            "legacy"
+        },
+    );
+    result.set_i64("reject_kept", r.reject_kept as i64);
+    result.set_i64("reject_rejected", r.reject_rejected as i64);
     result.set_i64("clip_reconstructed", r.clip_reconstructed as i64);
     result.set_i64("star_clip_reconstructed", r.star_clip_reconstructed as i64);
     result.set_i64("star_clip_cores", r.star_clip_cores as i64);

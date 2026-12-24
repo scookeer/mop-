@@ -268,7 +268,16 @@ class NativeEngine {
             sb.append("export_float=").append(if (o.exportFloat) 1 else 0).append('\n')
             if (o.exportFits32) sb.append("export_fits32=1\n")
             if (o.darkSubtract) sb.append("dark_subtract=1\n")
-            if (o.toneDeepsky) sb.append("tone_deepsky=1\n")
+            // tone_deepsky 在 Rust 侧经环境变量 SF_TONE_DEEPSKY 生效
+            // (进程内残留): 关时也必须显式写 0 钉死, 只写 1 会让
+            // 上一趟纯天空的深空调性串到后续地景/关开关的趟次,
+            // 强行停止应用才恢复。与 ground_denoise 等同口径恒写 0/1。
+            sb.append("tone_deepsky=").append(if (o.toneDeepsky) 1 else 0).append('\n')
+            // reject_winsor 同理恒写 0/1: Rust 侧经 SF_REJECT_MODE
+            // 环境变量生效, 关时写 0 钉死防同进程上一趟残留。
+            sb.append("reject_winsor=").append(if (o.rejectWinsor) 1 else 0).append('\n')
+            // calib_cfa 恒写 0/1 (引擎默认 legacy, 1=实验 opt-in)
+            sb.append("calib_cfa=").append(if (o.calibCfa) 1 else 0).append('\n')
             if (o.drizzleScale > 1f) {
                 sb.append("drizzle_scale=").append(o.drizzleScale).append('\n')
                 sb.append("drizzle_pixfrac=").append(o.drizzlePixfrac.coerceIn(0.3f, 1f)).append('\n')
@@ -654,6 +663,10 @@ class NativeEngine {
         @JvmField var darkSubtract: Boolean = false
         /** 深空调性档 (弱星云拉伸); Options 默认关, 纯天空模式由 Policy 默认开。 */
         @JvmField var toneDeepsky: Boolean = false
+        /** Winsorized 离群拒绝 (高级选项, 默认关=legacy 保锚)。 */
+        @JvmField var rejectWinsor: Boolean = false
+        /** CFA 拜耳域校准 (实验 opt-in, 默认关=legacy RGB 路径)。 */
+        @JvmField var calibCfa: Boolean = false
         /** 深空 drizzle 倍数 (0=关, 1.5/2.0) 与 pixfrac; 仅纯天空模式由 Policy 放行。 */
         @JvmField var drizzleScale: Float = 0f
         @JvmField var drizzlePixfrac: Float = 0.7f
@@ -680,7 +693,7 @@ class NativeEngine {
         @JvmField var maskPaintWeight: Float = 1f
         @JvmField var threads: Int = 0
         @JvmField var threadsDecode: Int = 0
-        /** 重采样核: true = Catmull-Rom 双三次（仅 RAW 线性管线生效）；false = 双线性（默认基线）。 */
+        /** 重采样核旧键: true 写 interp_cubic=1; 现行恒 false 不写键, 引擎按 v70 策略 A 分模式默认 (深空 lanczos3/其余 bilinear), summary 明示实际核。 */
         @JvmField var interpCubic: Boolean = false
         /** 彩噪：色度收缩档位 0=标准(现行基线) 1/2/3=渐强（仅 RAW 线性管线）。 */
         @JvmField var chromaNr: Int = 0

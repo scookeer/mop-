@@ -1,4 +1,6 @@
-//! 暗场 / 偏置 / 平场校正 (v36.41, 默认关闭)。
+//! 暗场 / 偏置 / 平场校正 (v36.41)。现行默认 CFA 拜耳域逐像素
+//! (见文末 CfaCalib, 审计 Phase3-1); 本节 RGB 路径为旧路径,
+//! SF_CALIB_CFA=0 回退。
 //!
 //! 做法: 以 `CalibSource` 包住任意 `LinearSource`, 在 `read_band` 输出的
 //! 线性平面上做 out = max(0, light − dark) / flat。解码器对每个拜耳点
@@ -633,6 +635,538 @@ pub fn reorient_master(
     orient_master(sensor, sw, sh, to_orientation)
 }
 
+
+// ================= CFA 拜耳域逐像素校准 (审计 Phase3-1) =================
+//
+// 数据通路核查结论: DNG (dng::decode_bayer) 与相机 RAW
+// (camraw::decode, LibRaw unpack) 输出的都是传感器坐标 u16 Bayer
+// 平面 (含黑电平), 去马赛克在 dng::decode_band_to_planar 内完成
+// (tap: (DN-black)/(white-black) 后钳零)。因此 CFA 校准不需要改
+// 解码层: 主帧直接在 Bayer 平面上建, 亮场在去马赛克前逐像素
+//   signal = (DN - subtract) / flat_norm
+//   stored = black_phase + signal   (f32, 允许低于黑电平)
+// 去马赛克 tap 对 f32 平面不钳零, 暗/偏相减后的负噪声残差保留,
+// 避免旧 RGB 路径"去马赛克钳零后再减"的正偏。subtract 平面为
+// 主暗场 (dark_subtract opt-in 时) 或主偏置 (恒减); flat_norm 为
+// (平场-偏置)/同相位均值, 全分辨率 f32, 替代 16px 粗网格。
+// 校准帧 EXIF 方向与亮场不同不影响传感器坐标对齐 (存储即传感器
+// 读出序), 不再需要 RGB 主帧的 reorient; 传感器尺寸/CFA 相位
+// 不一致时明确报错, 不静默错位 (可 SF_CALIB_CFA=0 回旧路径)。
+
+#[derive(Clone, Debug, Default)]
+pub struct CfaStats {
+    pub dark_frames: usize,
+    pub bias_frames: usize,
+    pub flat_frames: usize,
+    pub dark_subtracted: bool,
+    pub bias_subtracted: bool,
+    pub dark_scale: f32,
+    pub hot_defects: usize,
+    pub cold_defects: usize,
+    pub flat_defects: usize,
+    pub defects_rejected: bool,
+    pub flat_clamped: usize,
+    pub flat_corner_center: f64,
+    pub flat_norm_p01: f32,
+    pub flat_norm_p99: f32,
+    pub flat_phase_mean_signal: [f32; 4],
+    pub subtract_phase_median: [f32; 4],
+}
+
+pub struct CfaCalib {
+    pub sensor_w: i32,
+    pub sensor_h: i32,
+    pub cfa_ch: [[i32; 2]; 2],
+    pub black: [[f64; 2]; 2],
+    subtract: Option<Vec<f32>>,
+    flat_norm: Option<Vec<f32>>,
+    pub stats: CfaStats,
+}
+
+impl CfaCalib {
+    pub fn has_flat(&self) -> bool {
+        self.flat_norm.is_some()
+    }
+    pub fn has_subtract(&self) -> bool {
+        self.subtract.is_some()
+    }
+    /// 校验亮场探针与主帧传感器几何一致; 不一致明确报错。
+    pub fn validate_probe(&self, p: &crate::dng::Probe) -> LRes<()> {
+        if p.width != self.sensor_w || p.height != self.sensor_h {
+            return Err(format!(
+                "CFA 校准传感器尺寸不一致: 主帧 {}×{}, 亮场 {}×{}; 请确认校准帧与亮场同机同裁切, 或 SF_CALIB_CFA=0 回旧 RGB 校准路径",
+                self.sensor_w, self.sensor_h, p.width, p.height
+            ));
+        }
+        if p.cfa_ch != self.cfa_ch {
+            return Err(format!(
+                "CFA 校准拜耳相位不一致: 主帧 {:?}, 亮场 {:?}; 请确认校准帧与亮场同机同裁切偏移, 或 SF_CALIB_CFA=0 回旧 RGB 校准路径",
+                self.cfa_ch, p.cfa_ch
+            ));
+        }
+        Ok(())
+    }
+    /// 对一块 u16 Bayer (左上角传感器坐标 (ox,oy), 行宽 stride)
+    /// 做逐像素校准, 输出同布局 f32 DN 等效平面 (黑电平+信号)。
+    pub fn apply_region(
+        &self,
+        bayer: &[u16],
+        ox: i32,
+        oy: i32,
+        stride: i32,
+        p: &crate::dng::Probe,
+    ) -> LRes<Vec<f32>> {
+        self.validate_probe(p)?;
+        if stride <= 0 || ox < 0 || oy < 0 || ox + stride > self.sensor_w {
+            return Err(format!(
+                "CFA 校准区域非法: ox={} oy={} stride={} 传感器 {}×{}",
+                ox, oy, stride, self.sensor_w, self.sensor_h
+            ));
+        }
+        let rows = (bayer.len() / stride as usize) as i32;
+        if oy + rows > self.sensor_h || bayer.len() != (rows * stride) as usize {
+            return Err("CFA 校准区域行数非法".into());
+        }
+        let sw = self.sensor_w as usize;
+        let mut out = vec![0f32; bayer.len()];
+        for r in 0..rows {
+            let y = oy + r;
+            let src_row = (y as usize) * sw + ox as usize;
+            let dst_row = (r * stride) as usize;
+            for cx in 0..stride {
+                let x = ox + cx;
+                let j = src_row + cx as usize;
+                // 存储偏移必须与去马赛克探针黑电平一致: 相机 RAW
+                // 构建期探针黑电平常为 0 (LibRaw identify 不报告,
+                // Canon 实测解码后 2048), 若按构建期 0 存储而
+                // 去马赛克按 2048 扣, tap 整体负偏、R/B 塌零。
+                // 施加时 p 为解码探针, 以其为准; p 未报告时回
+                // 构建期校准帧黑电平。
+                let p_black = p.black[(y & 1) as usize][(x & 1) as usize] as f32;
+                let black = if p_black > 0.0 {
+                    p_black
+                } else {
+                    self.black[(y & 1) as usize][(x & 1) as usize] as f32
+                };
+                let dn = bayer[dst_row + cx as usize] as f32;
+                let mut signal = match &self.subtract {
+                    Some(s) => dn - s[j],
+                    None => dn - black,
+                };
+                if let Some(f) = &self.flat_norm {
+                    signal /= f[j];
+                }
+                out[dst_row + cx as usize] = black + signal;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// CFA 主帧: 逐像素截尾均值 (n>=5 去最大最小, 3-4 去最大, 与
+/// find_defects 同口径抑制宇宙线/瞬时尖峰)。loader 逐帧给出
+/// (Probe, Bayer 平面); 传感器尺寸/CFA 相位须与期望一致。
+pub fn master_cfa_with<F>(
+    count: usize,
+    expect_w: i32,
+    expect_h: i32,
+    expect_cfa: [[i32; 2]; 2],
+    what: &str,
+    mut loader: F,
+) -> LRes<(Vec<f32>, crate::dng::Probe)>
+where
+    F: FnMut(usize) -> LRes<(crate::dng::Probe, Vec<u16>)>,
+{
+    if count == 0 {
+        return Err(format!("{}校准帧为空", what));
+    }
+    if count > 60_000 {
+        return Err(format!("{}校准帧过多 ({} 张)", what, count));
+    }
+    let np = (expect_w as usize)
+        .checked_mul(expect_h as usize)
+        .ok_or_else(|| "CFA 主帧像素数量溢出".to_string())?;
+    let mut sum = vec![0u32; np];
+    let mut mx = vec![0u16; np];
+    let mut mn = vec![u16::MAX; np];
+    let mut first: Option<crate::dng::Probe> = None;
+    crate::progress::begin(count);
+    for i in 0..count {
+        crate::progress::tick();
+        let (p, bayer) = loader(i).map_err(|e| format!("{}第 {} 张: {}", what, i + 1, e))?;
+        if p.width != expect_w || p.height != expect_h {
+            return Err(format!(
+                "{}第 {} 张传感器尺寸 {}×{} 与亮场 {}×{} 不一致; CFA 校准要求同机同裁切, 或 SF_CALIB_CFA=0 回旧 RGB 校准路径",
+                what, i + 1, p.width, p.height, expect_w, expect_h
+            ));
+        }
+        if p.cfa_ch != expect_cfa {
+            return Err(format!(
+                "{}第 {} 张拜耳相位 {:?} 与亮场 {:?} 不一致; CFA 校准要求同机同裁切偏移, 或 SF_CALIB_CFA=0 回旧 RGB 校准路径",
+                what, i + 1, p.cfa_ch, expect_cfa
+            ));
+        }
+        if bayer.len() != np {
+            return Err(format!("{}第 {} 张 Bayer 平面长度异常", what, i + 1));
+        }
+        if first.is_none() {
+            first = Some(p);
+        }
+        for j in 0..np {
+            let v = bayer[j];
+            sum[j] += v as u32;
+            if v > mx[j] {
+                mx[j] = v;
+            }
+            if v < mn[j] {
+                mn[j] = v;
+            }
+        }
+        crate::progress::check();
+    }
+    let n = count as u32;
+    let out: Vec<f32> = (0..np)
+        .map(|j| {
+            if n >= 5 {
+                (sum[j] - mx[j] as u32 - mn[j] as u32) as f32 / (n - 2) as f32
+            } else if n >= 3 {
+                (sum[j] - mx[j] as u32) as f32 / (n - 1) as f32
+            } else {
+                sum[j] as f32 / n as f32
+            }
+        })
+        .collect();
+    Ok((out, first.unwrap()))
+}
+
+fn phase_median_mad(plane: &[f32], w: usize, h: usize, py: usize, px: usize) -> (f32, f32) {
+    let mut v: Vec<f32> = (py..h)
+        .step_by(2 * 3)
+        .flat_map(|y| (px..w).step_by(2 * 3).map(move |x| (x, y)))
+        .map(|(x, y)| plane[y * w + x])
+        .filter(|v| v.is_finite())
+        .collect();
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mid = v.len() / 2;
+    let base = *v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1;
+    let mut dev: Vec<f32> = v.iter().map(|x| (x - base).abs()).collect();
+    let mad = *dev.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1;
+    (base, mad)
+}
+
+/// 同色邻点 (半径 2) 中位数; exclude 为坏点标记 (可空)。
+fn same_color_neighbor_median(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    exclude: Option<&[bool]>,
+) -> Option<f32> {
+    let mut near = [0f32; 8];
+    let mut cnt = 0usize;
+    for dy in [-2i64, 0, 2] {
+        for dx in [-2i64, 0, 2] {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let (xx, yy) = (x as i64 + dx, y as i64 + dy);
+            if xx < 0 || yy < 0 || xx >= w as i64 || yy >= h as i64 {
+                continue;
+            }
+            let j = yy as usize * w + xx as usize;
+            if exclude.map_or(false, |e| e[j]) || !plane[j].is_finite() {
+                continue;
+            }
+            near[cnt] = plane[j];
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return None;
+    }
+    near[..cnt].sort_by(|a, b| a.total_cmp(b));
+    Some((near[(cnt - 1) / 2] + near[cnt / 2]) * 0.5)
+}
+
+/// 由三类主帧组装 CFA 校准: 坏点检测 (暗/偏热+冷, 平场冷/热) ->
+/// subtract 平面 -> flat_norm 平面, 坏点处主帧消毒 (邻点中位替代,
+/// 避免修补后的亮场像素再被坏主帧值污染)。dark/bias/flat 为
+/// master_cfa_with 的输出 (传感器坐标 DN); light 为亮场首帧探针。
+/// dark_subtract=false 时暗场只做坏点检测 (保留既有 opt-in 语义),
+/// 偏置恒减; dark_subtract=true 且有暗场时全量减暗 (含偏置, 不
+/// 再单独减偏置), scale 按 (dark-bias) 或 (dark-black) 缩放。
+#[allow(clippy::too_many_arguments)]
+pub fn build_cfa(
+    dark: Option<Vec<f32>>,
+    bias: Option<Vec<f32>>,
+    flat: Option<Vec<f32>>,
+    counts: (usize, usize, usize),
+    light: &crate::dng::Probe,
+    dark_subtract: bool,
+    dark_scale: f32,
+) -> LRes<(CfaCalib, Option<std::sync::Arc<Vec<u32>>>)> {
+    let (w, h) = (light.width, light.height);
+    if w <= 0 || h <= 0 {
+        return Err("CFA 校准亮场尺寸非法".into());
+    }
+    let (wu, hu) = (w as usize, h as usize);
+    let np = wu * hu;
+    for (name, m) in [("暗场", &dark), ("偏置", &bias), ("平场", &flat)] {
+        if let Some(m) = m {
+            if m.len() != np {
+                return Err(format!("CFA {}主帧长度异常", name));
+            }
+        }
+    }
+    if dark.is_none() && bias.is_none() && flat.is_none() {
+        return Err("CFA 校准无任何校准主帧".into());
+    }
+    let mut stats = CfaStats {
+        dark_frames: counts.0,
+        bias_frames: counts.1,
+        flat_frames: counts.2,
+        dark_scale,
+        ..Default::default()
+    };
+    // ---- 坏点检测 ----
+    let mut hot: Vec<u32> = Vec::new();
+    let mut cold: Vec<u32> = Vec::new();
+    let mut flat_bad: Vec<u32> = Vec::new();
+    if let Some(src) = dark.as_ref().or(bias.as_ref()) {
+        let mut thr = [[0f32; 2]; 2];
+        let mut med = [[0f32; 2]; 2];
+        for py in 0..2 {
+            for px in 0..2 {
+                let (base, mad) = phase_median_mad(src, wu, hu, py, px);
+                med[py][px] = base;
+                let floor = 0.008 * (light.white_level - light.black[py][px]) as f32;
+                thr[py][px] = (6.0 * 1.4826 * mad).max(floor);
+            }
+        }
+        let mut near = Vec::with_capacity(8);
+        for y in 0..hu {
+            for x in 0..wu {
+                near.clear();
+                for dy in [-2i64, 0, 2] {
+                    for dx in [-2i64, 0, 2] {
+                        let (xx, yy) = (x as i64 + dx, y as i64 + dy);
+                        if (dx, dy) != (0, 0) && xx >= 0 && yy >= 0 && xx < wu as i64 && yy < hu as i64 {
+                            near.push(src[yy as usize * wu + xx as usize]);
+                        }
+                    }
+                }
+                if near.is_empty() {
+                    continue;
+                }
+                let v = src[y * wu + x];
+                let t = thr[y & 1][x & 1];
+                if near.iter().filter(|&&q| v - q > t).count() * 2 > near.len() {
+                    hot.push((y * wu + x) as u32);
+                } else if v < med[y & 1][x & 1] - t
+                    && near.iter().filter(|&&q| q - v > t).count() * 2 > near.len()
+                {
+                    cold.push((y * wu + x) as u32);
+                }
+            }
+        }
+    }
+    // 平场信号 (扣偏置或黑电平) 供坏点检测与归一共用
+    let mut flat_signal: Option<Vec<f32>> = None;
+    if let Some(f) = &flat {
+        let mut sig = vec![0f32; np];
+        for y in 0..hu {
+            for x in 0..wu {
+                let j = y * wu + x;
+                let corr = match &bias {
+                    Some(b) => b[j],
+                    None => light.black[y & 1][x & 1] as f32,
+                };
+                sig[j] = f[j] - corr;
+            }
+        }
+        let mut phase_med = [0f32; 4];
+        for py in 0..2 {
+            for px in 0..2 {
+                phase_med[py * 2 + px] = phase_median_mad(&sig, wu, hu, py, px).0;
+            }
+        }
+        for y in 0..hu {
+            for x in 0..wu {
+                let j = y * wu + x;
+                let pm = phase_med[(y & 1) * 2 + (x & 1)];
+                if pm <= 0.0 {
+                    continue;
+                }
+                let Some(nm) = same_color_neighbor_median(&sig, wu, hu, x, y, None) else {
+                    continue;
+                };
+                if nm > 0.2 * pm && sig[j] < 0.5 * nm {
+                    flat_bad.push(j as u32);
+                } else if sig[j] > 2.0 * nm && sig[j] - nm > 0.5 * pm {
+                    flat_bad.push(j as u32);
+                }
+            }
+        }
+        flat_signal = Some(sig);
+    }
+    stats.hot_defects = hot.len();
+    stats.cold_defects = cold.len();
+    stats.flat_defects = flat_bad.len();
+    let mut defects: Vec<u32> = hot.into_iter().chain(cold).chain(flat_bad).collect();
+    defects.sort_unstable();
+    defects.dedup();
+    // 超 1%: 像是图样/噪声而非离散坏点, 不修补但摘要明示 (同旧口径)
+    stats.defects_rejected = defects.len() * 100 > np;
+    let defect_mark: Option<Vec<bool>> = if !stats.defects_rejected && !defects.is_empty() {
+        let mut m = vec![false; np];
+        for &j in &defects {
+            m[j as usize] = true;
+        }
+        Some(m)
+    } else {
+        None
+    };
+    // ---- subtract 平面 ----
+    let mut subtract: Option<Vec<f32>> = None;
+    if dark_subtract {
+        if let Some(d) = dark {
+            let mut plane = d;
+            if (dark_scale - 1.0).abs() > f32::EPSILON {
+                for y in 0..hu {
+                    for x in 0..wu {
+                        let j = y * wu + x;
+                        let base = match &bias {
+                            Some(b) => b[j],
+                            None => light.black[y & 1][x & 1] as f32,
+                        };
+                        plane[j] = base + (plane[j] - base) * dark_scale;
+                    }
+                }
+            }
+            subtract = Some(plane);
+            stats.dark_subtracted = true;
+        }
+    }
+    if subtract.is_none() {
+        if let Some(b) = bias {
+            subtract = Some(b);
+            stats.bias_subtracted = true;
+        }
+    }
+    if let Some(s) = &subtract {
+        for py in 0..2 {
+            for px in 0..2 {
+                stats.subtract_phase_median[py * 2 + px] = phase_median_mad(s, wu, hu, py, px).0;
+            }
+        }
+    }
+    // ---- flat_norm 平面 (原地把 flat_signal 归一) ----
+    let mut flat_norm: Option<Vec<f32>> = None;
+    if let Some(mut sig) = flat_signal {
+        let mut phase_mean = [0f64; 4];
+        let mut phase_cnt = [0f64; 4];
+        for y in 0..hu {
+            for x in 0..wu {
+                let j = y * wu + x;
+                if defect_mark.as_ref().map_or(false, |m| m[j]) || !sig[j].is_finite() {
+                    continue;
+                }
+                let ph = (y & 1) * 2 + (x & 1);
+                phase_mean[ph] += sig[j] as f64;
+                phase_cnt[ph] += 1.0;
+            }
+        }
+        for ph in 0..4 {
+            if phase_cnt[ph] == 0.0 || phase_mean[ph] / phase_cnt[ph] <= 0.0 {
+                return Err(format!(
+                    "CFA 平场相位 {} 信号均值非正 ({} DN); 请检查平场曝光是否足够、偏置帧是否匹配, 或 SF_CALIB_CFA=0 回旧 RGB 校准路径",
+                    ph,
+                    if phase_cnt[ph] > 0.0 { phase_mean[ph] / phase_cnt[ph] } else { 0.0 }
+                ));
+            }
+            phase_mean[ph] /= phase_cnt[ph];
+            stats.flat_phase_mean_signal[ph] = phase_mean[ph] as f32;
+        }
+        let mut clamped = 0usize;
+        for y in 0..hu {
+            for x in 0..wu {
+                let j = y * wu + x;
+                let ph = (y & 1) * 2 + (x & 1);
+                let v = sig[j] as f64 / phase_mean[ph];
+                if !v.is_finite() || v < 0.05 || v > 20.0 {
+                    clamped += 1;
+                }
+                sig[j] = if v.is_finite() { v.clamp(0.05, 20.0) as f32 } else { 1.0 };
+            }
+        }
+        stats.flat_clamped = clamped;
+        // 角/中心比 (各 5% 边长块均值) 与分位 (抽样)
+        let bw = (wu / 20).max(1);
+        let bh = (hu / 20).max(1);
+        let block_mean = |x0: usize, y0: usize| -> f64 {
+            let mut s = 0f64;
+            let mut c = 0f64;
+            for y in y0..(y0 + bh).min(hu) {
+                for x in x0..(x0 + bw).min(wu) {
+                    s += sig[y * wu + x] as f64;
+                    c += 1.0;
+                }
+            }
+            if c > 0.0 { s / c } else { 0.0 }
+        };
+        let corners = (block_mean(0, 0)
+            + block_mean(wu - bw, 0)
+            + block_mean(0, hu - bh)
+            + block_mean(wu - bw, hu - bh))
+            / 4.0;
+        let center = block_mean((wu - bw) / 2, (hu - bh) / 2);
+        stats.flat_corner_center = if center > 0.0 { corners / center } else { 0.0 };
+        let mut samp: Vec<f32> = sig.iter().step_by(7).copied().collect();
+        samp.sort_by(|a, b| a.total_cmp(b));
+        if !samp.is_empty() {
+            stats.flat_norm_p01 = samp[samp.len() / 100];
+            stats.flat_norm_p99 = samp[samp.len() * 99 / 100];
+        }
+        flat_norm = Some(sig);
+    }
+    // ---- 坏点处主帧消毒 ----
+    if let Some(mark) = &defect_mark {
+        for plane in [&mut subtract, &mut flat_norm] {
+            if let Some(s) = plane {
+                let repl: Vec<(usize, f32)> = defects
+                    .iter()
+                    .filter_map(|&j| {
+                        let (x, y) = ((j as usize) % wu, (j as usize) / wu);
+                        same_color_neighbor_median(s, wu, hu, x, y, Some(mark))
+                            .map(|m| (j as usize, m))
+                    })
+                    .collect();
+                for (j, m) in repl {
+                    s[j] = m;
+                }
+            }
+        }
+    }
+    let cal = CfaCalib {
+        sensor_w: w,
+        sensor_h: h,
+        cfa_ch: light.cfa_ch,
+        black: light.black,
+        subtract,
+        flat_norm,
+        stats,
+    };
+    let defects_out = if cal.stats.defects_rejected || defects.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(defects))
+    };
+    Ok((cal, defects_out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,4 +1486,150 @@ mod tests {
         let mut d = Fake { w: 10, h: 10, n: 1, base: 0.0, hot: None, vig: false };
         assert!(master_mean(&mut d, 20, 10).is_err());
     }
+    fn cfa_probe(w: i32, h: i32) -> crate::dng::Probe {
+        crate::dng::Probe {
+            supported: true, reason: None, width: w, height: h, orientation: 1,
+            display_width: w, display_height: h, compression: 0, bits_per_sample: 14,
+            cfa_ch: [[0, 1], [1, 2]], black: [[100.0; 2]; 2], white_level: 16100.0,
+            neutral: [1.0; 3], color_matrix1: [[0.0; 3]; 3], chunks: Vec::new(),
+            ljpeg_nf: 0, ljpeg_prec: 0, little_endian: true, lens_note: String::new(),
+            gain_maps: Default::default(),
+        }
+    }
+
+    #[test]
+    fn cfa_dark_bias_flat_exact_and_defects() {
+        let (w, h) = (64i32, 48i32);
+        let (wu, hu) = (w as usize, h as usize);
+        let np = wu * hu;
+        let probe = cfa_probe(w, h);
+        let bias = vec![120f32; np];
+        let mut dark = vec![170f32; np];
+        let hot = 20 * wu + 10;
+        dark[hot] = 5000.0;
+        // 平场增益径向暗角 (中心 1.0, 角约 0.5), 一颗冷点
+        let gain = |x: usize, y: usize| {
+            let dx = (x as f32 - wu as f32 / 2.0) / (wu as f32 / 2.0);
+            let dy = (y as f32 - hu as f32 / 2.0) / (hu as f32 / 2.0);
+            1.0 - 0.25 * (dx * dx + dy * dy)
+        };
+        let mut flat: Vec<f32> = (0..np)
+            .map(|j| 120.0 + 4000.0 * gain(j % wu, j / wu))
+            .collect();
+        let cold = 30 * wu + 40;
+        flat[cold] = 130.0;
+        let (cal, defects) = build_cfa(
+            Some(dark), Some(bias), Some(flat), (8, 8, 8), &probe, true, 1.0,
+        ).unwrap();
+        assert!(cal.stats.dark_subtracted && !cal.stats.bias_subtracted);
+        assert!(cal.stats.hot_defects >= 1, "hot={}", cal.stats.hot_defects);
+        assert!(cal.stats.flat_defects >= 1, "flat={}", cal.stats.flat_defects);
+        let defects = defects.expect("defects");
+        assert!(defects.contains(&(hot as u32)));
+        assert!(defects.contains(&(cold as u32)));
+        assert!(cal.stats.flat_corner_center < 0.85, "corner/center={}", cal.stats.flat_corner_center);
+        // 亮场: DN = dark + 2000*gain (热点处另加尖峰, 先修补)
+        let mut light: Vec<u16> = (0..np)
+            .map(|j| (170.0 + 2000.0 * gain(j % wu, j / wu)).round() as u16)
+            .collect();
+        light[hot] = 12000;
+        repair_defects(&mut light, &defects, w, 0, 0, w);
+        let out = cal.apply_region(&light, 0, 0, w, &probe).unwrap();
+        // 校准后信号 = 2000*gain / (gain/phase_mean) = 2000*phase_mean
+        let phase_mean_gain = (0..np)
+            .filter(|j| (j / wu) % 2 == 0 && (j % wu) % 2 == 0)
+            .map(|j| gain(j % wu, j / wu) as f64)
+            .sum::<f64>()
+            / ((wu / 2) * (hu / 2)) as f64;
+        let expect = 100.0 + 2000.0 * phase_mean_gain;
+        for &(x, y) in &[(2usize, 2usize), (32, 24), (60, 44), (10, 20), (40, 30)] {
+            let v = out[y * wu + x] as f64;
+            assert!((v - expect).abs() < 40.0, "({x},{y}) stored={v} expect={expect}");
+        }
+        // 区域应用与整帧裁切逐值一致
+        let region: Vec<u16> = (10..30)
+            .flat_map(|y| light[y * wu + 8..y * wu + 40].to_vec())
+            .collect();
+        let rout = cal.apply_region(&region, 8, 10, 32, &probe).unwrap();
+        for r in 0..20usize {
+            for c in 0..32usize {
+                assert_eq!(rout[r * 32 + c], out[(10 + r) * wu + 8 + c]);
+            }
+        }
+    }
+
+    #[test]
+    fn cfa_dark_not_subtracted_without_opt_in_bias_is() {
+        let (w, h) = (32i32, 24i32);
+        let np = (w * h) as usize;
+        let probe = cfa_probe(w, h);
+        let (cal, _) = build_cfa(
+            Some(vec![500f32; np]), Some(vec![120f32; np]), None,
+            (4, 4, 0), &probe, false, 1.0,
+        ).unwrap();
+        assert!(!cal.stats.dark_subtracted && cal.stats.bias_subtracted);
+        let light = vec![1120u16; np];
+        let out = cal.apply_region(&light, 0, 0, w, &probe).unwrap();
+        // (1120-120)=1000 信号, stored=black+1000; 负残差保留
+        assert!((out[0] - 1100.0).abs() < 1e-3);
+        let dark_light = vec![20u16; np];
+        let out = cal.apply_region(&dark_light, 0, 0, w, &probe).unwrap();
+        assert!(out[0] < 100.0, "负残差应保留低于黑电平: {}", out[0]);
+    }
+
+    #[test]
+    fn cfa_apply_uses_decoded_probe_black() {
+        // 相机 RAW 构建期探针黑电平为 0、解码探针为真值时,
+        // 存储偏移须按解码探针, 否则去马赛克扣黑后 tap 负偏
+        // (M42 Canon 子集 R/B 塌零实测)。
+        let (w, h) = (32i32, 24i32);
+        let np = (w * h) as usize;
+        let mut build_probe = cfa_probe(w, h);
+        build_probe.black = [[0.0; 2]; 2];
+        let (cal, _) = build_cfa(
+            None, Some(vec![120f32; np]), None, (0, 4, 0), &build_probe, false, 1.0,
+        ).unwrap();
+        let decoded = cfa_probe(w, h); // black=100
+        let out = cal.apply_region(&vec![1120u16; np], 0, 0, w, &decoded).unwrap();
+        assert!((out[0] - 1100.0).abs() < 1e-3, "stored={}", out[0]);
+    }
+
+    #[test]
+    fn cfa_flat_nonpositive_signal_errors() {
+        let (w, h) = (32i32, 24i32);
+        let np = (w * h) as usize;
+        let probe = cfa_probe(w, h);
+        let r = build_cfa(
+            None, Some(vec![120f32; np]), Some(vec![120f32; np]),
+            (0, 4, 4), &probe, false, 1.0,
+        );
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn cfa_master_trimmed_and_geometry_checked() {
+        let (w, h) = (16i32, 12i32);
+        let np = (w * h) as usize;
+        // 6 帧: 基值 1000, 一帧宇宙线 15000, 一帧低异常 0
+        let (m, _) = master_cfa_with(6, w, h, [[0, 1], [1, 2]], "暗场", |i| {
+            let mut b = vec![1000u16; np];
+            if i == 0 { b[5] = 15000; }
+            if i == 1 { b[5] = 0; }
+            Ok((cfa_probe(w, h), b))
+        }).unwrap();
+        assert!((m[5] - 1000.0).abs() < 1e-3, "trimmed={}", m[5]);
+        // 尺寸不一致明确报错
+        let bad = master_cfa_with(1, w, h, [[0, 1], [1, 2]], "暗场", |_| {
+            Ok((cfa_probe(8, 12), vec![0u16; 96]))
+        });
+        assert!(bad.is_err());
+        // 相位不一致明确报错
+        let bad2 = master_cfa_with(1, w, h, [[0, 1], [1, 2]], "暗场", |_| {
+            let mut p = cfa_probe(w, h);
+            p.cfa_ch = [[1, 0], [2, 1]];
+            Ok((p, vec![0u16; np]))
+        });
+        assert!(bad2.is_err());
+    }
+
 }

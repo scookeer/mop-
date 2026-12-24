@@ -22,6 +22,89 @@ pub(super) fn clip_sigma() -> f32 {
 }
 pub(super) const CLIP_MIN_KEPT: i32 = 3;
 pub(super) const CLIP_FLOOR_FRAC: f64 = 0.13;
+
+/// v68.60 审计 B-07: 离群拒绝路径配置。
+/// v70 用户拍板默认 legacy (保 M45 prom40 188 锚; 全量验证
+/// winsorized prom40 188->165 存疑): 未设/非 "1" 走旧路径
+/// (f32 E[X²]-E[X]² 亮度方差 + 单遍 clip_sample, 逐字节不变)。
+/// SF_REJECT_MODE=1 (spec reject_winsor=1) 显式开 winsorized:
+/// Pass A 首样本偏移方差 (shifted, 见 stage_sample) + Pass B
+/// 带内迭代 Winsorized 中心/分通道 σ 后再做最终拒绝; SF_WINSOR_ITERS=1..3 (默认 2:
+/// 初值是 Pass A 均值/σ 而非 median/MAD, 强离群掩蔽下 1 轮
+/// σ 仍数倍于真值、翼部漏检, 2 轮基本收敛, 每轮多一趟 Pass B
+/// 帧重读); SF_WINSOR_K 钳制倍数 (默认 1.5, 与 1.134 方差修正
+/// 因子配套, 见 winsor_corr); SF_WINSOR_CAPF 初值 σ 上限倍数
+/// (默认 2.0, 0=关, 见 apply_sigma_clip_pass_b); SF_CLIP_FLOOR_FRAC
+/// σ 地板比例 (默认 0.13 同旧版, finalize 与 Pass B 必须同值)。
+/// 注意: 环境开关不进检查点指纹, 不要在断点续算中途改开关
+/// (与既有 SF_CLIP_PSF 等开关同口径); 旧检查点恢复时方差口径
+/// 由 K 平面是否存在决定 (见 LAccum::var_shifted), 不会混算。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RejectCfg {
+    pub(super) winsor: bool,
+    pub(super) iters: usize,
+    pub(super) winsor_k: f32,
+    pub(super) cap_f: f32,
+    pub(super) floor_frac: f64,
+}
+pub(super) fn reject_cfg() -> RejectCfg {
+    // 现读不缓存: env 是进程级 IPC (spec reject_winsor 经
+    // apply_diag_switches 翻译), OnceLock 缓存会让同进程连跑
+    // 第二趟改开关不生效 (与深空调性串扰同类)。调用点每任务
+    // 仅数次, 现读成本可忽略。
+    RejectCfg {
+        winsor: std::env::var("SF_REJECT_MODE").map(|v| v == "1").unwrap_or(false),
+        iters: std::env::var("SF_WINSOR_ITERS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 3))
+            .unwrap_or(2),
+        winsor_k: std::env::var("SF_WINSOR_K")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| *v > 0.5 && *v < 5.0)
+            .unwrap_or(1.5),
+        cap_f: std::env::var("SF_WINSOR_CAPF")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(2.0),
+        floor_frac: std::env::var("SF_CLIP_FLOOR_FRAC")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| *v >= 0.0 && *v < 1.0)
+            .unwrap_or(CLIP_FLOOR_FRAC),
+    }
+}
+/// Winsorized 方差修正: 高斯样本钳制在 ±kσ 后总体方差被压低,
+/// 修正因子 = 1/sqrt(E[min(z,k)²])。k=1.5 时 E=0.7785, 因子
+/// 1.134 (与旧死代码 winsorized_clip_pixel 的常数一致, 该常数
+/// 实际只对 k=1.5 成立)。其余 k 用同式数值表插值近似。
+pub(super) fn winsor_corr(k: f32) -> f64 {
+    // (k, E[min(z,k)^2]) 标准正态解析值
+    const T: [(f64, f64); 7] = [
+        (0.5, 0.1851), (1.0, 0.5161), (1.5, 0.7785), (2.0, 0.9205),
+        (2.5, 0.9776), (3.0, 0.9950), (5.0, 1.0),
+    ];
+    let k = (k as f64).clamp(0.5, 5.0);
+    for w in T.windows(2) {
+        if k <= w[1].0 {
+            let t = (k - w[0].0) / (w[1].0 - w[0].0);
+            let e = w[0].1 + t * (w[1].1 - w[0].1);
+            return 1.0 / e.sqrt();
+        }
+    }
+    1.0
+}
+/// 无偏修正近似因子 sqrt(N/(N-1))。权重不全为 1 时真实有效
+/// 样本数 < valid, 此式为下限修正 (旧路径无修正); N<=1 时 1。
+pub(super) fn unbiased_corr(valid: i32) -> f64 {
+    if valid > 1 {
+        ((valid as f64) / (valid as f64 - 1.0)).sqrt()
+    } else {
+        1.0
+    }
+}
 pub(super) const TEMP_BYTES_PER_PIXEL: i64 = 64;
 
 pub(super) struct LAccum {
@@ -51,6 +134,16 @@ pub(super) struct LAccum {
     /// 开启时检查点已在上层禁用)。
     pub(super) p_partial: i32,
     pub(super) clip_applied: bool,
+    /// v68.60 B-07: Pass A 方差是否为首样本偏移口径。新建任务由
+    /// reject_cfg 决定且 K 平面借 SIGMA 槽位预分配; 旧检查点恢复
+    /// 时 K 平面不存在 (p_sig=-1) 则为 false, finalize 走旧公式,
+    /// 避免已完成 chunk 的旧 sum_sq 被新公式误读。
+    pub(super) var_shifted: bool,
+    /// 实际执行的拒绝路径描述 (summary/result 明示, 不静默)。
+    pub(super) reject_path: String,
+    /// Pass B 最终拒绝的样本计数 (保留/拒绝, 含全部条带)。
+    pub(super) reject_kept: u64,
+    pub(super) reject_rejected: u64,
     /// v3.1.4: 色度校正格几何 (格数与格边长), 0 = 无校正。
     pub(super) chroma_gw: i32,
     pub(super) chroma_gh: i32,
@@ -166,6 +259,11 @@ pub(super) fn restore_accum_from_bundle(
         skipped: i32::try_from(journal.skipped_frames).map_err(|_| "跳过帧数超出 i32")?,
         plans, gated: journal.gated, p_silhouette: p[slot::SILHOUETTE], p_partial: -1,
         clip_applied: journal.clip_applied,
+        // PassA 阶段 p_sig>=0 即 K 偏移平面 (新口径); PassB/Complete
+        // 阶段 p_sig 已是 σ 平面。旧检查点 PassA p_sig=-1 为旧口径。
+        var_shifted: journal.phase == crate::linear_checkpoint::StackPhase::PassA
+            && p[slot::SIGMA] >= 0,
+        reject_path: String::new(), reject_kept: 0, reject_rejected: 0,
         chroma_gw: journal.chroma_gw, chroma_gh: journal.chroma_gh,
         chroma_cell: journal.chroma_cell, decode_secs: 0.0,
     };
@@ -334,6 +432,7 @@ pub(super) fn stage_sample(
     st_b: &mut [f32],
     st_w: &mut [f32],
     st_sq: Option<&mut [f32]>,
+    shift: Option<&mut [f32]>,
     j: usize,
     wgt: f32,
     r: f32,
@@ -356,7 +455,23 @@ pub(super) fn stage_sample(
     st_w[j] += wgt;
     if let Some(sq) = st_sq {
         let l = 0.299 * r + 0.587 * g + 0.114 * b;
-        sq[j] += wgt * l * l;
+        match shift {
+            // v68.60 B-07 首样本偏移 (shifted-data): K=该像素首个
+            // 有效样本亮度 (NaN=未设), 累积 Σw(l-K)²。finalize 用
+            // var=E[(l-K)²]-(μ-K)² (f64), 两项同量级差至多约 N 倍,
+            // 避免亮区 σ<<μ 时 f32 E[X²]-E[X]² 灾难性抵消; K 本身
+            // 是样本值, 即使首帧含瞬变, 抵消比仍有界 (~N)。
+            Some(k) => {
+                if !k[j].is_finite() {
+                    k[j] = l;
+                }
+                let d = l - k[j];
+                sq[j] += wgt * d * d;
+            }
+            None => {
+                sq[j] += wgt * l * l;
+            }
+        }
     }
 }
 
@@ -502,7 +617,7 @@ pub(super) fn accumulate_pass_a(
     // 流星融合的天空门需要逐像素 σ (由 sum_sq 得到): 关闭纯净处理时也必须累积,
     // 否则 noise_sig 退化为 0.7*背景亮度, 暗天空上的流星被整条拒绝。
     let purity = opt.purity || opt.meteor;
-    let cubic = opt.interp_cubic;
+    let kernel = opt.interp_kernel;
     let meteor = acc.p_max_r >= 0;
     // v3.1.5 条带累积: 输出行按 CHUNK_A 分块, 每块由一个 worker
     // 按原帧序逐帧累加 — 块内每像素的帧序浮点加法顺序与
@@ -537,6 +652,10 @@ pub(super) fn accumulate_pass_a(
     let (sat_lo, sat_hi, sat_floor, sat_fmode) = (hdr_sat_lo(), hdr_sat_hi(), hdr_sat_floor(), hdr_sat_floor_mode());
     let p_arg = acc.p_arg;
     let (cgw, cgh, ccell) = (acc.chroma_gw, acc.chroma_gh, acc.chroma_cell);
+    // v68.60 B-07: 偏移 K 平面借 SIGMA 槽 (finalize 原地转 σ)。
+    // var_shifted 且 p_sig>=0 才启用; 旧检查点恢复时两者皆否。
+    let shifted = purity && acc.var_shifted && acc.p_sig >= 0;
+    let p_shift = if shifted { acc.p_sig } else { -1 };
     let st_ref: &BandStore = store;
     let job = |ci: usize, s: &mut dyn LinearSource| -> LRes<f64> {
         let (cy0, cy1) = chunks[ci];
@@ -547,6 +666,14 @@ pub(super) fn accumulate_pass_a(
         let mut st_b = vec![0f32; bn_max];
         let mut st_w = vec![0f32; bn_max];
         let mut st_sq = if purity { vec![0f32; bn_max] } else { Vec::new() };
+        // K 状态驻留本 chunk (<=~640 行 x w x 4B; w=6000 时约
+        // 15MB/worker), chunk 末一次性写入 K 平面供 finalize 与
+        // 检查点快照; 中途崩溃时 chunk 按快照重做, K 重新取首样本。
+        let mut k_chunk: Vec<f32> = if shifted {
+            vec![f32::NAN; ((cy1 - cy0) * w) as usize]
+        } else {
+            Vec::new()
+        };
         for (pi, plan) in plans.iter().enumerate() {
             let gg = gate_grids[pi].as_ref();
             // 区域解码范围: 无变换帧 = 本块行; 有变换帧 = 本块源
@@ -632,6 +759,12 @@ pub(super) fn accumulate_pass_a(
                                 &mut st_b,
                                 &mut st_w,
                                 if purity { Some(&mut st_sq) } else { None },
+                                if shifted {
+                                    let off = ((y0 - cy0) * w) as usize;
+                                    Some(&mut k_chunk[off..off + bn])
+                                } else {
+                                    None
+                                },
                                 j,
                                 wgt,
                                 s_r[j],
@@ -663,11 +796,7 @@ pub(super) fn accumulate_pass_a(
                         let mut s_b = vec![0f32; sn];
                         let mut s_valid = vec![0u8; sn];
                         s.read_band_with_mask(sy0, sy1, &mut s_r, &mut s_g, &mut s_b, &mut s_valid)?;
-                        let mut wr = if cubic {
-                            warp_band_sub_f_cubic(&s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1)
-                        } else {
-                            warp_band_sub_f(&s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1)
-                        };
+                        let mut wr = warp_band_sub_f_kernel(kernel, &s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1);
                         // Warp the validity plane with the same geometry. Requiring
                         // essentially full valid support is conservative and prevents
                         // interpolation across FITS BLANK / decoder-invalid holes.
@@ -757,6 +886,12 @@ pub(super) fn accumulate_pass_a(
                                 &mut st_b,
                                 &mut st_w,
                                 if purity { Some(&mut st_sq) } else { None },
+                                if shifted {
+                                    let off = ((y0 - cy0) * w) as usize;
+                                    Some(&mut k_chunk[off..off + bn])
+                                } else {
+                                    None
+                                },
                                 j,
                                 wgt,
                                 wr.r[j],
@@ -810,6 +945,22 @@ pub(super) fn accumulate_pass_a(
             res?;
             crate::progress::tick();
         }
+        if shifted {
+            // 未设 K (整像素无有效样本) 写 0, finalize 按 sw=0 处理。
+            for v in k_chunk.iter_mut() {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+            }
+            let mut y0 = cy0;
+            while y0 < cy1 {
+                let rows = BAND_A.min(cy1 - y0);
+                let off = ((y0 - cy0) * w) as usize;
+                let bn = (rows * w) as usize;
+                st_ref.write_band_f(p_shift, y0, &k_chunk[off..off + bn], rows)?;
+                y0 += rows;
+            }
+        }
         Ok(dec)
     };
     let done_a = |ci: usize| {
@@ -854,7 +1005,10 @@ pub(super) fn finalize_pass_a(store: &mut BandStore, acc: &mut LAccum, w: i32, h
     acc.p_mean_b = store.alloc(F32)?;
     acc.p_cov = store.alloc(U8)?;
     let purity = acc.p_sum_sq >= 0;
-    if purity {
+    // v68.60: 新口径下 p_sig 已预分配且装的是偏移 K 平面,
+    // 下面原地改写为 σ; 旧口径/旧检查点在此新分配。
+    let shifted = purity && acc.var_shifted && acc.p_sig >= 0;
+    if purity && acc.p_sig < 0 {
         acc.p_sig = store.alloc(F32)?;
     }
     const BAND: i32 = 256;
@@ -911,7 +1065,12 @@ pub(super) fn finalize_pass_a(store: &mut BandStore, acc: &mut LAccum, w: i32, h
         bg_lum = 0.015;
     }
     if purity {
-        let sig_floor = (CLIP_FLOOR_FRAC * bg_lum as f64) as f32;
+        let floor_frac = if reject_cfg().winsor {
+            reject_cfg().floor_frac
+        } else {
+            CLIP_FLOOR_FRAC
+        };
+        let sig_floor = (floor_frac * bg_lum as f64) as f32;
         let mut sig_samp = vec![0f32; ((total / 89) as usize).max(1)];
         let mut qi = 0usize;
         for y0 in (0..h).step_by(BAND as usize) {
@@ -922,12 +1081,26 @@ pub(super) fn finalize_pass_a(store: &mut BandStore, acc: &mut LAccum, w: i32, h
             let m_r = posts::band_f(store, acc.p_mean_r, w, y0, rows)?;
             let m_g = posts::band_f(store, acc.p_mean_g, w, y0, rows)?;
             let m_b = posts::band_f(store, acc.p_mean_b, w, y0, rows)?;
+            let k_band = if shifted {
+                posts::band_f(store, acc.p_sig, w, y0, rows)?
+            } else {
+                Vec::new()
+            };
             let cov = posts::band_b(store, acc.p_cov, w, y0, rows)?;
             let mut sig = vec![0f32; bn];
             for j in 0..bn {
                 let sw = sum_w[j];
                 if sw <= 0.0 {
                     sig[j] = sig_floor;
+                } else if shifted {
+                    // var = E[(l-K)²] - (μ-K)², 全 f64; 再乘无偏
+                    // 修正 sqrt(N/(N-1)) (N=valid 近似)。
+                    let mean_l = 0.299 * m_r[j] as f64 + 0.587 * m_g[j] as f64
+                        + 0.114 * m_b[j] as f64;
+                    let dmean = mean_l - k_band[j] as f64;
+                    let var_l = sum_sq[j] as f64 / sw as f64 - dmean * dmean;
+                    sig[j] = (var_l.max(0.0).sqrt() * unbiased_corr(acc.valid)) as f32
+                        + sig_floor;
                 } else {
                     let iw = 1.0 / sw;
                     let mean_l = 0.299 * m_r[j] + 0.587 * m_g[j] + 0.114 * m_b[j];
@@ -959,6 +1132,195 @@ pub(super) fn finalize_pass_a(store: &mut BandStore, acc: &mut LAccum, w: i32, h
         acc.p_sum_sq = -1;
     }
     Ok(())
+}
+
+
+/// Pass B 逐帧样本迭代上下文 (v68.60 从 apply_sigma_clip_pass_b
+/// 抽出, 供 Winsorized 统计轮与最终拒绝轮共用同一帧序/权重/
+/// warp/色度/HDR 口径; legacy 单遍也走此路, 样本顺序与算术
+/// 与抽取前逐字一致)。
+pub(super) struct PassBCtx<'a> {
+    pub(super) plans: &'a [LPlan],
+    pub(super) gate_grids: &'a [Option<skymask::GateGrid>],
+    pub(super) store: &'a BandStore,
+    pub(super) w: i32,
+    pub(super) h: i32,
+    pub(super) cgw: i32,
+    pub(super) cgh: i32,
+    pub(super) ccell: f64,
+    pub(super) p_silhouette: i32,
+    pub(super) p_partial: i32,
+    pub(super) partial_mode: i32,
+    pub(super) hdr: bool,
+    pub(super) sat_lo: f32,
+    pub(super) sat_hi: f32,
+    pub(super) sat_floor: f32,
+    pub(super) sat_fmode: i32,
+    pub(super) kernel: crate::aligner::ResampleKernel,
+}
+
+/// 对条带 [y0,y1) 按帧序迭代全部有效样本, 回调 (j, wgt, r, g, b)。
+/// 返回解码耗时累计 (begin_band_frame)。
+pub(super) fn pass_b_frame_loop<F: FnMut(usize, f32, f32, f32, f32)>(
+    ctx: &PassBCtx,
+    s: &mut dyn LinearSource,
+    y0: i32,
+    y1: i32,
+    f: &mut F,
+) -> LRes<f64> {
+    let rows = y1 - y0;
+    let bn = (rows * ctx.w) as usize;
+    let mut dec = 0.0f64;
+for (pi, plan) in ctx.plans.iter().enumerate() {
+    let gg = ctx.gate_grids[pi].as_ref();
+    if plan.tf.is_none() {
+        let t_bf = std::time::Instant::now();
+        s.begin_band_frame(plan.index, y0, y1)?;
+        dec += t_bf.elapsed().as_secs_f64();
+        let r = (|| -> LRes<()> {
+            let mut s_r = vec![0f32; bn];
+            let mut s_g = vec![0f32; bn];
+            let mut s_b = vec![0f32; bn];
+            let mut s_valid = vec![0u8; bn];
+            s.read_band_with_mask(y0, y1, &mut s_r, &mut s_g, &mut s_b, &mut s_valid)?;
+            let gate = gg.map(|g| {
+                let mut gv = vec![0f32; bn];
+                skymask::gate_band_from_grid(g, ctx.w, ctx.h, y0, y1, &mut gv);
+                gv
+            });
+            let sil = if plan.index != 0 && ctx.p_silhouette >= 0 {
+                Some(posts::band_f(ctx.store, ctx.p_silhouette, ctx.w, y0, rows)?)
+            } else {
+                None
+            };
+            let part = if plan.index != 0 && ctx.p_partial >= 0 && ctx.partial_mode == PARTIAL_FREEZE {
+                Some(posts::band_f(ctx.store, ctx.p_partial, ctx.w, y0, rows)?)
+            } else {
+                None
+            };
+            for j in 0..bn {
+                if s_valid[j] == 0 { continue; }
+                let mut wgt = gate.as_ref().map_or(1.0, |g| g[j]) * plan.qw;
+                if let Some(sf) = &sil {
+                    wgt *= 1.0 - sf[j];
+                }
+                if ctx.hdr {
+                    wgt *= hdr_weight([s_r[j], s_g[j], s_b[j]], plan.gain, plan.off, ctx.sat_lo, ctx.sat_hi, ctx.sat_floor, ctx.sat_fmode);
+                }
+                if let Some(sel) = &part {
+                    wgt *= 1.0 - sel[j];
+                }
+                if wgt <= 0.0 {
+                    continue;
+                }
+                f(j, wgt, s_r[j], s_g[j], s_b[j]);
+            }
+            Ok(())
+        })();
+        s.end_frame();
+        r?;
+    } else {
+        let tf = plan.tf.as_ref().unwrap();
+        let (sy0, sy1) = source_range(tf, ctx.w, ctx.h, y0, y1);
+        let t_bf = std::time::Instant::now();
+        s.begin_band_frame(plan.index, sy0, sy1)?;
+        dec += t_bf.elapsed().as_secs_f64();
+        let r = (|| -> LRes<()> {
+            let sn = ((sy1 - sy0) * ctx.w) as usize;
+            let mut s_r = vec![0f32; sn];
+            let mut s_g = vec![0f32; sn];
+            let mut s_b = vec![0f32; sn];
+            let mut s_valid = vec![0u8; sn];
+            s.read_band_with_mask(sy0, sy1, &mut s_r, &mut s_g, &mut s_b, &mut s_valid)?;
+            let mut wr = warp_band_sub_f_kernel(ctx.kernel, &s_r, Some(&s_g), Some(&s_b), sy0, ctx.w, ctx.h, tf, FEATHER_PX, y0, y1);
+            let valid_f: Vec<f32> = s_valid.iter().map(|&v| if v != 0 { 1.0 } else { 0.0 }).collect();
+            let warped_valid = warp_band_sub_f(&valid_f, None, None, sy0, ctx.w, ctx.h, tf, FEATHER_PX, y0, y1);
+            // v3.1.4: 与 pass A 相同的逐帧色度归一化
+            if let Some(corr) = &plan.chroma_corr {
+                if let Some(bp) = wr.b.as_mut() {
+                    apply_chroma_corr(
+                        &mut wr.r,
+                        bp,
+                        corr,
+                        ctx.cgw,
+                        ctx.cgh,
+                        ctx.ccell,
+                        ctx.w,
+                        y0,
+                        y1 - y0,
+                    );
+                }
+            }
+            // v38: 混合曝光匹配先做乘性线性归一化，再做加性背景偏移。
+            if plan.gain != 1.0 {
+                for v in wr.r.iter_mut() { *v *= plan.gain; }
+                if let Some(gp) = wr.g.as_mut() { for v in gp.iter_mut() { *v *= plan.gain; } }
+                if let Some(bp) = wr.b.as_mut() { for v in bp.iter_mut() { *v *= plan.gain; } }
+            }
+            // 帧质量: 逐帧天空背景归一化 (加性, 线性域; 参考帧偏移恒为 0)
+            if plan.off != [0.0f32; 3] {
+                for v in wr.r.iter_mut() {
+                    *v += plan.off[0];
+                }
+                if let Some(gp) = wr.g.as_mut() {
+                    for v in gp.iter_mut() {
+                        *v += plan.off[1];
+                    }
+                }
+                if let Some(bp) = wr.b.as_mut() {
+                    for v in bp.iter_mut() {
+                        *v += plan.off[2];
+                    }
+                }
+            }
+            let gw = gg.map(|g| {
+                let mut gate = vec![0f32; sn];
+                skymask::gate_band_from_grid(g, ctx.w, ctx.h, sy0, sy1, &mut gate);
+                warp_band_sub_f(&gate, None, None, sy0, ctx.w, ctx.h, tf, FEATHER_PX, y0, y1)
+            });
+            let wr_g = wr.g.as_ref().unwrap();
+            let wr_b = wr.b.as_ref().unwrap();
+            let sil = if plan.index != 0 && ctx.p_silhouette >= 0 {
+                Some(posts::band_f(ctx.store, ctx.p_silhouette, ctx.w, y0, rows)?)
+            } else {
+                None
+            };
+            let part = if plan.index != 0 && ctx.p_partial >= 0 && ctx.partial_mode == PARTIAL_FREEZE {
+                Some(posts::band_f(ctx.store, ctx.p_partial, ctx.w, y0, rows)?)
+            } else {
+                None
+            };
+            for j in 0..bn {
+                if warped_valid.r[j] < 0.999 { continue; }
+                let mut wgt = wr.weight[j] * plan.qw;
+                if let Some(sf) = &sil {
+                    wgt *= 1.0 - sf[j];
+                }
+                if ctx.hdr {
+                    wgt *= hdr_weight([wr.r[j], wr_g[j], wr_b[j]], plan.gain, plan.off, ctx.sat_lo, ctx.sat_hi, ctx.sat_floor, ctx.sat_fmode);
+                }
+                if let Some(sel) = &part {
+                    wgt *= 1.0 - sel[j];
+                }
+                if wgt <= 0.0 {
+                    continue;
+                }
+                if let Some(gwv) = &gw {
+                    wgt *= gwv.r[j];
+                    if wgt <= 0.004 {
+                        continue;
+                    }
+                }
+                f(j, wgt, wr.r[j], wr_g[j], wr_b[j]);
+            }
+            Ok(())
+        })();
+        s.end_frame();
+        r?;
+    }
+    crate::progress::tick();
+}
+    Ok(dec)
 }
 
 pub(super) fn apply_sigma_clip_pass_b(
@@ -1041,9 +1403,45 @@ pub(super) fn apply_sigma_clip_pass_b(
     let partial_mode = opt.partial_mode;
     let hdr = opt.hdr_bracket;
     let (sat_lo, sat_hi, sat_floor, sat_fmode) = (hdr_sat_lo(), hdr_sat_hi(), hdr_sat_floor(), hdr_sat_floor_mode());
-    let cubic = opt.interp_cubic;
+    let kernel = opt.interp_kernel;
+    let cfg = reject_cfg();
+    let valid_frames = acc.valid;
+    // Winsorized σ 的地板与 finalize 同口径 (CLIP_FLOOR_FRAC*bg_lum);
+    // bg_lum 在此按 finalize 同法抽样均值平面中位重估 (断点恢复时
+    // 部分条带已裁剪, 中位近似不变), 避免新增检查点字段。
+    let (sig_floor, bg_lum) = if cfg.winsor {
+        let mut samp: Vec<f32> = Vec::new();
+        let mut y = 0i32;
+        while y < h {
+            let mr = posts::band_f(store, p_mean_r, w, y, 1)?;
+            let mg = posts::band_f(store, p_mean_g, w, y, 1)?;
+            let mb = posts::band_f(store, p_mean_b, w, y, 1)?;
+            let mut x = 0usize;
+            while x < w as usize {
+                samp.push(0.299 * mr[x] + 0.587 * mg[x] + 0.114 * mb[x]);
+                x += 89;
+            }
+            y += 64;
+        }
+        samp.sort_by(|a, b| a.total_cmp(b));
+        let mut bg = if samp.is_empty() { 0.015 } else { samp[samp.len() / 2] };
+        if bg <= 1e-6 {
+            bg = 0.015;
+        }
+        ((cfg.floor_frac * bg as f64) as f32, bg)
+    } else {
+        (0.0, 0.015)
+    };
+    let noise_sig0 = acc.noise_sig;
     let st_ref: &BandStore = store;
+    let ctx = PassBCtx {
+        plans: &plans, gate_grids: &gate_grids, store: st_ref, w, h,
+        cgw, cgh, ccell, p_silhouette, p_partial, partial_mode, hdr,
+        sat_lo, sat_hi, sat_floor, sat_fmode, kernel,
+    };
     let n_bands = crate::linear_checkpoint::pass_b_work_unit_count(h as u32);
+    let kept_total = std::sync::atomic::AtomicU64::new(0);
+    let rejected_total = std::sync::atomic::AtomicU64::new(0);
     let job = |bi: usize, s: &mut dyn LinearSource| -> LRes<f64> {
         let (y0, y1) = crate::linear_checkpoint::pass_b_work_unit_range(bi, h)
             .ok_or_else(|| "Pass B 工作条带索引超出图像范围".to_string())?;
@@ -1066,168 +1464,128 @@ pub(super) fn apply_sigma_clip_pass_b(
             Vec::new()
         };
         let k_base = clip_sigma();
-        for (pi, plan) in plans.iter().enumerate() {
-            let gg = gate_grids[pi].as_ref();
-            if plan.tf.is_none() {
-                let t_bf = std::time::Instant::now();
-                s.begin_band_frame(plan.index, y0, y1)?;
-                dec += t_bf.elapsed().as_secs_f64();
-                let r = (|| -> LRes<()> {
-                    let mut s_r = vec![0f32; bn];
-                    let mut s_g = vec![0f32; bn];
-                    let mut s_b = vec![0f32; bn];
-                    let mut s_valid = vec![0u8; bn];
-                    s.read_band_with_mask(y0, y1, &mut s_r, &mut s_g, &mut s_b, &mut s_valid)?;
-                    let gate = gg.map(|g| {
-                        let mut gv = vec![0f32; bn];
-                        skymask::gate_band_from_grid(g, w, h, y0, y1, &mut gv);
-                        gv
-                    });
-                    let sil = if plan.index != 0 && p_silhouette >= 0 {
-                        Some(posts::band_f(st_ref, p_silhouette, w, y0, rows)?)
-                    } else {
-                        None
-                    };
-                    let part = if plan.index != 0 && p_partial >= 0 && partial_mode == PARTIAL_FREEZE {
-                        Some(posts::band_f(st_ref, p_partial, w, y0, rows)?)
-                    } else {
-                        None
-                    };
-                    for j in 0..bn {
-                        if s_valid[j] == 0 { continue; }
-                        let mut wgt = gate.as_ref().map_or(1.0, |g| g[j]) * plan.qw;
-                        if let Some(sf) = &sil {
-                            wgt *= 1.0 - sf[j];
-                        }
-                        if hdr {
-                            wgt *= hdr_weight([s_r[j], s_g[j], s_b[j]], plan.gain, plan.off, sat_lo, sat_hi, sat_floor, sat_fmode);
-                        }
-                        if let Some(sel) = &part {
-                            wgt *= 1.0 - sel[j];
-                        }
-                        if wgt <= 0.0 {
-                            continue;
-                        }
-                        clip_sample(
-                            &m_r, &m_g, &m_b, &sig_b,
-                            &mut st_r, &mut st_g, &mut st_b, &mut st_w, &mut st_cnt,
-                            j, wgt, s_r[j], s_g[j], s_b[j],
-                            if gate_b.is_empty() { k_base } else { k_base + gate_b[j].clamp(0.0, 1.0) * (k_psf - k_base) },
-                        );
-                    }
-                    Ok(())
-                })();
-                s.end_frame();
-                r?;
+        let k_eff = |gate_b: &[f32], j: usize| -> f32 {
+            if gate_b.is_empty() {
+                k_base
             } else {
-                let tf = plan.tf.as_ref().unwrap();
-                let (sy0, sy1) = source_range(tf, w, h, y0, y1);
-                let t_bf = std::time::Instant::now();
-                s.begin_band_frame(plan.index, sy0, sy1)?;
-                dec += t_bf.elapsed().as_secs_f64();
-                let r = (|| -> LRes<()> {
-                    let sn = ((sy1 - sy0) * w) as usize;
-                    let mut s_r = vec![0f32; sn];
-                    let mut s_g = vec![0f32; sn];
-                    let mut s_b = vec![0f32; sn];
-                    let mut s_valid = vec![0u8; sn];
-                    s.read_band_with_mask(sy0, sy1, &mut s_r, &mut s_g, &mut s_b, &mut s_valid)?;
-                    let mut wr = if cubic {
-                        warp_band_sub_f_cubic(&s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1)
-                    } else {
-                        warp_band_sub_f(&s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1)
-                    };
-                    let valid_f: Vec<f32> = s_valid.iter().map(|&v| if v != 0 { 1.0 } else { 0.0 }).collect();
-                    let warped_valid = warp_band_sub_f(&valid_f, None, None, sy0, w, h, tf, FEATHER_PX, y0, y1);
-                    // v3.1.4: 与 pass A 相同的逐帧色度归一化
-                    if let Some(corr) = &plan.chroma_corr {
-                        if let Some(bp) = wr.b.as_mut() {
-                            apply_chroma_corr(
-                                &mut wr.r,
-                                bp,
-                                corr,
-                                cgw,
-                                cgh,
-                                ccell,
-                                w,
-                                y0,
-                                y1 - y0,
-                            );
-                        }
-                    }
-                    // v38: 混合曝光匹配先做乘性线性归一化，再做加性背景偏移。
-                    if plan.gain != 1.0 {
-                        for v in wr.r.iter_mut() { *v *= plan.gain; }
-                        if let Some(gp) = wr.g.as_mut() { for v in gp.iter_mut() { *v *= plan.gain; } }
-                        if let Some(bp) = wr.b.as_mut() { for v in bp.iter_mut() { *v *= plan.gain; } }
-                    }
-                    // 帧质量: 逐帧天空背景归一化 (加性, 线性域; 参考帧偏移恒为 0)
-                    if plan.off != [0.0f32; 3] {
-                        for v in wr.r.iter_mut() {
-                            *v += plan.off[0];
-                        }
-                        if let Some(gp) = wr.g.as_mut() {
-                            for v in gp.iter_mut() {
-                                *v += plan.off[1];
-                            }
-                        }
-                        if let Some(bp) = wr.b.as_mut() {
-                            for v in bp.iter_mut() {
-                                *v += plan.off[2];
-                            }
-                        }
-                    }
-                    let gw = gg.map(|g| {
-                        let mut gate = vec![0f32; sn];
-                        skymask::gate_band_from_grid(g, w, h, sy0, sy1, &mut gate);
-                        warp_band_sub_f(&gate, None, None, sy0, w, h, tf, FEATHER_PX, y0, y1)
-                    });
-                    let wr_g = wr.g.as_ref().unwrap();
-                    let wr_b = wr.b.as_ref().unwrap();
-                    let sil = if plan.index != 0 && p_silhouette >= 0 {
-                        Some(posts::band_f(st_ref, p_silhouette, w, y0, rows)?)
-                    } else {
-                        None
-                    };
-                    let part = if plan.index != 0 && p_partial >= 0 && partial_mode == PARTIAL_FREEZE {
-                        Some(posts::band_f(st_ref, p_partial, w, y0, rows)?)
-                    } else {
-                        None
-                    };
-                    for j in 0..bn {
-                        if warped_valid.r[j] < 0.999 { continue; }
-                        let mut wgt = wr.weight[j] * plan.qw;
-                        if let Some(sf) = &sil {
-                            wgt *= 1.0 - sf[j];
-                        }
-                        if hdr {
-                            wgt *= hdr_weight([wr.r[j], wr_g[j], wr_b[j]], plan.gain, plan.off, sat_lo, sat_hi, sat_floor, sat_fmode);
-                        }
-                        if let Some(sel) = &part {
-                            wgt *= 1.0 - sel[j];
-                        }
-                        if wgt <= 0.0 {
-                            continue;
-                        }
-                        if let Some(gwv) = &gw {
-                            wgt *= gwv.r[j];
-                            if wgt <= 0.004 {
-                                continue;
-                            }
-                        }
-                        clip_sample(
-                            &m_r, &m_g, &m_b, &sig_b,
-                            &mut st_r, &mut st_g, &mut st_b, &mut st_w, &mut st_cnt,
-                            j, wgt, wr.r[j], wr_g[j], wr_b[j],
-                            if gate_b.is_empty() { k_base } else { k_base + gate_b[j].clamp(0.0, 1.0) * (k_psf - k_base) },
-                        );
-                    }
-                    Ok(())
-                })();
-                s.end_frame();
-                r?;
+                k_base + gate_b[j].clamp(0.0, 1.0) * (k_psf - k_base)
             }
-            crate::progress::tick();
+        };
+        let (mut kept, mut rejected) = (0u64, 0u64);
+        if cfg.winsor {
+            // v68.60 B-07 迭代 Winsorized: 带内先做 iters 轮钳制
+            // 统计 (中心/分通道 σ/亮度 σ), 再做最终拒绝。全部状态
+            // 在带 RAM (约 15 f32/px, 见 REPORT 内存账), 条带仍是
+            // 检查点工作单元: 崩溃重做整带, 语义与旧单遍一致。
+            // 初值: 中心=Pass A 均值, σ_lum=Pass A σ (含地板),
+            // σ_ch 初值=1.35*σ_lum (沿用旧单通道限的隐含比例,
+            // 第一轮后即被实测分通道 σ 取代)。
+            let mut cen = [m_r.clone(), m_g.clone(), m_b.clone()];
+            let mut sig: [Vec<f32>; 4] = [
+                sig_b.iter().map(|v| v * 1.35).collect(),
+                sig_b.iter().map(|v| v * 1.35).collect(),
+                sig_b.iter().map(|v| v * 1.35).collect(),
+                sig_b.clone(),
+            ];
+            // 初值 σ 上限 (去掩蔽加速): Pass A σ 被强离群抬高时
+            // 钳制界太宽、迭代收敛慢。按空间噪声模型封顶:
+            // cap = CAPF * noise_sig * sqrt(max(1, cen_lum/bg)),
+            // noise_sig 为全图 σ 中位 (含地板), sqrt 项容纳亮区
+            // 散粒/抖动方差随亮度增长。只封初值, 后续轮次 σ 由
+            // 钳制样本实测; 合法高方差像素 (星边抖动) 初值被压
+            // 时 σ_w 略低估, PSF 门 k 放宽兜底。CAPF=0 关闭。
+            if cfg.cap_f > 0.0 && noise_sig0 > 0.0 {
+                for j in 0..bn {
+                    let cen_l = 0.299 * cen[0][j] + 0.587 * cen[1][j] + 0.114 * cen[2][j];
+                    let cap = cfg.cap_f * noise_sig0
+                        * (cen_l.max(0.0) / bg_lum.max(1e-6)).max(1.0).sqrt();
+                    if sig[3][j] > cap && sig[3][j] > 0.0 {
+                        let f = cap / sig[3][j];
+                        for c in 0..4 {
+                            sig[c][j] *= f;
+                        }
+                    }
+                }
+            }
+            let corr = winsor_corr(cfg.winsor_k) * unbiased_corr(valid_frames);
+            for _ in 0..cfg.iters {
+                let mut sd = [vec![0f32; bn], vec![0f32; bn], vec![0f32; bn]];
+                let mut sq = [vec![0f32; bn], vec![0f32; bn], vec![0f32; bn], vec![0f32; bn]];
+                let mut sw = vec![0f32; bn];
+                {
+                    let cen_ref = &cen;
+                    let sig_ref = &sig;
+                    let kw = cfg.winsor_k;
+                    dec += pass_b_frame_loop(&ctx, s, y0, y1, &mut |j, wgt, r, g, b| {
+                        if !wgt.is_finite() || wgt <= 0.0
+                            || !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                            return;
+                        }
+                        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                        let cen_l = 0.299 * cen_ref[0][j] + 0.587 * cen_ref[1][j]
+                            + 0.114 * cen_ref[2][j];
+                        let xs = [r, g, b, lum];
+                        let cs = [cen_ref[0][j], cen_ref[1][j], cen_ref[2][j], cen_l];
+                        for c in 0..4 {
+                            let lim = kw * sig_ref[c][j].abs();
+                            let d = (xs[c] - cs[c]).clamp(-lim, lim);
+                            if c < 3 {
+                                sd[c][j] += wgt * d;
+                            }
+                            sq[c][j] += wgt * d * d;
+                        }
+                        sw[j] += wgt;
+                    })?;
+                }
+                for j in 0..bn {
+                    let mut cen_j = [cen[0][j], cen[1][j], cen[2][j]];
+                    let mut sig_j = [sig[0][j], sig[1][j], sig[2][j], sig[3][j]];
+                    winsor_update_pixel(
+                        &mut cen_j, &mut sig_j,
+                        [sd[0][j], sd[1][j], sd[2][j]],
+                        [sq[0][j], sq[1][j], sq[2][j], sq[3][j]],
+                        sw[j], corr, sig_floor,
+                    );
+                    cen[0][j] = cen_j[0];
+                    cen[1][j] = cen_j[1];
+                    cen[2][j] = cen_j[2];
+                    sig[0][j] = sig_j[0];
+                    sig[1][j] = sig_j[1];
+                    sig[2][j] = sig_j[2];
+                    sig[3][j] = sig_j[3];
+                }
+            }
+            // 最终拒绝: 亮度 k_eff*σ_lum 与分通道 k_eff*1.35*σ_ch
+            // 双门 (结构同旧 clip_sample, 中心/σ 换 Winsorized 版,
+            // 单通道 σ 不再借亮度 σ)。PSF 门仍在 Pass A 未裁剪
+            // 均值上算 (残留, 见 REPORT), k_eff 放宽口径不变。
+            dec += pass_b_frame_loop(&ctx, s, y0, y1, &mut |j, wgt, r, g, b| {
+                if clip_sample_winsor(
+                    &cen, &sig, &mut st_r, &mut st_g, &mut st_b, &mut st_w,
+                    &mut st_cnt, j, wgt, r, g, b, k_eff(&gate_b, j),
+                ) {
+                    kept += 1;
+                } else {
+                    rejected += 1;
+                }
+            })?;
+            // 保留不足的像素回退中心 = Winsorized 中心 (比旧回退
+            // 未裁剪均值更抗瞬变); m_* 先置中心再走下方覆盖逻辑。
+            m_r = cen[0].clone();
+            m_g = cen[1].clone();
+            m_b = cen[2].clone();
+        } else {
+            dec += pass_b_frame_loop(&ctx, s, y0, y1, &mut |j, wgt, r, g, b| {
+                if clip_sample(
+                    &m_r, &m_g, &m_b, &sig_b,
+                    &mut st_r, &mut st_g, &mut st_b, &mut st_w, &mut st_cnt,
+                    j, wgt, r, g, b, k_eff(&gate_b, j),
+                ) {
+                    kept += 1;
+                } else {
+                    rejected += 1;
+                }
+            })?;
         }
         for j in 0..bn {
             if st_cnt[j] as i32 >= CLIP_MIN_KEPT && st_w[j] > 0.0 {
@@ -1240,6 +1598,8 @@ pub(super) fn apply_sigma_clip_pass_b(
         st_ref.write_band_f(p_mean_r, y0, &m_r, rows)?;
         st_ref.write_band_f(p_mean_g, y0, &m_g, rows)?;
         st_ref.write_band_f(p_mean_b, y0, &m_b, rows)?;
+        kept_total.fetch_add(kept, std::sync::atomic::Ordering::Relaxed);
+        rejected_total.fetch_add(rejected, std::sync::atomic::Ordering::Relaxed);
         Ok(dec)
     };
     let pending: Vec<usize> = (0..n_bands)
@@ -1247,7 +1607,8 @@ pub(super) fn apply_sigma_clip_pass_b(
             !journal.as_ref().and_then(|j| j.pass_b_done.get(bi).copied()).unwrap_or(false)
         })
         .collect();
-    crate::progress::begin(pending.len() * plans.len());
+    let loops = if cfg.winsor { cfg.iters + 1 } else { 1 };
+    crate::progress::begin(pending.len() * plans.len() * loops);
     let threads = par_threads_sigma(opt, w);
     let sums = if let (Some(cfg), Some(journal)) = (checkpoint, journal) {
         run_checkpointed(&pending, threads, src, &job, opt.checkpoint_interval_secs, |units| {
@@ -1265,6 +1626,22 @@ pub(super) fn apply_sigma_clip_pass_b(
     }
     let sums = sums?;
     acc.decode_secs += sums.iter().cloned().fold(0.0f64, f64::max);
+    // 断点续算时计数只含本次执行的条带 (已完成条带不重数)。
+    acc.reject_kept = kept_total.load(std::sync::atomic::Ordering::Relaxed);
+    acc.reject_rejected = rejected_total.load(std::sync::atomic::Ordering::Relaxed);
+    acc.reject_path = if cfg.winsor {
+        format!(
+            "winsorized(iters={},k_w={:.2},capf={:.1},floor={:.2},var={},psf_gate={})",
+            cfg.iters,
+            cfg.winsor_k,
+            cfg.cap_f,
+            cfg.floor_frac,
+            if acc.var_shifted { "shifted" } else { "legacy-restored" },
+            if psf_on { "on" } else { "off" }
+        )
+    } else {
+        "legacy-single-pass(default)".to_string()
+    };
     acc.clip_applied = true;
     Ok(())
 }
@@ -1285,21 +1662,21 @@ pub(super) fn clip_sample(
     g: f32,
     b: f32,
     clip_k: f32,
-) {
+) -> bool {
     // 非有限值不能进入累加器：NaN 与阈值比较会返回 false，旧逻辑会把
     // NaN 直接写进 st_*，污染整像素最终均值。权重/基准/样本任一异常均跳过。
     if !wgt.is_finite() || wgt <= 0.0
         || !m_r[j].is_finite() || !m_g[j].is_finite() || !m_b[j].is_finite()
         || !sig_b[j].is_finite() || sig_b[j] < 0.0
         || !r.is_finite() || !g.is_finite() || !b.is_finite() {
-        return;
+        return false;
     }
     let mean_l = 0.299 * m_r[j] + 0.587 * m_g[j] + 0.114 * m_b[j];
     let sample_l = 0.299 * r + 0.587 * g + 0.114 * b;
     let sig = sig_b[j];
     if !mean_l.is_finite() || !sample_l.is_finite()
         || (sample_l - mean_l).abs() > clip_k * sig {
-        return;
+        return false;
     }
     // R34 色度/单通道离群保护: 防止纯色热噪点或彩色飞机频闪灯绕过亮度级 σ 裁剪。
     // 使用较宽的 1.35 * CLIP_SIGMA 单通道阈值，避免误伤正常彩色星点边缘。
@@ -1307,7 +1684,7 @@ pub(super) fn clip_sample(
     if (r - m_r[j]).abs() > ch_limit
         || (g - m_g[j]).abs() > ch_limit
         || (b - m_b[j]).abs() > ch_limit {
-        return;
+        return false;
     }
     st_r[j] += wgt * r;
     st_g[j] += wgt * g;
@@ -1315,12 +1692,92 @@ pub(super) fn clip_sample(
     st_w[j] += wgt;
     // u16 + saturating: >=256 帧不再回绕 (旧 u8 回绕使整像素回退未裁剪均值)。
     st_cnt[j] = st_cnt[j].saturating_add(1);
+    true
 }
 
-/// R34 迭代 Winsorized Sigma Clipping 单通道参考核 (对齐 PixInsight / Siril 标准)。
-/// 通过迭代将极值钳制到 median ± winsor_k * σ 来抑制卫星/流星/宇宙线引起的
-/// 方差掩蔽效应 (masking effect)，再使用非对称 [kappa_low, kappa_high] 进行最终剔除。
-#[allow(dead_code)]
+/// v68.60 B-07: Winsorized 中心/σ 的单像素更新 (带内迭代与单测共用)。
+/// sd/sq 为钳制后偏差的一/二阶加权和 (sq 含亮度通道), corr 为
+/// winsor_corr*unbiased_corr, floor 为 σ 地板 (与 finalize 同口径)。
+pub(super) fn winsor_update_pixel(
+    cen: &mut [f32; 3],
+    sig: &mut [f32; 4],
+    sd: [f32; 3],
+    sq: [f32; 4],
+    sw: f32,
+    corr: f64,
+    floor: f32,
+) {
+    if sw <= 0.0 || !sw.is_finite() {
+        return;
+    }
+    let iw = 1.0 / sw as f64;
+    let mut dcen = [0f64; 3];
+    for c in 0..3 {
+        dcen[c] = sd[c] as f64 * iw;
+        if dcen[c].is_finite() && cen[c].is_finite() {
+            cen[c] = (cen[c] as f64 + dcen[c]) as f32;
+        }
+    }
+    let dcen_l = 0.299 * dcen[0] + 0.587 * dcen[1] + 0.114 * dcen[2];
+    for c in 0..4 {
+        let dc = if c < 3 { dcen[c] } else { dcen_l };
+        let var = sq[c] as f64 * iw - dc * dc;
+        sig[c] = (var.max(0.0).sqrt() * corr) as f32 + floor;
+    }
+}
+
+/// v68.60 B-07: Winsorized 最终拒绝。双门结构同 clip_sample
+/// (亮度 k*σ_lum + 单通道 k*1.35*σ_ch), 但中心为 Winsorized
+/// 中心、σ_ch 为实测分通道 σ (不再借亮度 σ)。返回是否保留。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn clip_sample_winsor(
+    cen: &[Vec<f32>; 3],
+    sig: &[Vec<f32>; 4],
+    st_r: &mut [f32],
+    st_g: &mut [f32],
+    st_b: &mut [f32],
+    st_w: &mut [f32],
+    st_cnt: &mut [u16],
+    j: usize,
+    wgt: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    clip_k: f32,
+) -> bool {
+    if !wgt.is_finite() || wgt <= 0.0
+        || !cen[0][j].is_finite() || !cen[1][j].is_finite() || !cen[2][j].is_finite()
+        || !sig[0][j].is_finite() || !sig[1][j].is_finite()
+        || !sig[2][j].is_finite() || !sig[3][j].is_finite()
+        || sig[0][j] < 0.0 || sig[1][j] < 0.0 || sig[2][j] < 0.0 || sig[3][j] < 0.0
+        || !r.is_finite() || !g.is_finite() || !b.is_finite() {
+        return false;
+    }
+    let cen_l = 0.299 * cen[0][j] + 0.587 * cen[1][j] + 0.114 * cen[2][j];
+    let sample_l = 0.299 * r + 0.587 * g + 0.114 * b;
+    if !cen_l.is_finite() || !sample_l.is_finite()
+        || (sample_l - cen_l).abs() > clip_k * sig[3][j] {
+        return false;
+    }
+    let ch_k = clip_k * 1.35;
+    if (r - cen[0][j]).abs() > ch_k * sig[0][j]
+        || (g - cen[1][j]).abs() > ch_k * sig[1][j]
+        || (b - cen[2][j]).abs() > ch_k * sig[2][j] {
+        return false;
+    }
+    st_r[j] += wgt * r;
+    st_g[j] += wgt * g;
+    st_b[j] += wgt * b;
+    st_w[j] += wgt;
+    st_cnt[j] = st_cnt[j].saturating_add(1);
+    true
+}
+
+/// R34 迭代 Winsorized Sigma Clipping 单通道参考核 (median/MAD 初值)。
+/// v68.60 起生产路径为带内 Winsorized (pass_b_frame_loop +
+/// winsor_update_pixel, 初值 Pass A 均值/σ 以免逐像素存样本);
+/// 本核降为单测 oracle 对照, 不再是生产死代码。
+#[cfg(test)]
 pub(super) fn winsorized_clip_pixel(
     samples: &[f32],
     kappa_low: f32,

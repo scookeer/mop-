@@ -4,8 +4,53 @@ use super::*;
 
 // ================= 代理图 (检测输入) =================
 
+/// 审计 Phase2-1 (B-05): 线性高分检测开关。默认开;
+/// SF_DETECT_LINEAR_HIRES=0 回退旧路径 (≤2048 gamma 代理检测)。
+/// SF_DETECT_HIRES_CAP 可覆盖长边上限 (1024..=6144);
+/// SF_DETECT_SHAPE=0 只关形状/饱和/分峰过滤 (消融)。
+pub fn detect_hires_enabled() -> bool {
+    std::env::var("SF_DETECT_LINEAR_HIRES")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+pub fn detect_shape_enabled() -> bool {
+    std::env::var("SF_DETECT_SHAPE")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+/// 检测代理尺寸: 旧路径长边 ≤2048; 高分路径长边 ≤ max(2048, 长边/2)
+/// (即半分辨率, 封顶 4096) 且总像素 ≤6.5MP (60MP 输入约 3127×2085,
+/// 仍显著高于旧 2048)。内存: 每 worker acc 4 平面 + gray/linear/det
+/// 3 平面 ≈ 7×6.5MP×4B ≈ 182MB 上限, 实际 M45 半分 4.5MP ≈126MB;
+/// 检测段 worker 数另按总像素封顶 (见 linear.rs)。
+pub fn proxy_dims(w: i32, h: i32, hires: bool) -> (i32, i32) {
+    let cap = if hires {
+        std::env::var("SF_DETECT_HIRES_CAP").ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(1024.0, 6144.0))
+            .unwrap_or_else(|| ((w.max(h) as f64) / 2.0).clamp(2048.0, 4096.0))
+    } else {
+        2048.0
+    };
+    let mut scale = (cap / w as f64).min(cap / h as f64).min(1.0);
+    if hires {
+        let np = (w as f64) * (h as f64);
+        scale = scale.min((6_500_000.0 / np).sqrt());
+    }
+    let pw = ((w as f64 * scale).round() as i32).max(8);
+    let ph = ((h as f64 * scale).round() as i32).max(8);
+    (pw, ph)
+}
+
 pub struct Proxy {
     pub gray: Vec<f32>,
+    /// 线性高分检测图 (hires 路径): 线性亮度 ×expo×255, 无 gamma、
+    /// 无 max(0) 截负噪声、无 255 钳制 (饱和峰 >255, 与 quality
+    /// 的 peak>=250 饱和门同口径)。None = 旧 gamma 代理检测。
+    pub det_gray: Option<Vec<f32>>,
     /// 代理像素有效性 (至少一个有效源样本贡献); 供检测后质量测量排除缺失区域。
     pub valid_mask: Vec<u8>,
     /// 未做背景曝光归一化/伽马的线性亮度代理，用于真实光度测量。
@@ -41,13 +86,16 @@ pub struct ProxyBuilder {
     pub(super) col_wx0: Vec<f32>,
     pub(super) col_wx1: Vec<f32>,
     pub(super) photometry: bool,
+    pub(super) hires: bool,
 }
 
 impl ProxyBuilder {
     pub fn new(w: i32, h: i32, photometry: bool) -> ProxyBuilder {
-        let scale = (2048.0 / w as f64).min(2048.0 / h as f64).min(1.0);
-        let pw = ((w as f64 * scale).round() as i32).max(8);
-        let ph = ((h as f64 * scale).round() as i32).max(8);
+        Self::new_det(w, h, photometry, false)
+    }
+
+    pub fn new_det(w: i32, h: i32, photometry: bool, hires: bool) -> ProxyBuilder {
+        let (pw, ph) = proxy_dims(w, h, hires);
         let np = (pw * ph) as usize;
         let mut col_ox0 = vec![0i32; w as usize];
         let mut col_ox1 = vec![0i32; w as usize];
@@ -83,7 +131,10 @@ impl ProxyBuilder {
             col_ox1,
             col_wx0,
             col_wx1,
-            photometry,
+            // hires 检测需要 linear_gray/linear_saturated (质量测光 +
+            // 饱和掩码), 无条件产出。
+            photometry: photometry || hires,
+            hires,
         }
     }
 
@@ -171,6 +222,7 @@ impl ProxyBuilder {
         let mut gray = vec![0f32; np];
         let valid_mask: Vec<u8> = self.acc_w.iter().map(|&w| if w.is_finite() && w > 0.0 { 1 } else { 0 }).collect();
         let mut linear_gray = if self.photometry { Some(vec![0f32; np]) } else { None };
+        let mut det_gray = if self.hires { Some(vec![0f32; np]) } else { None };
         let mut linear_saturated = if self.photometry { Some(vec![0u8; np]) } else { None };
         for j in 0..np {
             let inv = if self.acc_w[j] > 0.0 { 1.0 / self.acc_w[j] } else { 0.0 };
@@ -179,6 +231,12 @@ impl ProxyBuilder {
             let lb = self.acc_b[j] * inv;
             if let Some(v) = linear_gray.as_mut() {
                 v[j] = (0.2126 * lr + 0.7152 * lg + 0.0722 * lb).max(0.0);
+            }
+            if let Some(v) = det_gray.as_mut() {
+                // 线性域: 不截负噪声、不钳饱和峰 (旧 gamma 路径两者都做,
+                // 破坏质心线性高斯假设, B-05)。无效格 acc=0 -> 0,
+                // 由 valid_mask 排除。
+                v[j] = ((0.2126 * lr + 0.7152 * lg + 0.0722 * lb) as f64 * expo * 255.0) as f32;
             }
             if let Some(v) = linear_saturated.as_mut() {
                 v[j] = if lr.max(lg).max(lb) >= 0.995 { 1 } else { 0 };
@@ -265,6 +323,7 @@ impl ProxyBuilder {
         }
         Proxy {
             gray,
+            det_gray,
             valid_mask,
             linear_gray,
             linear_saturated,
@@ -310,4 +369,21 @@ pub fn filter_sky_stars(stars: &[Star], model: &Model, margin: f32) -> Vec<Star>
 pub fn sky_filtered_or(stars: &[Star], model: &Model) -> Vec<Star> {
     let f = filter_sky_stars(stars, model, 30.0);
     if f.len() >= 20 { f } else { stars.to_vec() }
+}
+
+/// 地景蒙版模型估计用星表: 只取最亮 300 颗/帧。模型以每列最低
+/// 星点定地平线, 标定口径是旧 gamma 代理的 ~100–200 星/帧;
+/// 线性高分检测星数可达 20× (SmallTree 111→2170), 弱假检
+/// (地面/树冠噪声) 会把最低星推到画面底部, 地面被当天空堆栈
+/// (实测前景竖光柱 + 树冠发黑)。对齐仍用全量星表, 只收模型
+/// 估计输入。旧路径星数 <300 时逐项不变。
+pub fn model_stars(stars: &[Star]) -> Vec<Star> {
+    const MODEL_STAR_CAP: usize = 300;
+    if stars.len() <= MODEL_STAR_CAP {
+        return stars.to_vec();
+    }
+    let mut v = stars.to_vec();
+    v.sort_by(|a, b| b.peak.total_cmp(&a.peak));
+    v.truncate(MODEL_STAR_CAP);
+    v
 }

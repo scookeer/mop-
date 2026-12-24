@@ -29,8 +29,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModelProvider
-import com.muse.starfieldstacker.ui.PanoDialog
 import com.muse.starfieldstacker.ui.StarStackComposeScreen
+import com.muse.starfieldstacker.ui.HistoryCardUi
 import com.muse.starfieldstacker.ui.StarStackComposeUiState
 
 import java.io.File
@@ -64,8 +64,8 @@ class MainActivity : ComponentActivity() {
         const val REQ_CALIB_DARK = 1004
         const val REQ_CALIB_BIAS = 1005
         const val REQ_CALIB_FLAT = 1006
-        const val REQ_PANO = 1007
-        const val REQ_PERM_PANO = 1008
+        const val REQ_PERM_PANO = 1008 // 全景保存 (API<29) 存储权限; 选图已并入向导共用 REQ_PICK
+        const val REQ_PERM_TL = 1009 // 延时保存 (API<29) 存储权限
 
         // v1.4 输出格式: 与结果绑定的保存状态 (格式在堆栈时确定, TIFF
         // 需要堆栈期导出浮点数据; 保存时按 resultFormat 写出并回报大小)
@@ -73,6 +73,8 @@ class MainActivity : ComponentActivity() {
         const val PREVIEW_DIM = 1024  // 蒙版预览图单边上限
         // v68.28: AI semantic 约束权重 (全链统一 0.35; v2 全域置信约束下 0.35=全强度标定, 见 skymask::semantic_strength)
         const val SEMANTIC_WEIGHT = 0.35f
+        // v70 第①期: 参数持久化 (冷启动恢复上次参数, 含 SPCC 坐标)
+        const val PARAMS_PREFS = "starstack_params_v1"
     }
 
     private val selected = ArrayList<Uri>()
@@ -86,18 +88,103 @@ class MainActivity : ComponentActivity() {
     private val composeUiState = mutableStateOf(StarStackComposeUiState())
     // Compose/Kotlin 参数模型是唯一参数来源；Activity 只保留系统 API 与任务协调。
     private var parameterState = StarStackParameterState()
+    // v70 第①期运行中锁定: 堆栈启动准备段 (AI semantic 生成) 尚未 beginTask,
+    // 但参数已快照进 Options, 同样锁定, 防改动与本趟实际参数不一致。
+    private var stackStartPending = false
+    // v70 第④期: 准备段取消请求 (放弃启动; semantic 生成本身不可中断,
+    // 生成结束后不 launch, 界面明示)。此前准备段底栏「取消堆栈」点按无动作。
+    private var stackStartCancelRequested = false
+    private val persistParamsRunnable = Runnable { persistParameters() }
+    private var persistFailureToastShown = false
+
+    /** 参数是否锁定: 任务运行中或启动准备段。UI 禁用与回调拦截共用此口径。 */
+    private fun paramsLocked(): Boolean =
+        stackStartPending || (::stackVm.isInitialized && stackVm.isBusy) ||
+            (::panoVm.isInitialized && panoVm.isBusy) ||
+            (::tlVm.isInitialized && tlVm.isBusy)
+
+    /** 冷启动恢复上次参数; 无存档/坏存档回默认并记日志, 不静默吞掉异常。 */
+    private fun loadPersistedParameters(): StarStackParameterState {
+        return try {
+            val prefs = getSharedPreferences(PARAMS_PREFS, Context.MODE_PRIVATE)
+            if (!prefs.contains("mode_idx")) return StarStackParameterState()
+            val values = prefs.all.mapValues { (_, v) -> v.toString() }
+            StarStackParameterState.fromPersistedValues(values)
+        } catch (t: Throwable) {
+            CrashLog.mark("参数持久化读取失败, 回退默认参数: $t")
+            StarStackParameterState()
+        }
+    }
+
+    /** 保存当前参数 (含模式/地平线/SPCC 坐标); 失败记日志并提示一次, 不静默。 */
+    private fun persistParameters() {
+        try {
+            val editor = getSharedPreferences(PARAMS_PREFS, Context.MODE_PRIVATE).edit()
+            parameterState.toPersistedValues().forEach { (key, value) -> editor.putString(key, value) }
+            if (!editor.commit()) throw IllegalStateException("SharedPreferences commit 返回 false")
+        } catch (t: Throwable) {
+            CrashLog.mark("参数持久化保存失败: $t")
+            if (!persistFailureToastShown) {
+                persistFailureToastShown = true
+                Toast.makeText(this, "参数保存失败，下次启动可能恢复默认设置", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    /** 高频改动 (地平线滑杆/SPCC 输入) 防抖落盘; onPause 时立即补存。 */
+    private fun persistParametersDebounced() {
+        ui.removeCallbacks(persistParamsRunnable)
+        ui.postDelayed(persistParamsRunnable, 400L)
+    }
+    /** 最近使用模式入口 (与参数同 prefs 文件, 新键不影响①期持久化兼容)。 */
+    private fun loadRecentEntries(): List<String> {
+        return try {
+            val prefs = getSharedPreferences(PARAMS_PREFS, Context.MODE_PRIVATE)
+            val decoded = RecentModeEntries.decode(prefs.getString("recent_entries", null))
+            // ①期存档只有模式没有最近列表: 以恢复出的当前入口播种, 不假装用过别的。
+            if (decoded.isEmpty() && prefs.contains("mode_idx"))
+                listOf(StackModeEntry.fromParameterState(parameterState).id)
+            else decoded
+        } catch (t: Throwable) {
+            CrashLog.mark("最近使用读取失败: $t")
+            emptyList()
+        }
+    }
+
+    private fun recordRecentEntry(entryId: String) {
+        recentEntryIds = RecentModeEntries.updated(recentEntryIds, entryId)
+        try {
+            getSharedPreferences(PARAMS_PREFS, Context.MODE_PRIVATE).edit()
+                .putString("recent_entries", RecentModeEntries.encode(recentEntryIds)).commit()
+        } catch (t: Throwable) {
+            CrashLog.mark("最近使用保存失败: $t")
+        }
+    }
+
     private var pendingRecoveryRequest: TaskRequestStore.Request? = null
     private var recoveryCheckRunning = false
     private var recoveryCheckDialog: android.app.ProgressDialog? = null
     private var composeUiReady = false
     private var nativeStatusText = "原生库检测中…"
-    private var preflightSummary = ""
+    // v70 第②期选图页状态: 体检芯片/文件名/基准帧下标/变更明示/最近使用入口
+    private var preflightChips: List<PreflightChip> = emptyList()
+    private var photoNamesCache: List<String> = emptyList()
+    private var referenceIndex = -1
+    private var selectionNotice = ""
+    private var recentEntryIds: List<String> = emptyList()
+    private var pickAppend = false
     private var currentStatusText = ""
     private var currentShareStatus = ""
     private var canSaveResult = false
     private var canShareRun = false
 
     private var resultBitmap: Bitmap? = null
+    // v70 第③期结果页单张对比图 (基准帧解码, 与成片预览同上限) 与不可用原因
+    private var resultBeforeBitmap: Bitmap? = null
+    private var resultBeforeNote = ""
+    private var resultBeforeRunId = ""
+    // 历史缩略图解码缓存 (runId -> Bitmap), 避免每次刷新重解码
+    private val historyThumbCache = HashMap<String, Bitmap?>()
     private lateinit var stackVm: StackViewModel // V6: 任务状态/进度/取消的单一状态源（原 volatile boolean stacking）
     // (V6.2: 保活 begin/endKeepAlive 已迁入 StackViewModel——由管线 finally 收尾)
 
@@ -117,6 +204,7 @@ class MainActivity : ComponentActivity() {
     private val maskPaint = MaskPaintStore()
     private var viewerBusy = false
     private lateinit var panoVm: PanoViewModel
+    private lateinit var tlVm: TimelapseViewModel
     private val exporter by lazy { ResultExporter(this) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -138,6 +226,11 @@ class MainActivity : ComponentActivity() {
         }
         DiagDump.init(applicationContext)
         panoVm = ViewModelProvider(this).get(PanoViewModel::class.java)
+        // v70 第④期: 全景状态投影进向导; 成功一趟记入同一历史卡片
+        panoVm.onChanged = { recordPanoHistoryIfPending(); refreshComposeUi() }
+        tlVm = ViewModelProvider(this).get(TimelapseViewModel::class.java)
+        // 进阶延时: 状态投影进向导; 成功一趟记入同一历史卡片 (workflowId=7)
+        tlVm.onChanged = { recordTimelapseHistoryIfPending(); refreshComposeUi() }
         CrashLog.installHandler()
         var verName = "3.2.0-kotlin-full"
         try {
@@ -178,34 +271,47 @@ class MainActivity : ComponentActivity() {
         }, "lib-check").start()
 
         // v36.59: Compose 参数模型为唯一状态源。
-        parameterState = StarStackParameterState()
+        // v70 第①期: 冷启动先恢复上次参数; 旋转/进程重建的 Bundle 在下方
+        // 覆盖 (更新), Bundle 缺 SPCC 坐标时保留持久化值。
+        parameterState = loadPersistedParameters()
+        recentEntryIds = loadRecentEntries()
         // Compose 正式接管 Activity 内容视图；Rust/JNI 与 NativeEngine 参数映射保持不变。
         composeUiReady = true
         setContent {
             StarStackComposeScreen(
                 state = composeUiState.value,
-                onPickPhotos = { pickImages() },
-                onModeChange = { mode ->
-                    val selectedMode = PhotographyMode.fromWorkflowId(mode)
-                    if (selectedMode.available) {
-                        parameterState = parameterState.copy(
-                            mode = selectedMode.workflowId,
-                            options = if (selectedMode.requiresMeteorFusion)
-                                parameterState.options + ("meteor" to true) else parameterState.options
-                        )
-                        updateModeVisibility()
-                        refreshComposeUi()
+                onPickPhotos = { pickImages(append = false) },
+                onAppendPhotos = { pickImages(append = true) },
+                onRemovePhoto = { index -> removePhotoAt(index) },
+                onClearPhotos = { clearPhotos() },
+                onModeEntry = { entryId ->
+                    if (!paramsLocked()) {
+                        val entry = StackModeEntry.fromId(entryId)
+                        if (entry != null) {
+                            recordRecentEntry(entry.id)
+                            // 纯天空/深空只差 tone_deepsky 档位, workflowId 同为 1;
+                            // 全景写 mode=4 并入向导, 已选照片原样保留不重选。
+                            parameterState = StackModeEntry.applyTo(entry, parameterState)
+                            persistParameters()
+                            updateModeVisibility()
+                            updatePreflight() // 体检芯片口径随模式 (全景 2～12)
+                            refreshComposeUi()
+                        }
                     }
                 },
                 onHorizonChange = { value ->
-                    parameterState = parameterState.copy(horizon = value.coerceIn(0f, 1f))
-                    renderMaskPreview()
-                    refreshComposeUi()
+                    if (!paramsLocked()) {
+                        parameterState = parameterState.copy(horizon = value.coerceIn(0f, 1f))
+                        persistParametersDebounced()
+                        renderMaskPreview()
+                        refreshComposeUi()
+                    }
                 },
                 onBooleanOption = { key, value ->
-                    if (key in StarStackParameterState.booleanKeys &&
+                    if (!paramsLocked() && key in StarStackParameterState.booleanKeys &&
                         !(key == "meteor" && PhotographyMode.fromWorkflowId(parameterState.mode).requiresMeteorFusion && !value)) {
                         parameterState = parameterState.withBoolean(key, value)
+                        persistParameters()
                         if (key == "spcc" && value) {
                             // 首次启用后台解包随附星表 (校验后落 filesDir)
                             Thread { SpccPack.ensureCatalog(this) }.start()
@@ -214,23 +320,38 @@ class MainActivity : ComponentActivity() {
                     refreshComposeUi()
                 },
                 onSpccHintChange = { ra, dec ->
-                    parameterState = parameterState.withSpccHint(ra, dec)
-                    refreshComposeUi()
+                    if (!paramsLocked()) {
+                        parameterState = parameterState.withSpccHint(ra, dec)
+                        persistParametersDebounced()
+                        refreshComposeUi()
+                    }
                 },
                 onChoiceOption = { key, value ->
-                    if (key in StarStackParameterState.choiceKeys) {
+                    if (!paramsLocked() && key in StarStackParameterState.choiceKeys) {
                         parameterState = parameterState.withChoice(key, value)
+                        persistParameters()
                     }
                     refreshComposeUi()
                 },
-                onAdvancedExpanded = { expanded -> composeUiState.value = composeUiState.value.copy(advancedExpanded = expanded) },
                 onPickCalibration = { key ->
-                    pickCalib(when (key) { "dark" -> REQ_CALIB_DARK; "bias" -> REQ_CALIB_BIAS; else -> REQ_CALIB_FLAT })
+                    if (!paramsLocked()) pickCalib(when (key) { "dark" -> REQ_CALIB_DARK; "bias" -> REQ_CALIB_BIAS; else -> REQ_CALIB_FLAT })
                 },
                 onClearCalibration = {
-                    calibDark.clear(); calibBias.clear(); calibFlat.clear(); updateCalibText(); refreshComposeUi()
+                    if (!paramsLocked()) {
+                        calibDark.clear(); calibBias.clear(); calibFlat.clear(); updateCalibText(); refreshComposeUi()
+                    }
                 },
-                onEditExclusions = { showExcludeDialog() },
+                onClearCalibrationType = { key ->
+                    if (!paramsLocked()) {
+                        when (key) {
+                            "dark" -> calibDark.clear()
+                            "bias" -> calibBias.clear()
+                            else -> calibFlat.clear()
+                        }
+                        updateCalibText(); refreshComposeUi()
+                    }
+                },
+                onEditExclusions = { if (!paramsLocked()) showExcludeDialog() },
                 onExcludeEditorDone = { circles ->
                     val bitmap = composeUiState.value.excludeEditorBitmap
                     excludeCircles.clear()
@@ -248,10 +369,35 @@ class MainActivity : ComponentActivity() {
                 onTrails = { showTrailDialog() },
                 onShare = { shareRun() },
                 onRecommended = { applyRecommended(); refreshComposeUi() },
-                onPano = { pickPanoImages() },
+                onSavePano = { png -> savePano(png) },
+                onSaveTimelapse = { saveTimelapse() },
+                onShareTimelapse = { shareTimelapse() },
+                onPlayTimelapse = { playTimelapse() },
                 onOpenViewer = { openViewer() },
+                onOpenViewerAt = { focusY -> openViewer(focusY) },
                 onCloseViewer = {
-                    composeUiState.value = composeUiState.value.copy(viewerAfter = null, viewerBefore = null)
+                    composeUiState.value = composeUiState.value.copy(
+                        viewerAfter = null, viewerBefore = null, viewerFocusY = null)
+                },
+                onCancelTask = {
+                    when {
+                        tlVm.isBusy -> { CrashLog.mark("用户在进度卡点了取消延时合成"); tlVm.cancel() }
+                        panoVm.isBusy -> { CrashLog.mark("用户在进度卡点了取消拼接"); panoVm.cancel() }
+                        stackStartPending -> requestCancelStackStart()
+                        stackVm.isBusy -> { CrashLog.mark("用户在进度卡点了取消"); stackVm.requestCancel() }
+                    }
+                    refreshComposeUi()
+                },
+                onExportDiag = { shareDiag() },
+                onHistoryRerun = { runId -> rerunFromHistory(runId) },
+                onHistoryDelete = { runId ->
+                    if (stackVm.deleteHistory(runId)) {
+                        historyThumbCache.remove(runId)
+                        Toast.makeText(this, "已删除该条历史", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, "删除失败：记录已不存在", Toast.LENGTH_SHORT).show()
+                    }
+                    refreshComposeUi()
                 },
                 onEditMask = { openMaskPaint() },
                 onMaskPaintDone = { cells, weight -> finishMaskPaint(cells, weight) },
@@ -259,9 +405,11 @@ class MainActivity : ComponentActivity() {
                     composeUiState.value = composeUiState.value.copy(paintBase = null, paintCells = null)
                 },
                 onMaskPaintClear = {
-                    maskPaint.clear()
-                    renderMaskPreview()
-                    refreshComposeUi()
+                    if (!paramsLocked()) {
+                        maskPaint.clear()
+                        renderMaskPreview()
+                        refreshComposeUi()
+                    }
                 },
                 onPreset = { p -> applyPreset(p); refreshComposeUi() },
                 onAbout = { showAbout() },
@@ -271,7 +419,6 @@ class MainActivity : ComponentActivity() {
                     else showDiagDialog(diagnostic)
                 }
             )
-            PanoDialog(panoVm)
         }
         updateModeVisibility()
         // 旋转/进程重建：恢复选图、完整参数、校正帧与排除区。
@@ -292,8 +439,11 @@ class MainActivity : ComponentActivity() {
                     mode = PhotographyMode.fromWorkflowId(b.getInt("mode_idx", 0)).workflowId,
                     horizon = b.getFloat("horizon", 0.5f).coerceIn(0f, 1f),
                     options = restoredOptions,
-                    choices = restoredChoices
-                )
+                    choices = restoredChoices,
+                    // 旧 Bundle 无 SPCC 坐标键时保留持久化恢复值, 不清掉
+                    spccHintRaText = b.getString("spcc_hint_ra") ?: parameterState.spccHintRaText,
+                    spccHintDecText = b.getString("spcc_hint_dec") ?: parameterState.spccHintDecText
+                ).sanitized()
                 b.getStringArrayList("calib_dark")?.forEach { calibDark.add(Uri.parse(it)) }
                 b.getStringArrayList("calib_bias")?.forEach { calibBias.add(Uri.parse(it)) }
                 b.getStringArrayList("calib_flat")?.forEach { calibFlat.add(Uri.parse(it)) }
@@ -319,8 +469,6 @@ class MainActivity : ComponentActivity() {
                     lastSemanticW = semW
                     lastSemanticH = semH
                 }
-                composeUiState.value = composeUiState.value.copy(
-                    advancedExpanded = b.getBoolean("advanced_expanded", false))
             }
             if (selected.isNotEmpty()) {
                 updateCount()
@@ -329,6 +477,8 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: Throwable) {
         }
+        recordPanoHistoryIfPending()
+        recordTimelapseHistoryIfPending()
         refreshComposeUi()
 
         // v3.0.3: 上次会话没正常结束 (如无声闪退), 直接展示日志尾巴供截图
@@ -493,7 +643,6 @@ class MainActivity : ComponentActivity() {
                     "gradient" to bool("removeGradient", true),
                     "meteor" to (mode == PhotographyMode.METEOR.workflowId || bool("meteor", true)),
                     "purity" to bool("purity", true),
-                    "cubic" to bool("interpCubic"),
                     "quality_reject" to bool("qualityReject"),
                     "quality_weight" to bool("qualityWeight"),
                     "normalize_bg" to bool("normalizeBg"),
@@ -525,6 +674,8 @@ class MainActivity : ComponentActivity() {
                         .takeIf { it >= 0 } ?: 1)
                 )
             )
+            parameterState = parameterState.sanitized()
+            persistParameters()
             updateCount()
             updatePreflight()
             updateModeVisibility()
@@ -837,7 +988,8 @@ class MainActivity : ComponentActivity() {
 
     // ---------- 查看成片 / 手动涂抹蒙版 ----------
 
-    private fun openViewer() {
+    private fun openViewer(focusY: Float? = null) {
+        if (isPanoMode()) { openPanoViewer(focusY); return }
         val res = lastResult ?: return
         if (viewerBusy || editingTrails) return
         viewerBusy = true
@@ -863,10 +1015,40 @@ class MainActivity : ComponentActivity() {
                 viewerBusy = false
                 val shown = after ?: resultBitmap
                 if (lastResult === res && shown != null) {
-                    composeUiState.value = composeUiState.value.copy(viewerAfter = shown, viewerBefore = before)
+                    composeUiState.value = composeUiState.value.copy(
+                        viewerAfter = shown, viewerBefore = before, viewerFocusY = focusY,
+                        viewerAfterLabel = "堆栈成片")
                 }
             }
         }, "starfield-viewer").start()
+    }
+
+    /** 全景全屏查看: 产物 argb 载入查看图 (长边 ≤4096), 无单张对比。 */
+    private fun openPanoViewer(focusY: Float? = null) {
+        val (file, w, h) = panoVm.resultFile ?: return
+        if (viewerBusy) return
+        viewerBusy = true
+        Toast.makeText(this, "正在载入大图…", Toast.LENGTH_SHORT).show()
+        Thread({
+            val after: Bitmap? = try {
+                val maxW = if (w >= h) 4096 else maxOf(1, 4096 * w / h)
+                FrameIo.previewFromArgbFile(file, w, h, maxW)
+            } catch (t: Throwable) {
+                CrashLog.mark("全景查看大图：读取失败 $t")
+                null
+            }
+            runOnUiThread {
+                viewerBusy = false
+                val shown = after ?: panoVm.state.value?.preview
+                if (shown != null && panoVm.resultFile?.first == file) {
+                    composeUiState.value = composeUiState.value.copy(
+                        viewerAfter = shown, viewerBefore = null,
+                        viewerFocusY = focusY, viewerAfterLabel = "全景成片")
+                } else {
+                    Toast.makeText(this, "全景大图读取失败", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }, "starfield-pano-viewer").start()
     }
 
     private fun openMaskPaint() {
@@ -941,39 +1123,124 @@ class MainActivity : ComponentActivity() {
         if (!composeUiReady) return
         val task = if (::stackVm.isInitialized) stackVm.state else null
         val selectedText = if (selected.isEmpty()) "尚未选择照片" else
-            "已选择 ${selected.size} 张照片（处理时按拍摄时间排序，最早一张为底图）"
+            "已选择 ${selected.size} 张照片"
         val phase = task?.phase
         val progress = if (task != null && task.total > 0) task.done.toFloat() / task.total.toFloat() else 0f
-        val calib = if (calibDark.isEmpty() && calibBias.isEmpty() && calibFlat.isEmpty())
-            "校正帧（仅 RAW）：未添加" else
-            "暗场 ${calibDark.size} · 偏置 ${calibBias.size} · 平场 ${calibFlat.size}"
         val p = parameterState
         composeUiState.value = composeUiState.value.copy(
             versionText = nativeStatusText,
             selectedCount = selected.size,
-            thumbnailUris = selected.take(5).toList(),
-            selectedSummary = selectedText + if (preflightSummary.isNotBlank()) "\n$preflightSummary" else "",
+            photoUris = selected.toList(),
+            photoNames = photoNamesCache,
+            referenceIndex = referenceIndex,
+            preflightChips = preflightChips,
+            recentEntryIds = recentEntryIds,
+            selectionNotice = selectionNotice,
+            selectedSummary = selectedText,
             mode = p.mode,
             horizon = p.horizon,
             options = p.options,
             choices = p.choices,
             spccHintRaText = p.spccHintRaText,
             spccHintDecText = p.spccHintDecText,
-            calibrationSummary = calib,
+            calibDarkCount = calibDark.size,
+            calibBiasCount = calibBias.size,
+            calibFlatCount = calibFlat.size,
             excludeSummary = if (excludeCircles.isEmpty()) "排除区：未设置（默认全图参与流星融合）" else "排除区：${excludeCircles.size} 个圆形区域不做流星融合",
-            isBusy = task?.isBusy == true,
-            isCancelling = phase == StackViewModel.Phase.CANCELLING,
-            progress = progress,
-            statusText = if (phase == StackViewModel.Phase.RUNNING || phase == StackViewModel.Phase.CANCELLING) task?.progressText.orEmpty() else currentStatusText,
+            isBusy = task?.isBusy == true || stackStartPending ||
+                (::panoVm.isInitialized && panoVm.isBusy) ||
+                (::tlVm.isInitialized && tlVm.isBusy),
+            hasDarkOrBias = calibDark.isNotEmpty() || calibBias.isNotEmpty(),
+            isCancelling = phase == StackViewModel.Phase.CANCELLING ||
+                stackStartCancelRequested ||
+                (::panoVm.isInitialized && panoVm.state.value?.cancelling == true) ||
+                (::tlVm.isInitialized && tlVm.state.value?.cancelling == true),
+            progress = if (stackStartPending) 0f else progress,
+            statusText = when {
+                // 启动准备段 (semantic 生成) 任务未开始: 不显示上一趟进度/阶段
+                stackStartPending && stackStartCancelRequested ->
+                    "正在放弃启动：等蒙版生成结束，本趟不会开始堆栈…"
+                stackStartPending -> "准备中：生成地景识别蒙版…"
+                phase == StackViewModel.Phase.RUNNING || phase == StackViewModel.Phase.CANCELLING ->
+                    task?.progressText.orEmpty()
+                else -> currentStatusText
+            },
             resultSummary = lastSummary,
-            historyItems = if (::stackVm.isInitialized) stackVm.recentHistoryLabels() else emptyList(),
+            historyCards = historyCards(),
+            stageVisited = if (!stackStartPending && ::stackVm.isInitialized)
+                stackVm.visitedStages else emptySet(),
+            currentStage = if (!stackStartPending && ::stackVm.isInitialized)
+                stackVm.currentStage else -1,
+            progressLog = if (!stackStartPending && ::stackVm.isInitialized)
+                stackVm.progressLogLines else emptyList(),
+            taskStartedAtMs = if (stackStartPending) 0L else task?.startedAtMs ?: 0L,
+            taskTerminal = when (phase) {
+                StackViewModel.Phase.SUCCEEDED -> true
+                StackViewModel.Phase.FAILED, StackViewModel.Phase.CANCELLED -> false
+                else -> null
+            },
+            resultBeforeBitmap = resultBeforeBitmap,
+            resultBeforeNote = resultBeforeNote,
+            resultFormatText = if (canSaveResult) when (resultFormat) {
+                FMT_PNG -> "PNG"; FMT_TIFF -> "TIFF 16 位"
+                FMT_PNG16 -> "PNG 16 位"; FMT_FITS -> "FITS"; else -> "JPG"
+            } else "",
+            hasDiag = DiagDump.lastDiagText()?.isNotEmpty() == true ||
+                DiagDump.diagCacheFile()?.exists() == true,
             shareStatus = currentShareStatus,
             resultBitmap = resultBitmap,
             canSave = canSaveResult && !editingTrails,
             canShare = canShareRun,
             trailCount = if (canSaveResult) lastResult?.trails?.size ?: 0 else 0,
             trailsBusy = editingTrails,
-            hasPaint = maskPaint.file != null
+            hasPaint = maskPaint.file != null,
+            // v70 第④期全景投影 (向导第③步进度/结果页)
+            panoStatus = if (::panoVm.isInitialized) panoVm.state.value?.status ?: "" else "",
+            panoSummary = if (::panoVm.isInitialized) panoVm.state.value?.summary ?: "" else "",
+            panoPreview = if (::panoVm.isInitialized) panoVm.state.value?.preview else null,
+            panoCanSave = if (::panoVm.isInitialized) panoVm.state.value?.canSave == true else false,
+            panoSaving = if (::panoVm.isInitialized) panoVm.state.value?.saving == true else false,
+            panoStageVisited = if (::panoVm.isInitialized)
+                panoVm.state.value?.stageVisited ?: emptySet() else emptySet(),
+            panoCurrentStage = if (::panoVm.isInitialized)
+                panoVm.state.value?.currentStage ?: -1 else -1,
+            panoLog = if (::panoVm.isInitialized)
+                panoVm.state.value?.logLines ?: emptyList() else emptyList(),
+            panoStartedAtMs = if (::panoVm.isInitialized)
+                panoVm.state.value?.startedAtMs ?: 0L else 0L,
+            panoTerminal = if (::panoVm.isInitialized) panoVm.state.value?.terminal else null,
+            panoResultSize = if (::panoVm.isInitialized) {
+                val ps = panoVm.state.value
+                if (ps != null && ps.resultWidth > 0) "${ps.resultWidth}×${ps.resultHeight}" else ""
+            } else "",
+            stackStartPending = stackStartPending,
+            // 进阶延时投影 (向导第③步进度/结果页)
+            tlStatus = if (::tlVm.isInitialized) tlVm.state.value?.status ?: "" else "",
+            tlSummary = if (::tlVm.isInitialized) tlVm.state.value?.summary ?: "" else "",
+            tlPreview = if (::tlVm.isInitialized) tlVm.state.value?.preview else null,
+            tlCanSave = if (::tlVm.isInitialized) tlVm.state.value?.canSave == true else false,
+            tlSaving = if (::tlVm.isInitialized) tlVm.state.value?.saving == true else false,
+            tlStageVisited = if (::tlVm.isInitialized)
+                tlVm.state.value?.stageVisited ?: emptySet() else emptySet(),
+            tlCurrentStage = if (::tlVm.isInitialized)
+                tlVm.state.value?.currentStage ?: -1 else -1,
+            tlLog = if (::tlVm.isInitialized)
+                tlVm.state.value?.logLines ?: emptyList() else emptyList(),
+            tlStartedAtMs = if (::tlVm.isInitialized)
+                tlVm.state.value?.startedAtMs ?: 0L else 0L,
+            tlTerminal = if (::tlVm.isInitialized) tlVm.state.value?.terminal else null,
+            tlResultSize = if (::tlVm.isInitialized) {
+                val ts = tlVm.state.value
+                if (ts != null && ts.resultWidth > 0)
+                    "${ts.resultWidth}×${ts.resultHeight}" else ""
+            } else "",
+            tlProgressFraction = if (::tlVm.isInitialized)
+                tlVm.state.value?.progressFraction ?: 0f else 0f,
+            tlVideoUri = if (::tlVm.isInitialized) {
+                val name = tlVm.state.value?.videoFileName ?: ""
+                if (name.isNotBlank() && tlVm.videoFile?.isFile == true)
+                    DiagFileProvider.uriFor(name) else null
+            } else null
         )
     }
 
@@ -987,7 +1254,112 @@ class MainActivity : ComponentActivity() {
         PhotographyMode.fromWorkflowId(parameterState.mode).engineMode ?: NativeEngine.MODE_LANDSCAPE
 
     private fun updateModeVisibility() {
-        if (currentMode() == NativeEngine.MODE_LANDSCAPE) ensureMaskPreview()
+        // 全景/延时无地景蒙版预览页 (延时蒙版在合成时按参考帧估计);
+        // currentMode() 对两者回退地景值, 须先按 workflowId 排除
+        if (parameterState.mode != PhotographyMode.PANORAMA.workflowId &&
+            parameterState.mode != PhotographyMode.TIMELAPSE.workflowId &&
+            currentMode() == NativeEngine.MODE_LANDSCAPE) ensureMaskPreview()
+        refreshComposeUi()
+    }
+
+    private fun isPanoMode(): Boolean =
+        parameterState.mode == PhotographyMode.PANORAMA.workflowId
+
+    private fun isTimelapseMode(): Boolean =
+        parameterState.mode == PhotographyMode.TIMELAPSE.workflowId
+
+    /** 延时成功一趟记入历史卡片 (同一存储/缩略图/重跑口径, workflowId=7)。 */
+    private fun recordTimelapseHistoryIfPending() {
+        if (!::tlVm.isInitialized || !::stackVm.isInitialized) return
+        val pending = tlVm.consumePendingHistory() ?: return
+        stackVm.recordExternalHistory(
+            pending.runId, pending.summary, pending.preview,
+            PhotographyMode.TIMELAPSE.workflowId, pending.sourceUris
+        )
+        CrashLog.mark("延时已记入历史: ${pending.runId}")
+    }
+
+    /** 延时保存: API<29 先要存储权限 (与全景同口径, 保存时请求)。 */
+    private fun saveTimelapse() {
+        if (Build.VERSION.SDK_INT < 29 &&
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_PERM_TL)
+            Toast.makeText(this, "需要存储权限保存延时视频，授权后再点保存", Toast.LENGTH_LONG).show()
+            return
+        }
+        tlVm.save()
+        refreshComposeUi()
+    }
+
+    /** 分享延时 MP4 (DiagFileProvider 只读暴露 cache/share/timelapse_*.mp4)。 */
+    private fun shareTimelapse() {
+        val file = tlVm.videoFile
+        if (file == null || !file.isFile) {
+            Toast.makeText(this, "延时成片文件不可用，请重新合成", Toast.LENGTH_LONG).show()
+            return
+        }
+        val uri = DiagFileProvider.uriFor(file.name)
+        val share = Intent(Intent.ACTION_SEND)
+        share.type = "video/mp4"
+        share.putExtra(Intent.EXTRA_STREAM, uri)
+        share.clipData = ClipData.newRawUri("延时视频", uri)
+        share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startActivity(Intent.createChooser(share, "分享延时视频"))
+    }
+
+    /** 用系统播放器打开延时成片 (结果页 VideoView 预览的兜底)。 */
+    private fun playTimelapse() {
+        val file = tlVm.videoFile
+        if (file == null || !file.isFile) {
+            Toast.makeText(this, "延时成片文件不可用，请重新合成", Toast.LENGTH_LONG).show()
+            return
+        }
+        val uri = DiagFileProvider.uriFor(file.name)
+        val intent = Intent(Intent.ACTION_VIEW)
+        intent.setDataAndType(uri, "video/mp4")
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(intent)
+        } catch (t: Throwable) {
+            Toast.makeText(this, "没有可用的视频播放器：$t", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** 全景成功一趟记入历史卡片 (同一存储/缩略图/重跑口径)。 */
+    private fun recordPanoHistoryIfPending() {
+        if (!::panoVm.isInitialized || !::stackVm.isInitialized) return
+        val pending = panoVm.consumePendingHistory() ?: return
+        stackVm.recordExternalHistory(
+            pending.runId, pending.summary, pending.preview,
+            PhotographyMode.PANORAMA.workflowId, pending.sourceUris
+        )
+        CrashLog.mark("全景已记入历史: ${pending.runId}")
+    }
+
+    /** 全景保存: API<29 先要存储权限 (与并入前选图前要权限同因, 改到保存时)。 */
+    private fun savePano(png: Boolean) {
+        if (Build.VERSION.SDK_INT < 29 &&
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_PERM_PANO)
+            Toast.makeText(this, "需要存储权限保存全景，授权后再点保存", Toast.LENGTH_LONG).show()
+            return
+        }
+        panoVm.save(png)
+        refreshComposeUi()
+    }
+
+    /** 准备段取消: 放弃启动 (semantic 生成结束后不 launch)。 */
+    private fun requestCancelStackStart() {
+        if (!stackStartPending || stackStartCancelRequested) return
+        stackStartCancelRequested = true
+        CrashLog.mark("用户在准备段点了取消: 放弃启动堆栈")
+        Toast.makeText(this, "已取消启动：蒙版生成结束后不会开始堆栈", Toast.LENGTH_LONG).show()
         refreshComposeUi()
     }
 
@@ -998,7 +1370,12 @@ class MainActivity : ComponentActivity() {
 
     // ---------- 选图 ----------
 
-    private fun pickImages() {
+    private fun pickImages(append: Boolean) {
+        if (paramsLocked()) {
+            Toast.makeText(this, "运行中选图已锁定，本趟结束后可调整", Toast.LENGTH_SHORT).show()
+            return
+        }
+        pickAppend = append
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
         intent.addCategory(Intent.CATEGORY_OPENABLE)
                 intent.type = "*/*"
@@ -1020,39 +1397,12 @@ class MainActivity : ComponentActivity() {
         startActivityForResult(intent, REQ_PICK)
     }
 
-    private fun pickPanoImages() {
-        if (stackVm.isBusy || panoVm.isBusy) {
-            Toast.makeText(this, "有任务正在运行，请等它结束", Toast.LENGTH_SHORT).show()
-            return
-        }
-        // Android 9 及以下保存到相册需要存储权限，先要到手再选图（授权后再点一次按钮）
-        if (Build.VERSION.SDK_INT < 29 &&
-            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
-                PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_PERM_PANO)
-            return
-        }
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
-        intent.addCategory(Intent.CATEGORY_OPENABLE)
-                intent.type = "image/*"
-        intent.putExtra(
-            Intent.EXTRA_MIME_TYPES,
-            arrayOf(
-                "image/*", "image/x-adobe-dng", "image/x-sony-arw",
-                "image/x-nikon-nef", "image/x-canon-cr2", "image/x-canon-cr3",
-                "image/x-fuji-raf", "image/x-olympus-orf",
-                "image/x-panasonic-rw2", "image/x-pentax-pef"
-            )
-        )
-        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-        startActivityForResult(intent, REQ_PANO)
-    }
-
     private fun applyRecommended() = applyPreset(QuickPreset.STANDARD, "已恢复推荐设置")
 
     private fun applyPreset(preset: QuickPreset, toast: String = "已应用预设：${preset.label}（${preset.hint}）") {
-        parameterState = parameterState.withPreset(preset)
+        if (paramsLocked()) return
+        parameterState = parameterState.withPreset(preset).sanitized()
+        persistParameters()
         refreshComposeUi()
         Toast.makeText(this, toast, Toast.LENGTH_SHORT).show()
     }
@@ -1121,18 +1471,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_PANO) {
-            if (resultCode != RESULT_OK || data == null) return
-            val picked = ArrayList<Uri>()
-            val clip = data.clipData
-            if (clip != null) {
-                for (i in 0 until clip.itemCount) picked.add(clip.getItemAt(i).uri)
-            } else {
-                data.data?.let { picked.add(it) }
-            }
-            panoVm.start(picked)
-            return
-        }
         if (requestCode == REQ_CALIB_DARK || requestCode == REQ_CALIB_BIAS || requestCode == REQ_CALIB_FLAT) {
             if (resultCode != RESULT_OK || data == null) return
             val target = when (requestCode) {
@@ -1153,10 +1491,110 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (requestCode != REQ_PICK || resultCode != RESULT_OK || data == null) return
-        maskPaint.clear()
+        val picked = ArrayList<Uri>()
+        val cd = data.clipData
+        if (cd != null) {
+            for (i in 0 until cd.itemCount) picked.add(cd.getItemAt(i).uri)
+        } else {
+            data.data?.let { picked.add(it) }
+        }
+        if (picked.isEmpty()) return
+        if (pickAppend && selected.isNotEmpty()) {
+            // 追加: 按 URI 去重接在末尾; 涂抹保留并明示, 旧结果失效并明示。
+            val byString = HashMap<String, Uri>()
+            selected.forEach { byString[it.toString()] = it }
+            picked.forEach { byString.putIfAbsent(it.toString(), it) }
+            val result = SelectionMerge.append(
+                selected.map { it.toString() }, picked.map { it.toString() })
+            if (result.added == 0) {
+                selectionNotice = "追加的 ${result.skippedDuplicates} 张与已选重复，未做任何改动。"
+                refreshComposeUi()
+                return
+            }
+            val hadResult = lastResult != null || canSaveResult ||
+                (::panoVm.isInitialized && panoVm.state.value?.canSave == true) ||
+                (::tlVm.isInitialized && tlVm.state.value?.canSave == true)
+            val hadPaint = maskPaint.file != null
+            selected.clear()
+            result.merged.forEach { uriText -> byString[uriText]?.let { addUri(it) } }
+            warnIfCameraRaw()
+            onSelectionChanged(buildString {
+                append("已追加 ${result.added} 张")
+                if (result.skippedDuplicates > 0) append("，重复 ${result.skippedDuplicates} 张已跳过")
+                append("。")
+                if (hadPaint && !isPanoMode()) append("手动涂抹已保留；若基准帧变化请在参数页复核蒙版。")
+                if (hadResult) append("上一趟结果已失效，不能再保存。")
+            }, clearPaint = false)
+            CrashLog.mark("追加选图返回：新增 ${result.added}，共 ${selected.size} 张")
+            return
+        }
+        // 整组替换 (界面已弹窗明示涂抹清除/结果失效后才走到这里; 取消选图不清除任何东西)
+        val hadResult = lastResult != null || canSaveResult ||
+                (::panoVm.isInitialized && panoVm.state.value?.canSave == true) ||
+                (::tlVm.isInitialized && tlVm.state.value?.canSave == true)
+        val hadPaint = maskPaint.file != null
+        selected.clear()
+        picked.forEach { addUri(it) }
+        warnIfCameraRaw()
+        onSelectionChanged(buildString {
+            append("已重新选择 ${selected.size} 张。")
+            if (hadPaint) append("底图已变，手动涂抹已清除。")
+            if (hadResult) append("上一趟结果已失效，不能再保存。")
+        }, clearPaint = true)
+        CrashLog.mark("选图返回：${selected.size} 张")
+    }
 
-        // v3.0.7-diag3: 重新选图即让上一趟结果失效并禁用保存, 防把
-        // 上一趟产物当成本次结果存出 (REPORT §14 导出旧数据事故)。
+    /** 单删一张: 涂抹保留并明示, 旧结果失效并明示; 删基准帧时自动改选下一最早。 */
+    private fun removePhotoAt(index: Int) {
+        if (paramsLocked()) {
+            Toast.makeText(this, "运行中选图已锁定，本趟结束后可调整", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (index !in selected.indices) return
+        val name = photoNamesCache.getOrElse(index) { "第 ${index + 1} 张" }
+        val wasReference = index == referenceIndex
+        val hadResult = lastResult != null || canSaveResult ||
+                (::panoVm.isInitialized && panoVm.state.value?.canSave == true) ||
+                (::tlVm.isInitialized && tlVm.state.value?.canSave == true)
+        val hadPaint = maskPaint.file != null
+        selected.removeAt(index)
+        onSelectionChanged(buildString {
+            append("已删除「$name」，剩 ${selected.size} 张。")
+            if (!isPanoMode() && !isTimelapseMode() && wasReference && selected.isNotEmpty()) append("删的是基准帧，将自动改选拍摄次早的一张。")
+            if (!isPanoMode() && hadPaint && selected.isNotEmpty()) append("手动涂抹已保留；基准帧变化时请在参数页复核蒙版。")
+            if (hadPaint && selected.isEmpty()) append("照片已删完，手动涂抹已清除。")
+            if (hadResult) append("上一趟结果已失效，不能再保存。")
+        }, clearPaint = selected.isEmpty())
+    }
+
+    /** 清空选图 (界面已弹窗明示): 涂抹清除, 旧结果失效。 */
+    private fun clearPhotos() {
+        if (paramsLocked()) {
+            Toast.makeText(this, "运行中选图已锁定，本趟结束后可调整", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (selected.isEmpty()) return
+        val hadResult = lastResult != null || canSaveResult ||
+                (::panoVm.isInitialized && panoVm.state.value?.canSave == true) ||
+                (::tlVm.isInitialized && tlVm.state.value?.canSave == true)
+        val hadPaint = maskPaint.file != null
+        selected.clear()
+        onSelectionChanged(
+            "已清空选图。" + (if (hadPaint) "手动涂抹已清除。" else "") +
+                if (hadResult) "上一趟结果已失效，不能再保存。" else "",
+            clearPaint = true)
+    }
+
+    /**
+     * 选图集合变更后的统一收尾: 旧结果失效 (防旧产物误存, REPORT §14)、
+     * 蒙版预览/semantic 作废重估、体检重算。涂抹按 clearPaint 明示清/留,
+     * 不再静默。notice 直接显示在选图页。
+     */
+    private fun onSelectionChanged(notice: String, clearPaint: Boolean) {
+        if (clearPaint) maskPaint.clear()
+        // 旧全景/延时结果与堆栈结果同口径失效, 防选图变更后误存旧产物
+        if (::panoVm.isInitialized) panoVm.clearResultIfIdle()
+        if (::tlVm.isInitialized) tlVm.clearResultIfIdle()
         val lr = lastResult
         if (lr != null) {
             lr.deleteTempFiles()
@@ -1164,45 +1602,35 @@ class MainActivity : ComponentActivity() {
         }
         canSaveResult = false
         canShareRun = false
-        selected.clear()
-        preflightSummary = ""
         if (::stackVm.isInitialized) stackVm.clearResult()
         resultBitmap = null
+        resultBeforeBitmap = null
+        resultBeforeNote = ""
+        resultBeforeRunId = ""
         lastSummary = ""
         currentStatusText = ""
         currentShareStatus = ""
-        val cd = data.clipData
-        if (cd != null) {
-            val n = cd.itemCount
-            for (i in 0 until n) {
-                addUri(cd.getItemAt(i).uri)
-            }
-        } else {
-            val u = data.data
-            if (u != null) addUri(u)
-        }
-
-        warnIfCameraRaw()
-
-        // 底图变了: 蒙版预览作废, 重新估计
         val mbPrev = maskBaseBitmap
         if (mbPrev != null) {
             mbPrev.recycle()
             maskBaseBitmap = null
         }
-        // v68.22: 底图变了, AI semantic 缓存一并作废 (防旧先验堆新图)
         lastSemanticBase = null
         lastSemanticFile = null
         lastSemanticW = 0
         lastSemanticH = 0
         maskModelFile = null
+        preflightToken++
+        preflightChips = emptyList()
+        photoNamesCache = emptyList()
+        referenceIndex = -1
+        selectionNotice = notice
         composeUiState.value = composeUiState.value.copy(
             maskPreviewBitmap = null,
-            maskInfoText = "正在估计天空范围…"
+            maskInfoText = if (selected.isEmpty()) "选择照片后生成天空蒙版预览" else "正在估计天空范围…"
         )
         updateCount()
         updatePreflight()
-        CrashLog.mark("选图返回：${selected.size} 张")
         updateModeVisibility()
     }
 
@@ -1230,84 +1658,92 @@ class MainActivity : ComponentActivity() {
         return -1L
     }
 
-    private fun fmtBytes(b: Long): String {
-        return if (b >= 1024L * 1024L * 1024L) {
-            String.format(java.util.Locale.US, "%.1f GB", b / (1024.0 * 1024.0 * 1024.0))
-        } else {
-            String.format(java.util.Locale.US, "%d MB", b / (1024L * 1024L))
+    /** 图片尺寸 (只读文件头); RAW/DNG 系统读不到时返回 null, 芯片明示待引擎读取。 */
+    private fun queryDimensions(uri: Uri): Pair<Int, Int>? {
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+            // EXIF 方向 90/270 时宽高互换, 横竖混组芯片才判得准
+            val orientation = try {
+                contentResolver.openInputStream(uri)?.use {
+                    android.media.ExifInterface(it).getAttributeInt(
+                        android.media.ExifInterface.TAG_ORIENTATION,
+                        android.media.ExifInterface.ORIENTATION_NORMAL)
+                } ?: android.media.ExifInterface.ORIENTATION_NORMAL
+            } catch (_: Throwable) {
+                android.media.ExifInterface.ORIENTATION_NORMAL
+            }
+            if (orientation == android.media.ExifInterface.ORIENTATION_ROTATE_90 ||
+                orientation == android.media.ExifInterface.ORIENTATION_ROTATE_270 ||
+                orientation == android.media.ExifInterface.ORIENTATION_TRANSPOSE ||
+                orientation == android.media.ExifInterface.ORIENTATION_TRANSVERSE)
+                opts.outHeight to opts.outWidth
+            else opts.outWidth to opts.outHeight
+        } catch (_: Throwable) {
+            null
         }
     }
 
-    /** 选图后在后台读各文件大小, 给出体积 / 空间 / 耗时的粗估, 追加显示在计数文字下方。 */
+    /**
+     * 选图体检 (后台): 文件名、基准帧 (拍摄最早)、体积/缓存/耗时粗估、尺寸混组、拍摄间隔。
+     * 结果以芯片列表投影到选图页, 警告芯片异色, 不再拼一段文本。
+     */
     private fun updatePreflight() {
-        if (selected.size < 2) return
+        if (selected.isEmpty()) return
         val snap = ArrayList(selected)
         val token = ++preflightToken
         Thread(Runnable {
             try {
+                val names = snap.mapIndexed { i, u -> queryDisplayName(u) ?: "第 ${i + 1} 张" }
                 var total = 0L
                 var known = 0
-                for (u in snap) {
+                val dims = ArrayList<Pair<Int, Int>>()
+                val times = LongArray(snap.size) { -1L }
+                for ((i, u) in snap.withIndex()) {
                     val sz = querySizeBytes(u)
-                    if (sz > 0) {
-                        total += sz
-                        known++
-                    }
+                    if (sz > 0) { total += sz; known++ }
+                    queryDimensions(u)?.let { dims.add(it) }
+                    times[i] = FrameIo.captureTimeOf(contentResolver, u)
                 }
-                if (known == 0) return@Runnable
+                // 基准帧与引擎 sortByCaptureTime 同口径: 有时间取最早, 全无时间取第一张。
+                var ref = 0
+                var best = Long.MAX_VALUE
+                for ((i, t) in times.withIndex()) {
+                    if (t > 0 && t < best) { best = t; ref = i }
+                }
                 val n = snap.size
-                val avg = total.toDouble() / known
-                val estTotal = (avg * n).toLong()
-                // 参考: 66 张 × 约 9.1 MB 的 RAW (3072×4096), 处理临时约 600 MB, 约 5 秒/帧
-                val scale = (avg / 9.1e6).coerceIn(0.3, 8.0)
-                val estTemp = (6.0e8 * scale).toLong()
-                val estMin = 5.0 * n * scale / 60.0
-                val free = cacheDir.freeSpace
-                val need = estTotal + estTemp
-                val sb = StringBuilder()
-                sb.append("体检: 共约 ").append(fmtBytes(estTotal))
-                sb.append(" · 预计占用缓存约 ").append(fmtBytes(need))
-                sb.append(" · 当前可用 ").append(fmtBytes(free))
-                sb.append(String.format(java.util.Locale.US, " · 预计耗时约 %.0f 分钟（粗估，因机型而异）", Math.max(1.0, estMin)))
-                if (free < need + need / 5) {
-                    sb.append("\n⚠ 可用空间可能不够，建议先清理手机存储再开始")
+                var stats = PreflightStats(count = n, dimensions = dims)
+                if (known > 0) {
+                    val avg = total.toDouble() / known
+                    val estTotal = (avg * n).toLong()
+                    // 参考: 66 张 × 约 9.1 MB 的 RAW (3072×4096), 处理临时约 600 MB, 约 5 秒/帧
+                    val scale = (avg / 9.1e6).coerceIn(0.3, 8.0)
+                    val estTemp = (6.0e8 * scale).toLong()
+                    stats = stats.copy(
+                        totalBytes = estTotal, knownSizeCount = known,
+                        needBytes = estTotal + estTemp, freeBytes = cacheDir.freeSpace,
+                        estMinutes = 5.0 * n * scale / 60.0
+                    )
                 }
-                // 拍摄节奏: 跨度 / 典型间隔 / 间隔明显偏长的位置 (可能漏拍或中断)
-                try {
-                    val ts = ArrayList<Long>()
-                    for (u in snap) {
-                        val t = FrameIo.captureTimeOf(contentResolver, u)
-                        if (t > 0) ts.add(t)
-                    }
-                    if (ts.size >= 3) {
-                        ts.sort()
-                        val gaps = ArrayList<Double>()
-                        for (i in 1 until ts.size) gaps.add((ts[i] - ts[i - 1]) / 1000.0)
-                        val sortedGaps = ArrayList(gaps)
-                        sortedGaps.sort()
-                        val med = sortedGaps[sortedGaps.size / 2]
-                        val spanMin = (ts[ts.size - 1] - ts[0]) / 60000.0
-                        sb.append(String.format(java.util.Locale.US,
-                            "\n拍摄: 跨度约 %.1f 分钟 · 典型间隔约 %.0f 秒", spanMin, med))
-                        var bad = 0
-                        for (g in gaps) if (med > 0.0 && g > med * 1.5 + 2.0) bad++
-                        if (bad > 0) {
-                            sb.append("\n⚠ 有 ").append(bad)
-                                .append(" 处间隔明显偏长（可能漏拍或中断），星点位置会跳变，对齐会更吃力")
-                        }
-                        if (ts.size < snap.size) {
-                            sb.append("\n（有 ").append(snap.size - ts.size).append(" 张读不到拍摄时间）")
-                        }
-                    }
-                } catch (ignored: Throwable) {
+                val ts = times.filter { it > 0 }.sorted()
+                if (ts.size >= 3) {
+                    val gaps = (1 until ts.size).map { (ts[it] - ts[it - 1]) / 1000.0 }
+                    val med = gaps.sorted()[gaps.size / 2]
+                    stats = stats.copy(
+                        spanMinutes = (ts[ts.size - 1] - ts[0]) / 60000.0,
+                        medianGapSeconds = med,
+                        badGapCount = if (med > 0.0) gaps.count { it > med * 1.5 + 2.0 } else 0,
+                        missingTimeCount = n - ts.size
+                    )
                 }
-                if (n < 4) {
-                    sb.append("\n⚠ 照片少于 4 张，纯净降噪的截断平均无法执行")
-                }
-                val line = sb.toString()
+                val chips = PreflightChips.build(
+                    stats, panorama = isPanoMode(), timelapse = isTimelapseMode())
                 runOnUiThread {
-                    if (token == preflightToken && selected.size >= 2) {
-                        preflightSummary = line
+                    if (token == preflightToken && selected.isNotEmpty()) {
+                        preflightChips = chips
+                        photoNamesCache = names
+                        referenceIndex = ref
                         refreshComposeUi()
                     }
                 }
@@ -1373,7 +1809,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateCount() {
-        if (selected.isEmpty()) preflightSummary = ""
+        if (selected.isEmpty()) {
+            preflightChips = emptyList()
+            photoNamesCache = emptyList()
+            referenceIndex = -1
+        }
         refreshComposeUi()
     }
 
@@ -1549,15 +1989,230 @@ class MainActivity : ComponentActivity() {
         canShareRun = true
         currentShareStatus = ""
         currentStatusText = composeDisplay(null)
+        // v70 第③期: 完成不再自动弹 diag 全文盖成片, 改结果页诊断卡点开/导出。
+        loadResultBefore(rd)
         refreshComposeUi()
-        if (stackVm.markDiagShown(rd.runId)) maybeShowDiag() // 每趟成功只弹一次
     }
 
-    /** V6: 运行中按钮为“取消堆栈”，点击转取消请求；空闲时开始堆栈。 */
+    /**
+     * 结果页单张对比图: 基准帧 (拍摄最早一张, 与引擎口径一致) 解码到与
+     * 成片预览同上限, 后台加载; 失败/无原图时明示原因, 不假装可对比。
+     */
+    private fun loadResultBefore(rd: StackViewModel.ResultData) {
+        if (resultBeforeRunId == rd.runId && resultBeforeBitmap != null) return
+        resultBeforeRunId = rd.runId
+        resultBeforeBitmap = null
+        val uris = rd.sourceUris.map { Uri.parse(it) }
+            .ifEmpty { ArrayList(selected) }
+        if (uris.isEmpty()) {
+            resultBeforeNote = "单张对比不可用：本趟原图未保留（旋转/重启后恢复的成片）。"
+            return
+        }
+        resultBeforeNote = "单张对比图加载中…"
+        Thread({
+            val before: Bitmap? = try {
+                decodeBaseBitmap(
+                    FrameIo.sortByCaptureTime(contentResolver, uris, null)[0], 2048)
+            } catch (t: Throwable) {
+                CrashLog.mark("结果页单张对比图读取失败 $t")
+                null
+            }
+            runOnUiThread {
+                if (resultBeforeRunId == rd.runId) {
+                    resultBeforeBitmap = before
+                    resultBeforeNote = if (before == null)
+                        "单张对比不可用：基准帧原图读取失败（权限或文件已移动）。"
+                    else ""
+                    refreshComposeUi()
+                }
+            }
+        }, "starfield-result-before").start()
+    }
+
+    /**
+     * 历史重跑: 恢复该趟原照片与模式, 跳参数步由用户确认后开始。
+     * 参数用当前设置 (历史未存参数快照), 明示不假装恢复当趟参数。
+     * 返回是否成功载入 (界面据此跳步)。
+     */
+    private fun rerunFromHistory(runId: String): Boolean {
+        if (paramsLocked()) {
+            Toast.makeText(this, "处理中不能重跑，等本趟结束", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        val entry = stackVm.historyEntries.firstOrNull { it.runId == runId }
+        if (entry == null || entry.sourceUris.isEmpty()) {
+            Toast.makeText(this, "旧记录未保存原照片，不能重跑", Toast.LENGTH_LONG).show()
+            return false
+        }
+        val uris = entry.sourceUris.map { Uri.parse(it) }
+        // 先验可读性: 任一原图打不开就明示, 不载入半组照片
+        val unreadable = uris.count { uri ->
+            try {
+                contentResolver.openInputStream(uri)?.use { it.read() >= 0 } != true
+            } catch (_: Throwable) {
+                true
+            }
+        }
+        if (unreadable > 0) {
+            Toast.makeText(this,
+                "有 $unreadable 张原图已不可读（被移动/删除或权限失效），未载入重跑",
+                Toast.LENGTH_LONG).show()
+            return false
+        }
+        if (entry.workflowId >= 0) {
+            val mode = PhotographyMode.fromWorkflowId(entry.workflowId)
+            var options = parameterState.options
+            if (mode == PhotographyMode.SKY) {
+                options = options + ("tone_deepsky" to entry.toneDeepsky)
+            }
+            if (mode == PhotographyMode.METEOR) options = options + ("meteor" to true)
+            parameterState = parameterState.copy(mode = mode.workflowId, options = options)
+                .sanitized()
+            persistParameters()
+        }
+        selected.clear()
+        selected.addAll(uris)
+        onSelectionChanged(
+            if (entry.workflowId == PhotographyMode.PANORAMA.workflowId)
+                "已载入历史全景原图 ${uris.size} 张，确认后开始拼接。"
+            else if (entry.workflowId == PhotographyMode.TIMELAPSE.workflowId)
+                "已载入历史延时原图 ${uris.size} 张；延时参数为当前设置（历史未存参数快照），确认后开始合成。"
+            else
+                "已载入历史原图 ${uris.size} 张与当趟模式；参数为当前设置（历史未存参数快照），确认后开始。",
+            clearPaint = true
+        )
+        updateCount()
+        updatePreflight()
+        updateModeVisibility()
+        refreshComposeUi()
+        return true
+    }
+
+    /** 历史卡片投影: 缩略图走缓存解码, 旧记录明示占位。 */
+    private fun historyCards(): List<HistoryCardUi> {
+        if (!::stackVm.isInitialized) return emptyList()
+        val formatter = SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+        return stackVm.historyEntries.map { entry ->
+            val thumb = if (historyThumbCache.containsKey(entry.runId)) {
+                historyThumbCache[entry.runId]
+            } else {
+                val file = stackVm.historyThumbFile(entry)
+                val decoded = file?.let {
+                    try { BitmapFactory.decodeFile(it.absolutePath) } catch (_: Throwable) { null }
+                }
+                historyThumbCache[entry.runId] = decoded
+                decoded
+            }
+            HistoryCardUi(
+                runId = entry.runId,
+                timeText = formatter.format(Date(entry.timestamp)),
+                modeTitle = HistoryCardFacts.modeTitle(
+                    entry.workflowId, entry.toneDeepsky, entry.summary),
+                countText = HistoryCardFacts.countText(entry.summary),
+                detailText = HistoryCardFacts.detailText(entry.summary),
+                workflowId = entry.workflowId,
+                thumb = thumb,
+                thumbNote = when {
+                    thumb != null -> ""
+                    entry.thumbFileName.isBlank() -> "无缩略图（旧记录）"
+                    else -> "缩略图已丢失"
+                },
+                canRerun = entry.sourceUris.isNotEmpty(),
+                isCurrentResult = (entry.runId == lastRunId && canSaveResult) ||
+                    (::panoVm.isInitialized && entry.runId.isNotEmpty() &&
+                        entry.runId == panoVm.state.value?.runId &&
+                        panoVm.state.value?.canSave == true) ||
+                    (::tlVm.isInitialized && entry.runId.isNotEmpty() &&
+                        entry.runId == tlVm.state.value?.runId &&
+                        tlVm.state.value?.canSave == true),
+                summary = entry.summary
+            )
+        }
+    }
+
+    /**
+     * 底栏主按钮: 运行中为取消 (堆栈/拼接/准备段放弃启动按当前任务路由),
+     * 空闲时按模式开始堆栈或开始拼接 (全景 workflowId=4 不走堆栈管线)。
+     */
     private fun onStackButtonClick() {
         if (editingTrails) return
-        if (stackVm.isBusy) { CrashLog.mark("用户点了“取消堆栈”"); stackVm.requestCancel() } else { startStacking() }
+        when {
+            tlVm.isBusy -> { CrashLog.mark("用户点了“取消延时合成”"); tlVm.cancel() }
+            panoVm.isBusy -> { CrashLog.mark("用户点了“取消拼接”"); panoVm.cancel() }
+            stackStartPending -> requestCancelStackStart()
+            stackVm.isBusy -> { CrashLog.mark("用户点了“取消堆栈”"); stackVm.requestCancel() }
+            isPanoMode() -> startPano()
+            isTimelapseMode() -> startTimelapse()
+            else -> startStacking()
+        }
+        refreshComposeUi()
+    }
 
+    /** 开始延时合成: 用向导已选序列, 张数/抽帧门槛明示拦截。 */
+    private fun startTimelapse() {
+        if (stackVm.isBusy || stackStartPending || panoVm.isBusy) {
+            Toast.makeText(this, "其它任务正在进行，请等它结束", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val params = TimelapseRules.paramsFrom(parameterState)
+        val block = TimelapseRules.startBlockReason(selected.size, params)
+        if (block != null) {
+            Toast.makeText(this, block, Toast.LENGTH_LONG).show()
+            return
+        }
+        // 延时合成已复用堆栈保活前台服务, 进度通知同样需要通知权限
+        // (API 33+); 不授予也不阻塞合成, 只是通知栏不显示 (与全景同口径)。
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                requestPermissions(
+                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_PERM_NOTIF
+                )
+            } catch (ignored: Throwable) {
+            }
+        }
+        CrashLog.mark(
+            "点开始延时合成：${selected.size} 张 fps=${params.fps} " +
+                "res=${params.resTier} stride=${params.stride} " +
+                "align=${params.align} ground=${params.groundFreeze} " +
+                "deflicker=${params.deflicker}")
+        tlVm.start(
+            ArrayList(selected), params, horizonOffsetFrac(),
+            maskPaint.file, maskPaint.width, maskPaint.height,
+            maskPaint.format, maskPaint.weight
+        )
+    }
+
+    /** 开始全景拼接: 用向导已选照片 (不再重选), 张数门槛明示拦截。 */
+    private fun startPano() {
+        if (stackVm.isBusy || stackStartPending || tlVm.isBusy) {
+            Toast.makeText(this, "堆栈正在进行，请等它结束", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val block = PanoRules.startBlockReason(selected.size)
+        if (block != null) {
+            Toast.makeText(this, block, Toast.LENGTH_LONG).show()
+            return
+        }
+        CrashLog.mark("点开始拼接：${selected.size} 张")
+        // 全景已复用堆栈保活前台服务, 进度通知同样需要通知权限 (API 33+);
+        // 不授予也不阻塞拼接, 只是通知栏不显示进度 (与堆栈同口径)。
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                requestPermissions(
+                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_PERM_NOTIF
+                )
+            } catch (ignored: Throwable) {
+            }
+        }
+        panoVm.start(ArrayList(selected))
     }
 
     /** StackViewModel 状态 -> Compose 页面状态（主线程回调）。 */
@@ -1600,8 +2255,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startStacking() {
-        if (stackVm.isBusy) return
-        if (panoVm.isBusy) {
+        if (isPanoMode()) { startPano(); return } // 防线: 全景永不走堆栈管线
+        if (isTimelapseMode()) { startTimelapse(); return } // 防线: 延时永不走堆栈管线
+        if (stackVm.isBusy || stackStartPending) return
+        if (panoVm.isBusy || tlVm.isBusy) {
             Toast.makeText(this, "全景拼接正在进行，请等它结束", Toast.LENGTH_SHORT).show()
             return
         }
@@ -1624,7 +2281,10 @@ class MainActivity : ComponentActivity() {
         opt.removeGradient = parameterState.options["gradient"] ?: false
         opt.meteor = effective.meteor
         opt.purity = parameterState.options["purity"] ?: false
-        opt.interpCubic = parameterState.options["cubic"] ?: false
+        // interpCubic 不再由界面状态下发 (幽灵参数已清): 保持 Options 默认
+        // false, NativeEngine 不写 interp_cubic 键, 引擎按模式取默认
+        // (v70 策略 A: 深空档 lanczos3、地景/纯天空非深空档 bilinear;
+        // 实际核由引擎 summary/diag interp_kernel 明示)。
         opt.chromaNr = if ((parameterState.choices["chroma_nr"] ?: 0) > 0) 2 else 0
         opt.gradientLevel = (parameterState.choices["gradient_level"] ?: 1).coerceIn(0, 2)
         opt.denoiseLevel = (parameterState.choices["denoise_level"] ?: 0).coerceIn(0, 2)
@@ -1635,6 +2295,8 @@ class MainActivity : ComponentActivity() {
         opt.hdrBracket = effective.hdrBracket
         opt.darkSubtract = effective.darkSubtract
         opt.toneDeepsky = effective.toneDeepsky
+        opt.rejectWinsor = effective.rejectWinsor
+        opt.calibCfa = effective.calibCfa
         opt.drizzleScale = effective.drizzleScale
         opt.drizzlePixfrac = effective.drizzlePixfrac
         if (effective.spcc) {
@@ -1727,6 +2389,11 @@ class MainActivity : ComponentActivity() {
             // 按拍摄时间排序第一张) 生成 semantic, 再继续启动管线;
             // 生成失败回退 DP, 不阻塞堆栈。
             val selSnap = ArrayList(selected)
+            // 参数已快照进 opt: 准备段起锁定参数, launchStacking 时解除
+            // (任务 isBusy 接管锁定), 防准备段改参数与本趟不一致。
+            stackStartPending = true
+            stackStartCancelRequested = false
+            refreshComposeUi()
             CrashLog.mark("堆栈前生成 AI semantic (未进预览页)")
             Thread(null, Runnable {
                 try {
@@ -1741,7 +2408,18 @@ class MainActivity : ComponentActivity() {
                 } catch (t: Throwable) {
                     CrashLog.mark("堆栈前 AI semantic 生成失败，回退 DP: $t")
                 }
-                ui.post { launchStacking(opt, fmt) }
+                ui.post {
+                    if (stackStartCancelRequested) {
+                        // 准备段已取消: 不启动, 状态明示, 参数解锁
+                        stackStartPending = false
+                        stackStartCancelRequested = false
+                        currentStatusText = "已取消启动：蒙版已生成，但本趟没有开始堆栈。"
+                        CrashLog.mark("准备段取消生效: 未启动堆栈")
+                        refreshComposeUi()
+                    } else {
+                        launchStacking(opt, fmt)
+                    }
+                }
             }, "semantic-prep", 32L * 1024 * 1024).start()
             return
         }
@@ -1750,12 +2428,15 @@ class MainActivity : ComponentActivity() {
 
     /** v68.22: startStacking 后半段 (semantic 备好后调用)。 */
     private fun launchStacking(opt: NativeEngine.Options, fmt: Int) {
+        stackStartPending = false
+        stackStartCancelRequested = false
         val selCopy = ArrayList(selected)
         CrashLog.mark("点开始堆栈：${selCopy.size} 张")
         DiagDump.clearLastDiag() // v3.0.6-diag2: 防完成回调误弹上一趟记录
         val taskId = stackVm.beginTask() // V6: 状态/进度/取消统一进 ViewModel
         if (taskId == 0L) {
             android.widget.Toast.makeText(this, "已有堆栈任务在运行，请等它结束或先取消", android.widget.Toast.LENGTH_LONG).show()
+            refreshComposeUi()
             return
         }
         // v3.0.1: 前台服务的进度通知需要通知权限 (API 33+); 不授予
@@ -1778,6 +2459,13 @@ class MainActivity : ComponentActivity() {
         stackVm.startPipeline(taskId, opt, fmt, selCopy)
     }
 
+    override fun onPause() {
+        super.onPause()
+        // 防抖中的参数改动 (地平线/SPCC 输入) 切后台前立即落盘
+        ui.removeCallbacks(persistParamsRunnable)
+        persistParameters()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         try {
@@ -1788,6 +2476,8 @@ class MainActivity : ComponentActivity() {
             outState.putFloat("horizon", parameterState.horizon)
             parameterState.options.forEach { (key, value) -> outState.putBoolean("option_$key", value) }
             parameterState.choices.forEach { (key, value) -> outState.putInt("choice_$key", value) }
+            outState.putString("spcc_hint_ra", parameterState.spccHintRaText)
+            outState.putString("spcc_hint_dec", parameterState.spccHintDecText)
             outState.putStringArrayList("calib_dark", ArrayList(calibDark.map { it.toString() }))
             outState.putStringArrayList("calib_bias", ArrayList(calibBias.map { it.toString() }))
             outState.putStringArrayList("calib_flat", ArrayList(calibFlat.map { it.toString() }))
@@ -1803,7 +2493,6 @@ class MainActivity : ComponentActivity() {
             outState.putInt("paint_h", maskPaint.height)
             outState.putInt("paint_format", maskPaint.format)
             outState.putFloat("paint_weight", maskPaint.weight)
-            outState.putBoolean("advanced_expanded", composeUiState.value.advancedExpanded)
         } catch (_: Throwable) {
         }
     }
@@ -1811,7 +2500,9 @@ class MainActivity : ComponentActivity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         // 堆栈运行中返回键只切到后台, 不销毁页面 (避免产生第二个页面/任务)
-        if (stackVm.isBusy) moveTaskToBack(true) else @Suppress("DEPRECATION") super.onBackPressed()
+        if (stackVm.isBusy || (::panoVm.isInitialized && panoVm.isBusy) ||
+            (::tlVm.isInitialized && tlVm.isBusy))
+            moveTaskToBack(true) else @Suppress("DEPRECATION") super.onBackPressed()
     }
 
     override fun onDestroy() {
@@ -1824,6 +2515,8 @@ class MainActivity : ComponentActivity() {
             CrashLog.sessionEnd()
         }
         stackVm.setListener(null) // V6: 解绑，避免监听持有已销毁 Activity
+        if (::panoVm.isInitialized) panoVm.onChanged = null
+        if (::tlVm.isInitialized) tlVm.onChanged = null
         try { recoveryCheckDialog?.dismiss() } catch (_: Throwable) { }
         recoveryCheckDialog = null
         // V6.1: 仅真正退出才清产物；配置变更（旋转）保留文件供恢复

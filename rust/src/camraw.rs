@@ -441,6 +441,10 @@ pub struct CameraRawSource {
     pub varied_sizes: bool,
     /// 暗场坏点表 (calib::find_defects), 与 DngSource 同语义
     pub defects: Option<std::sync::Arc<Vec<u32>>>,
+    /// CFA 拜耳域逐像素校准 (calib::CfaCalib); Some 时去马赛克
+    /// 前校准为 f32 平面。解码缓存仍存 u16 (热像素/坏点处理后),
+    /// 校准在缓存命中/解码后统一施加, 不进缓存。
+    pub cfa: Option<std::sync::Arc<crate::calib::CfaCalib>>,
     cur: i32,
     /// 解码后元数据组装的 Probe: 黑电平等字段 LibRaw 在 unpack 后
     /// 才算出 (佳能遮蔽像素/富士), probe 阶段不可信, 以此为准。
@@ -455,6 +459,8 @@ pub struct CameraRawSource {
     /// 分带读取与整帧路径逐值一致。
     cache: Option<(PathBuf, String)>,
     region: Option<(Vec<u16>, i32, i32, i32)>, // bayer, ox, oy, stride
+    full_f32: Option<Vec<f32>>,
+    region_f32: Option<(Vec<f32>, i32, i32, i32)>,
     /// 解码后 Probe (黑电平以 unpack 后为准) 按帧共享: fork 间
     /// 共用, 缓存命中时不必为拿 Probe 再解一次。
     decoded_probes: std::sync::Arc<std::sync::Mutex<Vec<Option<dng::Probe>>>>,
@@ -506,11 +512,14 @@ impl CameraRawSource {
             hot_filter,
             varied_sizes,
             defects: None,
+            cfa: None,
             cur: -1,
             cur_probe: None,
             full_bayer: None,
             cache: None,
             region: None,
+            full_f32: None,
+            region_f32: None,
             decoded_probes: std::sync::Arc::new(std::sync::Mutex::new(vec![None; n])),
         })
     }
@@ -592,6 +601,22 @@ impl CameraRawSource {
         Some(out)
     }
 
+    /// u16 Bayer -> CFA 校准 f32 平面 (无校准时 None)。
+    /// 相机 RAW 探针无增益图, 平场/增益图互斥问题不存在。
+    fn cfa_plane(
+        &self,
+        bayer: &[u16],
+        ox: i32,
+        oy: i32,
+        stride: i32,
+        p: &dng::Probe,
+    ) -> LRes<Option<Vec<f32>>> {
+        match &self.cfa {
+            Some(cfa) => Ok(Some(cfa.apply_region(bayer, ox, oy, stride, p)?)),
+            None => Ok(None),
+        }
+    }
+
     fn decoded_probe(&self, idx: i32) -> Option<dng::Probe> {
         self.decoded_probes
             .lock()
@@ -620,12 +645,17 @@ impl LinearSource for CameraRawSource {
         self.cur_probe = None;
         self.full_bayer = None;
         self.region = None;
+        self.full_f32 = None;
+        self.region_f32 = None;
         if index >= 0 && (index as usize) < self.paths.len() {
             if let Some(p) = self.decoded_probe(index) {
                 if let Some(bayer) = self.cache_region(index, &p, 0, 0, p.width, p.height) {
                     self.cur = index;
+                    self.full_f32 = self.cfa_plane(&bayer, 0, 0, p.width, &p)?;
+                    if self.full_f32.is_none() {
+                        self.full_bayer = Some(bayer);
+                    }
                     self.cur_probe = Some(p);
-                    self.full_bayer = Some(bayer);
                     return Ok(());
                 }
             }
@@ -659,8 +689,11 @@ impl LinearSource for CameraRawSource {
         self.decoded_probes
             .lock()
             .unwrap_or_else(|e| e.into_inner())[index as usize] = Some(p.clone());
+        self.full_f32 = self.cfa_plane(&bayer, 0, 0, p.width, &p)?;
+        if self.full_f32.is_none() {
+            self.full_bayer = Some(bayer);
+        }
         self.cur_probe = Some(p);
-        self.full_bayer = Some(bayer);
         Ok(())
     }
     fn begin_band_frame(&mut self, index: i32, y0: i32, y1: i32) -> LRes<()> {
@@ -672,13 +705,22 @@ impl LinearSource for CameraRawSource {
         self.cur_probe = None;
         self.full_bayer = None;
         self.region = None;
+        self.full_f32 = None;
+        self.region_f32 = None;
         if index >= 0 && (index as usize) < self.paths.len() {
             if let Some(p) = self.decoded_probe(index) {
                 let rect = dng::display_band_to_storage_rect(&p, y0, y1);
                 let (sx0, sy0, sx1, sy1) = (rect[0], rect[1], rect[2], rect[3]);
                 if let Some(bayer) = self.cache_region(index, &p, sx0, sy0, sx1, sy1) {
                     self.cur = index;
-                    self.region = Some((bayer, sx0, sy0, sx1 - sx0));
+                    match self.cfa_plane(&bayer, sx0, sy0, sx1 - sx0, &p)? {
+                        Some(plane) => {
+                            self.region_f32 = Some((plane, sx0, sy0, sx1 - sx0));
+                        }
+                        None => {
+                            self.region = Some((bayer, sx0, sy0, sx1 - sx0));
+                        }
+                    }
                     self.cur_probe = Some(p);
                     return Ok(());
                 }
@@ -699,7 +741,11 @@ impl LinearSource for CameraRawSource {
         }
         let p = self.cur_probe.clone().ok_or("相机 RAW 未解码")?;
         checked_band_len(p.display_width, p.display_height, y0, y1, out_r, out_g, out_b, "相机 RAW")?;
-        if let Some(bayer) = &self.full_bayer {
+        if let Some(plane) = &self.full_f32 {
+            dng::decode_band_to_planar_f32(plane, &p, y0, y1, out_r, out_g, out_b);
+        } else if let Some((plane, ox, oy, stride)) = &self.region_f32 {
+            dng::decode_band_to_planar_f32_region(plane, &p, *ox, *oy, *stride, y0, y1, out_r, out_g, out_b);
+        } else if let Some(bayer) = &self.full_bayer {
             dng::decode_band_to_planar(bayer, &p, y0, y1, out_r, out_g, out_b);
         } else if let Some((bayer, ox, oy, stride)) = &self.region {
             dng::decode_band_to_planar_region(bayer, &p, *ox, *oy, *stride, y0, y1, out_r, out_g, out_b);
@@ -713,6 +759,8 @@ impl LinearSource for CameraRawSource {
         self.cur_probe = None;
         self.full_bayer = None;
         self.region = None;
+        self.full_f32 = None;
+        self.region_f32 = None;
     }
     fn fork(&self) -> Option<Box<dyn LinearSource>> {
         Some(Box::new(self.forked()))
@@ -729,12 +777,16 @@ impl CameraRawSource {
             hot_filter: self.hot_filter,
             varied_sizes: self.varied_sizes,
             defects: self.defects.clone(),
+            cfa: self.cfa.clone(),
             cur: -1,
             cur_probe: None,
             full_bayer: None,
             cache: self.cache.clone(),
             region: None,
+            full_f32: None,
+            region_f32: None,
             decoded_probes: self.decoded_probes.clone(),
         }
     }
 }
+

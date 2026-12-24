@@ -46,7 +46,9 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         @JvmField val done: Int,
         @JvmField val total: Int,
         @JvmField val progressText: String,
-        @JvmField val message: String
+        @JvmField val message: String,
+        /** v70 第③期: 任务开始时刻 (elapsed/ETA 口径, 随 VM 跨旋转保留); 0=未开始。 */
+        @JvmField val startedAtMs: Long = 0L
     ) {
         /** 是否处于活跃任务（RUNNING 或 CANCELLING）。 */
         val isBusy: Boolean
@@ -65,15 +67,27 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         @JvmField val runId: String,
         @JvmField val selfCheckSection: String,
         /** 被跳过帧的说明; 仅用于结果页展示, 不进入历史记录摘要。 */
-        @JvmField val skipNote: String = ""
+        @JvmField val skipNote: String = "",
+        /** v70 第③期历史卡片: 本趟输入 URI (重跑用) 与模式, 旧产物为空/-1。 */
+        @JvmField val sourceUris: List<String> = emptyList(),
+        @JvmField val workflowId: Int = -1,
+        @JvmField val toneDeepsky: Boolean = false
     )
 
-    /** 最近成功处理记录；只保存摘要元数据，不保存照片、预览或临时产物。 */
+    /**
+     * 最近成功处理记录。v70 第③期起另存模式/输入 URI (重跑) 与缩略图文件
+     * (filesDir/history_thumbs/<runId>.jpg); 旧记录无这些字段, 界面明示占位,
+     * 不假装有缩略图/可重跑。成片本体仍不保留。
+     */
     data class HistoryEntry(
         @JvmField val timestamp: Long,
         @JvmField val summary: String,
         @JvmField val format: Int,
-        @JvmField val runId: String
+        @JvmField val runId: String,
+        @JvmField val workflowId: Int = -1,
+        @JvmField val toneDeepsky: Boolean = false,
+        @JvmField val sourceUris: List<String> = emptyList(),
+        @JvmField val thumbFileName: String = ""
     )
 
     /** Java 侧观察接口；回调保证在主线程。 */
@@ -113,6 +127,14 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         if (previous != null) taskJournal.acknowledgeInterrupted(previous)
         return previous
     }
+
+    /** v70 第③期: 本趟实际到过的阶段/当前阶段/去重进度日志 (随 VM 跨旋转)。 */
+    @Volatile var visitedStages: Set<Int> = emptySet()
+        private set
+    @Volatile var currentStage: Int = -1
+        private set
+    @Volatile var progressLogLines: List<String> = emptyList()
+        private set
 
     private val taskIdGen = AtomicLong(0L)
     private val cancelRequested = AtomicBoolean(false)
@@ -156,7 +178,12 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         val id = taskIdGen.incrementAndGet()
         taskId = id
         cancelRequested.set(false)
-        dispatch(TaskState(Phase.RUNNING, id, 0, 0, "开始处理…", ""))
+        // v70 第③期: 新任务清阶段/日志积累, 起始时刻随状态走 (旋转不丢)
+        visitedStages = emptySet()
+        currentStage = -1
+        progressLogLines = emptyList()
+        dispatch(TaskState(Phase.RUNNING, id, 0, 0, "开始处理…", "",
+            startedAtMs = System.currentTimeMillis()))
         return id
     }
 
@@ -166,7 +193,20 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         if (id != taskId) return
         val s = state
         if (s.phase != Phase.RUNNING) return
-        dispatch(TaskState(Phase.RUNNING, id, done, total, text ?: s.progressText, ""))
+        val shown = text ?: s.progressText
+        // v70 第③期阶段清单/日志折叠: 只按现有进度文案映射积累,
+        // 映射不到的文案不推进阶段 (界面明示等待中), 日志只留去重后的最近行。
+        val stage = ProgressStages.stageIndexOf(shown)
+        if (stage >= 0) {
+            currentStage = stage
+            visitedStages = visitedStages + stage
+        }
+        val line = ProgressStages.cleanProgressText(shown)
+        if (line.isNotBlank() && progressLogLines.lastOrNull() != line) {
+            progressLogLines = (progressLogLines + line).takeLast(60)
+        }
+        dispatch(TaskState(Phase.RUNNING, id, done, total, shown, "",
+            startedAtMs = s.startedAtMs))
     }
 
     /** 请求取消：RUNNING -> CANCELLING（一次性）。返回是否受理。 */
@@ -175,7 +215,8 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         val s = state
         if (s.phase != Phase.RUNNING) return false
         cancelRequested.set(true)
-        dispatch(TaskState(Phase.CANCELLING, s.taskId, s.done, s.total, "正在取消…", ""))
+        dispatch(TaskState(Phase.CANCELLING, s.taskId, s.done, s.total, "正在取消…", "",
+            startedAtMs = s.startedAtMs))
         return true
     }
 
@@ -197,12 +238,14 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         val s = state
         if (cancelRequested.get()) {
             clearResult()
-            dispatch(TaskState(Phase.CANCELLED, id, s.done, s.total, "已取消堆栈", "已取消堆栈"))
+            dispatch(TaskState(Phase.CANCELLED, id, s.done, s.total, "已取消堆栈", "已取消堆栈",
+                startedAtMs = s.startedAtMs))
             deleteTaskRecoveryMetadata(id)
             return
         }
         resultData?.let { recordSuccessfulRun(it) }
-        dispatch(TaskState(Phase.SUCCEEDED, id, s.done, s.total, s.progressText, summary))
+        dispatch(TaskState(Phase.SUCCEEDED, id, s.done, s.total, s.progressText, summary,
+            startedAtMs = s.startedAtMs))
         deleteTaskRecoveryMetadata(id)
     }
 
@@ -211,7 +254,8 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
     fun finishFailure(id: Long, message: String) {
         if (id != taskId || !state.isBusy) return
         val s = state
-        dispatch(TaskState(Phase.FAILED, id, s.done, s.total, s.progressText, message))
+        dispatch(TaskState(Phase.FAILED, id, s.done, s.total, s.progressText, message,
+            startedAtMs = s.startedAtMs))
         deleteTaskRecoveryMetadata(id)
     }
 
@@ -220,7 +264,8 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
     fun finishCancelled(id: Long) {
         if (id != taskId || !state.isBusy) return
         val s = state
-        dispatch(TaskState(Phase.CANCELLED, id, s.done, s.total, "已取消堆栈", "已取消堆栈"))
+        dispatch(TaskState(Phase.CANCELLED, id, s.done, s.total, "已取消堆栈", "已取消堆栈",
+                startedAtMs = s.startedAtMs))
         deleteTaskRecoveryMetadata(id)
     }
 
@@ -241,7 +286,6 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
     var historyEntries: List<HistoryEntry> = loadHistory()
         private set
 
-    private var diagShownRunId: String = ""
 
     private fun loadHistory(): List<HistoryEntry> {
         return try {
@@ -255,7 +299,22 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                 val summary = item.optString("summary", "")
                 val runId = item.optString("runId", "")
                 if (timestamp > 0L && summary.isNotBlank() && runId.isNotBlank()) {
-                    loaded.add(HistoryEntry(timestamp, summary, item.optInt("format", 0), runId))
+                    // v70 第③期新字段; 旧记录缺键时 workflowId=-1/空列表/无缩略图,
+                    // 界面据此明示占位, 不假装可重跑。
+                    val uris = ArrayList<String>()
+                    val uriArray = item.optJSONArray("sourceUris")
+                    if (uriArray != null) {
+                        for (k in 0 until uriArray.length()) {
+                            uriArray.optString(k, "").takeIf { it.isNotBlank() }?.let { uris.add(it) }
+                        }
+                    }
+                    loaded.add(HistoryEntry(
+                        timestamp, summary, item.optInt("format", 0), runId,
+                        workflowId = item.optInt("workflowId", -1),
+                        toneDeepsky = item.optBoolean("toneDeepsky", false),
+                        sourceUris = uris,
+                        thumbFileName = item.optString("thumb", "")
+                    ))
                 }
             }
             loaded
@@ -264,9 +323,46 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun recordSuccessfulRun(result: ResultData) {
-        val entry = HistoryEntry(System.currentTimeMillis(), result.summary, result.format, result.runId)
-        historyEntries = (listOf(entry) + historyEntries).take(20)
+    private fun historyThumbDir(): File = File(app.filesDir, "history_thumbs")
+
+    /** 历史缩略图文件; 无记录/文件已删返回 null, 界面明示占位。 */
+    fun historyThumbFile(entry: HistoryEntry): File? {
+        if (entry.thumbFileName.isBlank()) return null
+        val file = File(historyThumbDir(), entry.thumbFileName)
+        return if (file.isFile) file else null
+    }
+
+    /** 把成片预览缩到长边 320 存 JPEG 作历史缩略图; 失败返回空名 (明示无缩略图)。 */
+    private fun writeHistoryThumb(result: ResultData): String =
+        writeHistoryThumb(result.preview, result.runId)
+
+    private fun writeHistoryThumb(preview: Bitmap, runId: String): String {
+        return try {
+            val src = preview
+            val scale = 320f / maxOf(src.width, src.height).coerceAtLeast(1)
+            val thumb = if (scale < 1f) {
+                Bitmap.createScaledBitmap(
+                    src,
+                    (src.width * scale).toInt().coerceAtLeast(1),
+                    (src.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else src
+            val dir = historyThumbDir()
+            if (!dir.exists()) dir.mkdirs()
+            val name = runId + ".jpg"
+            File(dir, name).outputStream().use { out ->
+                thumb.compress(Bitmap.CompressFormat.JPEG, 72, out)
+            }
+            if (thumb !== src) thumb.recycle()
+            name
+        } catch (t: Throwable) {
+            CrashLog.mark("历史缩略图写入失败: $t")
+            ""
+        }
+    }
+
+    private fun persistHistory() {
         try {
             val array = JSONArray()
             historyEntries.forEach { item ->
@@ -274,7 +370,11 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                     .put("timestamp", item.timestamp)
                     .put("summary", item.summary)
                     .put("format", item.format)
-                    .put("runId", item.runId))
+                    .put("runId", item.runId)
+                    .put("workflowId", item.workflowId)
+                    .put("toneDeepsky", item.toneDeepsky)
+                    .put("sourceUris", JSONArray(item.sourceUris))
+                    .put("thumb", item.thumbFileName))
             }
             app.getSharedPreferences("starstack_history", Context.MODE_PRIVATE)
                 .edit().putString("recent", array.toString()).apply()
@@ -283,11 +383,62 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun recentHistoryLabels(limit: Int = 5): List<String> {
-        val formatter = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
-        return historyEntries.take(limit.coerceIn(0, 20)).map { item ->
-            "${formatter.format(Date(item.timestamp))} · ${item.summary}"
+    private fun recordSuccessfulRun(result: ResultData) {
+        val entry = HistoryEntry(
+            System.currentTimeMillis(), result.summary, result.format, result.runId,
+            workflowId = result.workflowId,
+            toneDeepsky = result.toneDeepsky,
+            sourceUris = result.sourceUris,
+            thumbFileName = writeHistoryThumb(result)
+        )
+        val kept = (listOf(entry) + historyEntries).take(20)
+        // 被截断挤出的旧记录一并删缩略图, 不留孤儿文件
+        (historyEntries - kept.toSet()).forEach { old ->
+            if (old.thumbFileName.isNotBlank()) {
+                try { File(historyThumbDir(), old.thumbFileName).delete() } catch (_: Throwable) { }
+            }
         }
+        historyEntries = kept
+        persistHistory()
+    }
+
+    /**
+     * v70 第④期: 全景成功一趟记入同一历史 (workflowId=4, 原图 URI 供重跑,
+     * 缩略图/20 条上限/挤出删图与堆栈同一口径)。runId 已存在时不重复记
+     * (旋转恢复重复消费防护)。format 记 0 (全景保存时才选 JPG/PNG)。
+     */
+    @Synchronized
+    fun recordExternalHistory(
+        runId: String, summary: String, preview: Bitmap,
+        workflowId: Int, sourceUris: List<String>
+    ) {
+        if (runId.isBlank() || historyEntries.any { it.runId == runId }) return
+        val entry = HistoryEntry(
+            System.currentTimeMillis(), summary, 0, runId,
+            workflowId = workflowId, toneDeepsky = false,
+            sourceUris = sourceUris,
+            thumbFileName = writeHistoryThumb(preview, runId)
+        )
+        val kept = (listOf(entry) + historyEntries).take(20)
+        (historyEntries - kept.toSet()).forEach { old ->
+            if (old.thumbFileName.isNotBlank()) {
+                try { File(historyThumbDir(), old.thumbFileName).delete() } catch (_: Throwable) { }
+            }
+        }
+        historyEntries = kept
+        persistHistory()
+    }
+
+    /** 删除一条历史 (含缩略图); 返回是否删到。 */
+    @Synchronized
+    fun deleteHistory(runId: String): Boolean {
+        val target = historyEntries.firstOrNull { it.runId == runId } ?: return false
+        historyEntries = historyEntries.filter { it.runId != runId }
+        if (target.thumbFileName.isNotBlank()) {
+            try { File(historyThumbDir(), target.thumbFileName).delete() } catch (_: Throwable) { }
+        }
+        persistHistory()
+        return true
     }
 
     /** 成功完成时由工作线程调用（须在 finishSuccess 之前）。 */
@@ -298,9 +449,15 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         summary: String,
         runId: String,
         selfCheckSection: String,
-        skipNote: String = ""
+        skipNote: String = "",
+        sourceUris: List<String> = emptyList(),
+        workflowId: Int = -1,
+        toneDeepsky: Boolean = false
     ) {
-        resultData = ResultData(preview, format, encoded, summary, runId, selfCheckSection, skipNote)
+        resultData = ResultData(
+            preview, format, encoded, summary, runId, selfCheckSection, skipNote,
+            sourceUris = sourceUris, workflowId = workflowId, toneDeepsky = toneDeepsky
+        )
     }
 
     /** 去掉/恢复轨迹后更新预览，使旋转恢复拿到的是新图。 */
@@ -313,13 +470,7 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         resultData = null
     }
 
-    /** 成功结果的诊断弹窗每个 runId 只弹一次；返回 true 表示本次应当弹。 */
-    @Synchronized
-    fun markDiagShown(runId: String): Boolean {
-        if (diagShownRunId == runId) return false
-        diagShownRunId = runId
-        return true
-    }
+    // v70 第③期: 完成不再自动弹 diag, markDiagShown 已删 (诊断卡点开)。
 
     override fun onCleared() {
         listener = null
@@ -409,7 +560,10 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             // v68.45 drizzle 进快照 (fingerprint 全量哈希自动纳入;
             // drizzle 时引擎关检查点, 此处主要供重处理恢复参数)
             "drizzleScale" to opt.drizzleScale.toString(),
-            "drizzlePixfrac" to opt.drizzlePixfrac.toString()
+            "drizzlePixfrac" to opt.drizzlePixfrac.toString(),
+            // v70 Winsorized 拒绝进快照 (fingerprint 全量哈希纳入)
+            "rejectWinsor" to opt.rejectWinsor.toString(),
+            "calibCfa" to opt.calibCfa.toString()
         )
         return TaskRequestStore.Request(
             taskId = id,
@@ -523,6 +677,8 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             exportFits32 = bool("exportFits32")
             drizzleScale = float("drizzleScale").coerceIn(0f, 2f)
             drizzlePixfrac = float("drizzlePixfrac", 0.7f).coerceIn(0.3f, 1f)
+            rejectWinsor = bool("rejectWinsor")
+            calibCfa = bool("calibCfa")
             excludeCircles = request.excludeCircles.map { c -> floatArrayOf(c[0], c[1], c[2]) }
             excludeAspect = request.excludeAspect
             calibDarkUris = request.darkUris.map { Uri.parse(it) }
@@ -903,7 +1059,12 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                     if (res.skippedReasons.isBlank()) "" else "被跳过的帧及原因：\n" + res.skippedReasons,
                     if (res.checkpointUnavailable.isBlank()) "" else "断点续算本次不可用（任务已正常完成，但中断后无法续算）：" + res.checkpointUnavailable
                 ).filter { it.isNotBlank() }.joinToString("\n\n")
-                storeResult(out, fmt, res, res.summary, runId, scSection, skipNote)
+                storeResult(
+                    out, fmt, res, res.summary, runId, scSection, skipNote,
+                    sourceUris = sorted.map { it.toString() },
+                    workflowId = opt.workflowMode,
+                    toneDeepsky = opt.toneDeepsky
+                )
                 finishSuccess(taskId, res.summary)
             } catch (e: CancelledException) {
                 CrashLog.mark("堆栈已取消（阶段边界）")

@@ -191,16 +191,27 @@ pub(super) fn meteor_summary(changed: &[i32; 5]) -> String {
     sb
 }
 
-pub(super) fn purity_summary(opt: &LinOptions, clip_applied: bool, valid: i32) -> String {
+pub(super) fn purity_summary(opt: &LinOptions, acc: &LAccum) -> String {
     if !opt.purity {
         return "纯净处理: 关闭\n".to_string();
     }
     let mut sb = String::from("纯净处理: 已开启 (sigma 截断平均");
-    if clip_applied {
-        sb.push_str(" · 两遍法已执行");
+    if acc.clip_applied {
+        // v68.60 B-07: 明示实际拒绝路径与样本计数, 不静默。
+        let total = acc.reject_kept + acc.reject_rejected;
+        let rej_pct = if total > 0 {
+            100.0 * acc.reject_rejected as f64 / total as f64
+        } else {
+            0.0
+        };
+        sb.push_str(&format!(
+            " · 两遍法已执行 · 拒绝路径 {} · 样本保留 {} / 拒绝 {} ({:.2}%)",
+            if acc.reject_path.is_empty() { "unknown" } else { &acc.reject_path },
+            acc.reject_kept, acc.reject_rejected, rej_pct
+        ));
     } else if opt.fast {
         sb.push_str(" · 快速模式: 已跳过截断第二遍");
-    } else if valid < 4 {
+    } else if acc.valid < 4 {
         sb.push_str(" · 帧数 <4 未做截断");
     }
     sb.push_str(", 背景平滑, 背景拉平)\n");

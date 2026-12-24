@@ -852,6 +852,57 @@ pub fn apply_gain_maps(bayer: &mut [u16], p: &Probe, ox: i32, oy: i32, stride: i
     }
 }
 
+/// CFA 校准后 f32 平面的暗角增益 (无平场时用; 有平场时平场已含
+/// 暗角, 调用方跳过增益图防双重校正)。信号乘增益, 负残差保留,
+/// 上限截到白电平 (与 u16 版同口径)。
+pub fn apply_gain_maps_f32(bayer: &mut [f32], p: &Probe, ox: i32, oy: i32, stride: i32) {
+    if p.gain_maps.is_empty() || stride <= 0 {
+        return;
+    }
+    let rows = bayer.len() / stride as usize;
+    let white = p.white_level as f32;
+    let cell = |rel: f64, origin: f64, spacing: f64, n: usize| -> (usize, usize, f32) {
+        if n < 2 {
+            return (0, 0, 0.0);
+        }
+        let f = ((rel - origin) / spacing).clamp(0.0, (n - 1) as f64);
+        let i = (f as usize).min(n - 2);
+        (i, i + 1, (f - i as f64) as f32)
+    };
+    let first = |from: u32, start: u32, pitch: u32| -> u32 {
+        if from <= start { start } else { start + (from - start + pitch - 1) / pitch * pitch }
+    };
+    for m in p.gain_maps.iter() {
+        let cols: Vec<(usize, usize, usize, f32)> = (first(ox as u32, m.left, m.col_pitch)
+            ..m.right.min(ox as u32 + stride as u32))
+            .step_by(m.col_pitch as usize)
+            .map(|x| {
+                let (a, b, t) = cell((x as f64 + 0.5) / p.width as f64, m.origin[1], m.spacing[1], m.points_h);
+                ((x as i32 - ox) as usize, a, b, t)
+            })
+            .collect();
+        let mut y = first(oy as u32, m.top, m.row_pitch);
+        while y < m.bottom.min(oy as u32 + rows as u32) {
+            let (v0, v1, tv) = cell((y as f64 + 0.5) / p.height as f64, m.origin[0], m.spacing[0], m.points_v);
+            let line: Vec<f32> = (0..m.points_h)
+                .map(|h| {
+                    let a = m.gains[v0 * m.points_h + h];
+                    a + (m.gains[v1 * m.points_h + h] - a) * tv
+                })
+                .collect();
+            let row = (y as i32 - oy) as usize * stride as usize;
+            let black = [p.black[(y & 1) as usize][0] as f32, p.black[(y & 1) as usize][1] as f32];
+            for &(x, a, b, t) in &cols {
+                let g = line[a] + (line[b] - line[a]) * t;
+                let bl = black[(x + ox as usize) & 1];
+                let v = &mut bayer[row + x];
+                *v = (bl + (*v - bl) * g).min(white);
+            }
+            y += m.row_pitch;
+        }
+    }
+}
+
 fn lens_note(t: &Tiff, ifd: &std::collections::BTreeMap<i32, (i32, i64, usize)>) -> String {
     let mut out = String::new();
     let mut invalid_tag_ranges = Vec::new();
@@ -1990,7 +2041,7 @@ pub fn decode_band_to_planar(
     out_g: &mut [f32],
     out_b: &mut [f32],
 ) {
-    decode_band_to_planar_x(bayer, p, 0, 0, p.width, y0, y1, out_r, out_g, out_b);
+    decode_band_to_planar_region(bayer, p, 0, 0, p.width, y0, y1, out_r, out_g, out_b);
 }
 
 /// 按带去马赛克 (紧凑区域版)。
@@ -2007,12 +2058,52 @@ pub fn decode_band_to_planar_region(
     out_g: &mut [f32],
     out_b: &mut [f32],
 ) {
-    decode_band_to_planar_x(bayer, p, ox, oy, stride, y0, y1, out_r, out_g, out_b);
+    let rows = if stride > 0 { (bayer.len() / stride as usize) as i32 } else { 0 };
+    if stride <= 0 || rows <= 0 {
+        return;
+    }
+    let (blk, inv_range) = black_inv_range(p);
+    let lin_neg = lin_neg_mode();
+    let clamp = tap_clamp(p, ox, oy, stride, rows, y0, y1);
+    let tap = |x: i32, y: i32| -> f32 {
+        let (x, y) = clamp_xy(clamp, ox, oy, stride, rows, x, y);
+        let f = ((bayer[((y - oy) * stride + (x - ox)) as usize] as i32) as f64
+            - blk[(y & 1) as usize][(x & 1) as usize])
+            * inv_range[(y & 1) as usize][(x & 1) as usize];
+        if f < 0.0 && lin_neg < 2 {
+            0.0
+        } else {
+            f as f32
+        }
+    };
+    decode_band_to_planar_x(p, y0, y1, out_r, out_g, out_b, lin_neg, tap);
 }
 
+/// CFA 校准后 f32 Bayer 平面去马赛克 (整帧版)。
+/// 平面值为 DN 等效 (黑电平+校准信号, 见 calib::CfaCalib);
+/// tap 不钳零: 暗/偏相减后的负噪声残差保留, 避免钳零正偏
+/// (等价 SF_LIN_NEG=2 的 tap 语义, 矩阵输出钳零仍按 lin_neg)。
+/// 前提是平面黑电平与探针一致: 相机 RAW 探针阶段 LibRaw 不
+/// 报告黑电平 (Canon 实测 0, 解码后 2048), CFA 构建/施加时
+/// 必须用解码探针/校准帧黑电平, 否则 tap 整体负偏约
+/// black/range, 矩阵相消后 R/B 塌零只剩绿 (M42 子集实测)。
 #[allow(clippy::too_many_arguments)]
-fn decode_band_to_planar_x(
-    bayer: &[u16],
+pub fn decode_band_to_planar_f32(
+    bayer: &[f32],
+    p: &Probe,
+    y0: i32,
+    y1: i32,
+    out_r: &mut [f32],
+    out_g: &mut [f32],
+    out_b: &mut [f32],
+) {
+    decode_band_to_planar_f32_region(bayer, p, 0, 0, p.width, y0, y1, out_r, out_g, out_b);
+}
+
+/// CFA 校准后 f32 Bayer 平面去马赛克 (紧凑区域版)。
+#[allow(clippy::too_many_arguments)]
+pub fn decode_band_to_planar_f32_region(
+    bayer: &[f32],
     p: &Probe,
     ox: i32,
     oy: i32,
@@ -2023,9 +2114,23 @@ fn decode_band_to_planar_x(
     out_g: &mut [f32],
     out_b: &mut [f32],
 ) {
-    let (w, h, dw) = (p.width, p.height, p.display_width);
-    let m = cam_to_srgb_matrix(p);
-    let cfa = &p.cfa_ch;
+    let rows = if stride > 0 { (bayer.len() / stride as usize) as i32 } else { 0 };
+    if stride <= 0 || rows <= 0 {
+        return;
+    }
+    let (blk, inv_range) = black_inv_range(p);
+    let lin_neg = lin_neg_mode();
+    let clamp = tap_clamp(p, ox, oy, stride, rows, y0, y1);
+    let tap = |x: i32, y: i32| -> f32 {
+        let (x, y) = clamp_xy(clamp, ox, oy, stride, rows, x, y);
+        ((bayer[((y - oy) * stride + (x - ox)) as usize] as f64
+            - blk[(y & 1) as usize][(x & 1) as usize])
+            * inv_range[(y & 1) as usize][(x & 1) as usize]) as f32
+    };
+    decode_band_to_planar_x(p, y0, y1, out_r, out_g, out_b, lin_neg, tap);
+}
+
+fn black_inv_range(p: &Probe) -> ([[f64; 2]; 2], [[f64; 2]; 2]) {
     let mut inv_range = [[0f64; 2]; 2];
     let mut blk = [[0f64; 2]; 2];
     for py in 0..2 {
@@ -2034,50 +2139,62 @@ fn decode_band_to_planar_x(
             inv_range[py][px] = 1.0 / (p.white_level - p.black[py][px]);
         }
     }
-    let ori = p.orientation;
-    // 区域版契约: bayer 只含 [ox,ox+stride)×[oy,oy+rows) 一块,
-    // 调用方须保证本带存储域矩形 (含 1px 边缘) 被区域包含。万一
-    // begin/read 两次带范围不一致 (大位移下 source_range 回退曾
-    // 造成此事, 已在 accum::source_range 修复), 采样坐标钳到区域
-    // 边缘复制, 而不是 (y-oy)*stride 负数回绕 panic; 正常路径
-    // clamp_needed=false, 与原逐值一致。
-    let rows = if stride > 0 { (bayer.len() / stride as usize) as i32 } else { 0 };
-    if stride <= 0 || rows <= 0 {
-        return;
-    }
-    let rect = display_band_to_storage_rect(p, y0, y1);
-    let clamp_needed =
-        ox > rect[0] || oy > rect[1] || ox + stride < rect[2] || oy + rows < rect[3];
-    // v68.40 C线②: 线性负值钳零是 M45 顶边彩噪带主因。单帧
-    // 实测 (EOS 60D CR2, 天空约 12DN): 色彩矩阵 G 行近相消
-    // (sg=-0.45r+1.67g-0.73b), 单帧 sg 37-40% 为负被钳零,
-    // 均值正偏约 +40%; 内区 28 帧平均后中位≈钳后均值, 低
-    // 覆盖边缘 (feather+漂移, 有效帧数约 1-3) 中位塌到近零,
-    // R/B 行不相消故不塌 -> 顶/右约 30-60px 品红彩噪带
-    // (lin32 顶行 G 中位 0.00105 vs 内区 0.00262, R/B 不变;
-    // allpost0 顶行 G 中位精确 0、零值占比 57%)。Siril 线性
-    // 栈保留负值, 顶行三通道中位齐平。SF_LIN_NEG: 0=旧钳零
-    // (逐字节回锚), 1=矩阵输出保留负值, 2=另 Bayer 黑电平
-    // 以下也保留 (tap 不钳)。默认待子集/全量证据定版。
-    let lin_neg = std::env::var("SF_LIN_NEG")
+    (blk, inv_range)
+}
+
+/// v68.40 C线②: 线性负值钳零是 M45 顶边彩噪带主因。单帧
+/// 实测 (EOS 60D CR2, 天空约 12DN): 色彩矩阵 G 行近相消
+/// (sg=-0.45r+1.67g-0.73b), 单帧 sg 37-40% 为负被钳零,
+/// 均值正偏约 +40%; 内区 28 帧平均后中位≈钳后均值, 低
+/// 覆盖边缘 (feather+漂移, 有效帧数约 1-3) 中位塌到近零,
+/// R/B 行不相消故不塌 -> 顶/右约 30-60px 品红彩噪带
+/// (lin32 顶行 G 中位 0.00105 vs 内区 0.00262, R/B 不变;
+/// allpost0 顶行 G 中位精确 0、零值占比 57%)。Siril 线性
+/// 栈保留负值, 顶行三通道中位齐平。SF_LIN_NEG: 0=旧钳零
+/// (逐字节回锚), 1=矩阵输出保留负值, 2=另 Bayer 黑电平
+/// 以下也保留 (tap 不钳)。默认待子集/全量证据定版。
+/// CFA 校准 f32 平面 tap 恒不钳 (校准信号可为负, 见上)。
+fn lin_neg_mode() -> i32 {
+    std::env::var("SF_LIN_NEG")
         .ok()
         .and_then(|v| v.parse::<i32>().ok())
-        .unwrap_or(0);
-    let tap = |bayer: &[u16], x: i32, y: i32| -> f32 {
-        let (x, y) = if clamp_needed {
-            (x.clamp(ox, ox + stride - 1), y.clamp(oy, oy + rows - 1))
-        } else {
-            (x, y)
-        };
-        let f = ((bayer[((y - oy) * stride + (x - ox)) as usize] as i32) as f64
-            - blk[(y & 1) as usize][(x & 1) as usize])
-            * inv_range[(y & 1) as usize][(x & 1) as usize];
-        if f < 0.0 && lin_neg < 2 {
-            0.0
-        } else {
-            f as f32
-        }
-    };
+        .unwrap_or(0)
+}
+
+/// 区域版契约: bayer 只含 [ox,ox+stride)×[oy,oy+rows) 一块,
+/// 调用方须保证本带存储域矩形 (含 1px 边缘) 被区域包含。万一
+/// begin/read 两次带范围不一致 (大位移下 source_range 回退曾
+/// 造成此事, 已在 accum::source_range 修复), 采样坐标钳到区域
+/// 边缘复制, 而不是 (y-oy)*stride 负数回绕 panic; 正常路径
+/// clamp=false, 与原逐值一致。
+fn tap_clamp(p: &Probe, ox: i32, oy: i32, stride: i32, rows: i32, y0: i32, y1: i32) -> bool {
+    let rect = display_band_to_storage_rect(p, y0, y1);
+    ox > rect[0] || oy > rect[1] || ox + stride < rect[2] || oy + rows < rect[3]
+}
+
+fn clamp_xy(clamp: bool, ox: i32, oy: i32, stride: i32, rows: i32, x: i32, y: i32) -> (i32, i32) {
+    if clamp {
+        (x.clamp(ox, ox + stride - 1), y.clamp(oy, oy + rows - 1))
+    } else {
+        (x, y)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_band_to_planar_x<F: Fn(i32, i32) -> f32>(
+    p: &Probe,
+    y0: i32,
+    y1: i32,
+    out_r: &mut [f32],
+    out_g: &mut [f32],
+    out_b: &mut [f32],
+    lin_neg: i32,
+    tap: F,
+) {
+    let (w, h, dw) = (p.width, p.height, p.display_width);
+    let m = cam_to_srgb_matrix(p);
+    let cfa = &p.cfa_ch;
+    let ori = p.orientation;
     for dy in y0..y1 {
         let band_base = ((dy - y0) * dw) as usize;
         for dx in 0..dw {
@@ -2092,19 +2209,19 @@ fn decode_band_to_planar_x(
                 _ => (dx, dy),
             };
             let ch = cfa[(y & 1) as usize][(x & 1) as usize];
-            let c = tap(bayer, x, y);
+            let c = tap(x, y);
             let xl = clamp_idx(x - 1, w);
             let xr = clamp_idx(x + 1, w);
             let yu = clamp_idx(y - 1, h);
             let yd = clamp_idx(y + 1, h);
-            let up = tap(bayer, x, yu);
-            let dn = tap(bayer, x, yd);
-            let lf = tap(bayer, xl, y);
-            let rt = tap(bayer, xr, y);
-            let ul = tap(bayer, xl, yu);
-            let ur = tap(bayer, xr, yu);
-            let dl = tap(bayer, xl, yd);
-            let dr = tap(bayer, xr, yd);
+            let up = tap(x, yu);
+            let dn = tap(x, yd);
+            let lf = tap(xl, y);
+            let rt = tap(xr, y);
+            let ul = tap(xl, yu);
+            let ur = tap(xr, yu);
+            let dl = tap(xl, yd);
+            let dr = tap(xr, yd);
             let (r, g, b);
             if ch == 0 {
                 r = c;

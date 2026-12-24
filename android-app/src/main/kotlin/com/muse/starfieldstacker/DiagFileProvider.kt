@@ -10,7 +10,8 @@ import java.io.FileNotFoundException
 
 /**
  * 诊断记录只读分享 Provider。
- * 仅暴露 cache/diag/ 与 cache/selfcheck/ 下的纯文件名，拒绝路径穿越；
+ * 仅暴露 cache/diag/、cache/selfcheck/ 与 cache/share/timelapse_*.mp4
+ * 下的纯文件名，拒绝路径穿越；
  * 实际读取仍要求调用方持有 URI read grant。
  */
 class DiagFileProvider : ContentProvider() {
@@ -25,11 +26,13 @@ class DiagFileProvider : ContentProvider() {
         val ctx = context ?: return null
         val name = uri.lastPathSegment ?: return null
         if (name.contains('/') || name.contains("..")) return null
-        // share_ 前缀对应自检 ZIP，其余文件位于诊断目录。
-        val parent = if (name.startsWith("share_")) {
-            File(ctx.cacheDir, "selfcheck")
-        } else {
-            File(ctx.cacheDir, "diag")
+        // share_ 前缀对应自检 ZIP；timelapse_*.mp4 为延时成片 (cache/share)；
+        // 其余文件位于诊断目录。仍只认纯文件名, 拒绝路径穿越。
+        val parent = when {
+            name.startsWith("share_") -> File(ctx.cacheDir, "selfcheck")
+            name.startsWith("timelapse_") && name.endsWith(".mp4") ->
+                File(ctx.cacheDir, "share")
+            else -> File(ctx.cacheDir, "diag")
         }
         return File(parent, name)
     }
@@ -46,10 +49,11 @@ class DiagFileProvider : ContentProvider() {
     }
 
     override fun getType(uri: Uri): String {
-        return if (uri.lastPathSegment?.endsWith(".zip") == true) {
-            "application/zip"
-        } else {
-            "text/plain"
+        val name = uri.lastPathSegment ?: ""
+        return when {
+            name.endsWith(".zip") -> "application/zip"
+            name.startsWith("timelapse_") && name.endsWith(".mp4") -> "video/mp4"
+            else -> "text/plain"
         }
     }
 

@@ -146,10 +146,15 @@ pub struct DngSource {
     pub varied_sizes: bool,
     /// 暗场坏点表 (见 calib::find_defects)。
     pub defects: Option<std::sync::Arc<Vec<u32>>>,
+    /// CFA 拜耳域逐像素校准 (见 calib::CfaCalib); Some 时亮场
+    /// 在去马赛克前校准为 f32 平面, None 时与旧路径逐字节一致。
+    pub cfa: Option<std::sync::Arc<crate::calib::CfaCalib>>,
     pub(super) cur: i32,
     pub(super) bytes: Vec<u8>,
     pub(super) full_bayer: Option<Vec<u16>>,
     pub(super) region: Option<(Vec<u16>, i32, i32, i32)>, // bayer, ox, oy, stride
+    pub(super) full_f32: Option<Vec<f32>>,
+    pub(super) region_f32: Option<(Vec<f32>, i32, i32, i32)>,
     /// 解码缓存 (目录, 本次运行标签): 首次整帧解码时落盘为无压缩 u16 (存储方向, 未做热像素过滤),
     /// 之后的分带读取直接取缓存矩形, 免去重复的熵解码; 缺失/尺寸不符时自动回退原路径。
     pub(super) cache: Option<(PathBuf, String)>,
@@ -201,10 +206,13 @@ impl DngSource {
             hot_filter,
             varied_sizes,
             defects: None,
+            cfa: None,
             cur: -1,
             bytes: Vec::new(),
             full_bayer: None,
             region: None,
+            full_f32: None,
+            region_f32: None,
             cache: None,
         })
     }
@@ -323,6 +331,8 @@ impl LinearSource for DngSource {
         self.bytes.clear();
         self.full_bayer = None;
         self.region = None;
+        self.full_f32 = None;
+        self.region_f32 = None;
         let path = self.paths.get(index as usize).ok_or_else(|| {
             format!("DNG 帧索引越界：{}（总帧数 {}）", index, self.paths.len())
         })?;
@@ -341,9 +351,20 @@ impl LinearSource for DngSource {
         if self.hot_filter {
             dng::filter_hot_pixels(&mut bayer, &p);
         }
-        dng::apply_gain_maps(&mut bayer, &p, 0, 0, p.width);
-        self.full_bayer = Some(bayer);
+        if let Some(cfa) = &self.cfa {
+            let mut plane = cfa.apply_region(&bayer, 0, 0, p.width, &p)?;
+            // 有平场时平场已含暗角, 跳过增益图防双重校正
+            if !cfa.has_flat() {
+                dng::apply_gain_maps_f32(&mut plane, &p, 0, 0, p.width);
+            }
+            self.full_f32 = Some(plane);
+            self.full_bayer = None;
+        } else {
+            dng::apply_gain_maps(&mut bayer, &p, 0, 0, p.width);
+            self.full_bayer = Some(bayer);
+        }
         self.region = None;
+        self.region_f32 = None;
         Ok(())
     }
     fn begin_band_frame(&mut self, index: i32, y0: i32, y1: i32) -> LRes<()> {
@@ -351,6 +372,8 @@ impl LinearSource for DngSource {
         self.bytes.clear();
         self.full_bayer = None;
         self.region = None;
+        self.full_f32 = None;
+        self.region_f32 = None;
         if index < 0 || index as usize >= self.paths.len() {
             return Err(format!("DNG 分带帧索引越界：{}（总帧数 {}）", index, self.paths.len()));
         }
@@ -383,9 +406,20 @@ impl LinearSource for DngSource {
         if self.hot_filter {
             dng::filter_hot_pixels_compact(&mut bayer, &p, ex0, ey0, stride, sx0, sy0, sx1, sy1);
         }
-        dng::apply_gain_maps(&mut bayer, &p, ex0, ey0, stride);
-        self.region = Some((bayer, ex0, ey0, stride));
+        if let Some(cfa) = &self.cfa {
+            let mut plane = cfa.apply_region(&bayer, ex0, ey0, stride, &p)?;
+            if !cfa.has_flat() {
+                dng::apply_gain_maps_f32(&mut plane, &p, ex0, ey0, stride);
+            }
+            self.region_f32 = Some((plane, ex0, ey0, stride));
+            self.region = None;
+        } else {
+            dng::apply_gain_maps(&mut bayer, &p, ex0, ey0, stride);
+            self.region = Some((bayer, ex0, ey0, stride));
+            self.region_f32 = None;
+        }
         self.full_bayer = None;
+        self.full_f32 = None;
         Ok(())
     }
     fn read_band(
@@ -401,7 +435,11 @@ impl LinearSource for DngSource {
         }
         let p = self.probe().clone();
         checked_band_len(p.display_width, p.display_height, y0, y1, out_r, out_g, out_b, "DNG")?;
-        if let Some(bayer) = &self.full_bayer {
+        if let Some(plane) = &self.full_f32 {
+            dng::decode_band_to_planar_f32(plane, &p, y0, y1, out_r, out_g, out_b);
+        } else if let Some((plane, ox, oy, stride)) = &self.region_f32 {
+            dng::decode_band_to_planar_f32_region(plane, &p, *ox, *oy, *stride, y0, y1, out_r, out_g, out_b);
+        } else if let Some(bayer) = &self.full_bayer {
             dng::decode_band_to_planar(bayer, &p, y0, y1, out_r, out_g, out_b);
         } else if let Some((bayer, ox, oy, stride)) = &self.region {
             dng::decode_band_to_planar_region(bayer, &p, *ox, *oy, *stride, y0, y1, out_r, out_g, out_b);
@@ -414,6 +452,8 @@ impl LinearSource for DngSource {
         self.cur = -1;
         self.full_bayer = None;
         self.region = None;
+        self.full_f32 = None;
+        self.region_f32 = None;
         self.bytes.clear();
     }
     fn fork(&self) -> Option<Box<dyn LinearSource>> {
@@ -423,10 +463,13 @@ impl LinearSource for DngSource {
             hot_filter: self.hot_filter,
             varied_sizes: self.varied_sizes,
             defects: self.defects.clone(),
+            cfa: self.cfa.clone(),
             cur: -1,
             bytes: Vec::new(),
             full_bayer: None,
             region: None,
+            full_f32: None,
+            region_f32: None,
             cache: self.cache.clone(),
         }))
     }
@@ -940,6 +983,24 @@ impl MixedSource {
         if let Some(r) = &mut self.raw { r.defects = defects; }
     }
 
+    /// CFA 校准挂到 DNG 与相机 RAW 子源 (ARGB 已成像帧无拜耳域,
+    /// 不校准; job 层摘要明示跳过张数)。坏点表一并挂上。
+    pub fn set_cfa(
+        &mut self,
+        cfa: Option<std::sync::Arc<crate::calib::CfaCalib>>,
+        defects: Option<std::sync::Arc<Vec<u32>>>,
+    ) {
+        if let Some(d) = &mut self.dng {
+            d.cfa = cfa.clone();
+            d.defects = defects.clone();
+        }
+        #[cfg(feature = "camraw")]
+        if let Some(r) = &mut self.raw {
+            r.cfa = cfa;
+            r.defects = defects;
+        }
+    }
+
     fn local_index(&self, index: i32) -> (i32, i32) {
         let want = self.frames[index as usize].kind_id();
         let mut c = 0i32;
@@ -1403,10 +1464,13 @@ impl LinearSource for MixedSource {
             hot_filter: d.hot_filter,
             varied_sizes: d.varied_sizes,
             defects: d.defects.clone(),
+            cfa: d.cfa.clone(),
             cur: -1,
             bytes: Vec::new(),
             full_bayer: None,
             region: None,
+            full_f32: None,
+            region_f32: None,
             cache: d.cache.clone(),
         });
         #[cfg(feature = "camraw")]

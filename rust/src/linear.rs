@@ -4,7 +4,7 @@
 //! 堆栈后孤立尖峰清理 (修复 #2, posts::clean_spikes_s)、银河强档新
 //! 增益 (修复 #3, posts::MW_GAINS_STRONG)。
 
-use crate::aligner::{accept_transform, transform_reject_reason, align_refined, align_with_init, warp_band_sub_f, warp_band_sub_f_cubic, PtMap, Transform};
+use crate::aligner::{accept_transform, transform_reject_reason, align_refined, align_with_init, warp_band_sub_f, warp_band_sub_f_kernel, PtMap, ResampleKernel, Transform};
 use crate::quality::{self, FrameQuality, QOptions};
 use crate::detector::{Star, DEFAULT_THRESHOLD_COEFF};
 use crate::dng;
@@ -151,11 +151,17 @@ pub struct LinOptions {
     /// v3.1.6 线三: 应用内自检开关 (spec selfcheck=0 或环境变量
     /// SF_NO_SELFCHECK 关闭)。自检只读度量, 不影响任何产物。
     pub selfcheck: bool,
-    /// 重采样核: false = 双线性 (默认, 与既有基线逐字节一致);
-    /// true = Catmull-Rom 双三次 + 邻域 min/max 钳位 (防振铃), 星点
-    /// 展宽更小。仅作用于图像本体的 warp, 门控/标志平面仍用双线性。
-    /// spec: interp_cubic=1。
-    pub interp_cubic: bool,
+    /// 重采样核 (图像本体 warp; 门控/有效性标志平面恒双线性):
+    /// Bilinear = 基线逐字节; Cubic = Catmull-Rom 双三次;
+    /// Lanczos3 = 6 抽头窗 sinc。后两者同带中心 2x2 min/max
+    /// 抗振铃钳位。默认 Bilinear; 分模式默认策略在 job 层
+    /// (深空档 Cubic), spec interp_kernel=bilinear/cubic/lanczos3
+    /// 或旧键 interp_cubic=0/1, env SF_INTERP_KERNEL 覆盖。
+    pub interp_kernel: ResampleKernel,
+    /// 请求来源明示: default/spec:<值>/env:<值>/spec:interp_cubic=<0|1>。
+    pub interp_kernel_requested: String,
+    /// 无效请求等需进 summary 的明示 (空 = 无)。
+    pub interp_kernel_note: String,
     /// 彩噪: 色度金字塔收缩档位 (0 = 标准/现行, 1..3 渐强; spec chroma_nr)。
     pub chroma_nr: i32,
     /// 帧质量 (见 quality.rs): 自动剔除云遮/失焦/抖动帧 (spec q_reject=1)。
@@ -256,7 +262,9 @@ impl Default for LinOptions {
             threads: 0,
             threads_decode: 0,
             selfcheck: true,
-            interp_cubic: false,
+            interp_kernel: ResampleKernel::Bilinear,
+            interp_kernel_requested: "default".to_string(),
+            interp_kernel_note: String::new(),
             chroma_nr: 0,
             quality_reject: false,
             quality_weight: false,
@@ -621,6 +629,11 @@ pub struct LinResult {
     pub weak_kept_components: i32,
     pub weak_rejected_components: i32,
     pub purity_clip_applied: bool,
+    /// v68.60 B-07 拒绝路径明示 (winsorized/legacy, 含 iters/k_w/
+    /// 方差口径) 与 Pass B 样本保留/拒绝计数; 空=未做截断。
+    pub reject_path: String,
+    pub reject_kept: u64,
+    pub reject_rejected: u64,
     pub mask_model: Option<Model>,
     pub mw_level: i32,
     pub flatten_max_corr: f64,
@@ -706,6 +719,21 @@ pub struct LinResult {
     pub drizzle_pixfrac: f32,
     pub drizzle_jitter_std: [f64; 2],
     pub drizzle_phase_bins: usize,
+    /// 实际生效的重采样核机器名 (bilinear/cubic/lanczos3;
+    /// drizzle 开启时为 "drizzle", 星轨无 warp 时为 "none")。
+    /// job 层恒写 result interp_kernel 并进 summary, 不靠猜。
+    pub interp_kernel: String,
+    pub interp_kernel_requested: String,
+    /// 审计 Phase2-1 检测路径 diag (恒写): linear-hires / gamma-proxy,
+    /// 检测代理尺寸, 逐帧星数 min/max, 形状/饱和剔除与分峰净增总量。
+    pub detect_path: String,
+    pub detect_pw: i32,
+    pub detect_ph: i32,
+    pub detect_stars_min: i32,
+    pub detect_stars_max: i32,
+    pub detect_rejected_shape: i32,
+    pub detect_rejected_sat: i32,
+    pub detect_split_added: i32,
 }
 
 impl Default for LinResult {
@@ -738,6 +766,9 @@ impl Default for LinResult {
             weak_kept_components: 0,
             weak_rejected_components: 0,
             purity_clip_applied: false,
+            reject_path: String::new(),
+            reject_kept: 0,
+            reject_rejected: 0,
             mask_model: None,
             mw_level: 0,
             flatten_max_corr: 0.0,
@@ -796,6 +827,16 @@ impl Default for LinResult {
             drizzle_pixfrac: 0.0,
             drizzle_jitter_std: [0.0, 0.0],
             drizzle_phase_bins: 0,
+            interp_kernel: "bilinear".to_string(),
+            interp_kernel_requested: "default".to_string(),
+            detect_path: String::new(),
+            detect_pw: 0,
+            detect_ph: 0,
+            detect_stars_min: 0,
+            detect_stars_max: 0,
+            detect_rejected_shape: 0,
+            detect_rejected_sat: 0,
+            detect_split_added: 0,
         }
     }
 }
@@ -967,6 +1008,14 @@ fn stack_aligned(
         r.drizzle_scale = cfg.scale;
         r.drizzle_pixfrac = cfg.pixfrac;
     }
+    // 实际核: drizzle 的 drop 核替代 warp 重采样, 明示为 drizzle
+    // 而非请求的 warp 核, 避免 diag 对账误读。
+    r.interp_kernel_requested = opt.interp_kernel_requested.clone();
+    r.interp_kernel = if drizzle_cfg.is_some() {
+        "drizzle".to_string()
+    } else {
+        opt.interp_kernel.name().to_string()
+    };
     r.frame_sources = (0..n)
         .map(|i| {
             if src.is_raw(i) {
@@ -989,6 +1038,13 @@ fn stack_aligned(
         if opt.mask_paint.is_some() || opt.semantic_mask.is_some() {
             sum.push_str("drizzle: 手动蒙版/AI 语义蒙版在深空 drizzle 下不生效 (纯天空无地景冻结)\n");
         }
+    }
+    sum.push_str(&format!(
+        "重采样核: {} (requested={})\n",
+        r.interp_kernel, r.interp_kernel_requested
+    ));
+    if !opt.interp_kernel_note.is_empty() {
+        sum.push_str(&format!("重采样核提示: {}\n", opt.interp_kernel_note));
     }
     sum.push_str(&fallback_note(src));
 
@@ -1248,7 +1304,7 @@ fn summary_phase(
         sum.push_str(&meteor_summary(changed));
         sum.push_str(&r.line_diag);
     }
-    sum.push_str(&purity_summary(opt, acc.clip_applied, acc.valid));
+    sum.push_str(&purity_summary(opt, acc));
     if opt.chroma_nr > 0 {
         sum.push_str(&format!("彩噪抑制: 色度收缩档位 {}\n", opt.chroma_nr));
     }
@@ -1377,6 +1433,14 @@ fn accumulate_phase(
         acc.p_sum_w = store.alloc_zeroed(F32)?;
         if opt.purity || opt.meteor {
             acc.p_sum_sq = store.alloc_zeroed(F32)?;
+            // v68.60 B-07: Winsorized 口径下预分配 SIGMA 槽平面装
+            // 首样本偏移 K (finalize 原地转 σ); legacy 口径不预分配,
+            // 与旧版平面布局逐字一致。临时空间 +4B/px (与 σ 平面
+            // 同一平面提前占用, 峰值平面数不变, 只是占用时段提前)。
+            acc.var_shifted = reject_cfg().winsor;
+            if acc.var_shifted {
+                acc.p_sig = store.alloc_zeroed(F32)?;
+            }
         }
         if opt.meteor {
             acc.p_max_r = store.alloc_zeroed(F32)?;
@@ -1700,6 +1764,56 @@ pub fn exclude_discs_abs(norm: &[(f32, f32, f32)], preview_aspect: f32, w: i32, 
         .collect()
 }
 
+/// 单帧检测 (并行/串行共用, 保证两路径逐项一致):
+/// hires 时在半分线性 det_gray 上检测+精修 (形状/饱和/分峰过滤,
+/// 动态 MAX_AREA), 质量测量仍用 gamma gray + 线性测光平面;
+/// 否则旧路径逐式不变 (gamma 代理检测+精修)。
+fn detect_proxy_frame(
+    proxy: &mut Proxy,
+    refine: bool,
+) -> (crate::detector::DetectionResult, Vec<Star>, FrameQuality) {
+    let linear_gray = proxy.linear_gray.take();
+    let linear_sat = proxy.linear_saturated.take();
+    let q_cells = std::mem::take(&mut proxy.cells);
+    if let Some(det_gray) = proxy.det_gray.take() {
+        let cfg = crate::detector::DetectCfg {
+            shape: detect_shape_enabled(),
+            max_area: crate::detector::dynamic_max_area(proxy.pw, proxy.ph),
+        };
+        let det = crate::detector::detect_masked_cfg(
+            &det_gray, proxy.pw, proxy.ph, DEFAULT_THRESHOLD_COEFF,
+            Some(&proxy.valid_mask), linear_sat.as_deref(), cfg,
+        );
+        let fq = quality::measure_masked(
+            &proxy.gray, linear_gray.as_deref(), linear_sat.as_deref(),
+            proxy.pw, proxy.ph, q_cells, &det.stars, det.sigma_robust,
+            Some(&proxy.valid_mask),
+        );
+        let stars = if refine {
+            let sig = if fq.fwhm > 0.5 { (fq.fwhm / 2.355).clamp(0.6, 4.0) } else { 1.1 };
+            let refined = crate::detector::refine_stars_masked_excl(
+                &det_gray, proxy.pw, proxy.ph, &det.stars, sig,
+                &proxy.valid_mask, linear_sat.as_deref(),
+            );
+            scale_stars(&refined, proxy.kx, proxy.ky)
+        } else {
+            scale_stars(&det.stars, proxy.kx, proxy.ky)
+        };
+        (det, stars, fq)
+    } else {
+        let det = crate::detector::detect_masked(&proxy.gray, proxy.pw, proxy.ph, DEFAULT_THRESHOLD_COEFF, Some(&proxy.valid_mask));
+        let fq = quality::measure_masked(&proxy.gray, linear_gray.as_deref(), linear_sat.as_deref(), proxy.pw, proxy.ph, q_cells, &det.stars, det.sigma_robust, Some(&proxy.valid_mask));
+        let stars = if refine {
+            let sig = if fq.fwhm > 0.5 { (fq.fwhm / 2.355).clamp(0.6, 4.0) } else { 1.1 };
+            let refined = crate::detector::refine_stars_masked(&proxy.gray, proxy.pw, proxy.ph, &det.stars, sig, &proxy.valid_mask);
+            scale_stars(&refined, proxy.kx, proxy.ky)
+        } else {
+            scale_stars(&det.stars, proxy.kx, proxy.ky)
+        };
+        (det, stars, fq)
+    }
+}
+
 fn stack_aligned_inner(
     src: &mut dyn LinearSource,
     opt: &LinOptions,
@@ -1731,9 +1845,22 @@ fn stack_aligned_inner(
     let mut band_r = vec![0f32; (BAND_DET * w) as usize];
     let mut band_g = vec![0f32; (BAND_DET * w) as usize];
     let mut band_b = vec![0f32; (BAND_DET * w) as usize];
+    // 审计 Phase2-1: 线性高分检测 (默认开, SF_DETECT_LINEAR_HIRES=0 回退)。
+    // hires 代理像素更大, 检测段 worker 按总代理像素 ≤18MP 封顶
+    // (M45 半分 4.5MP -> ≤4 worker), 只影响并发不影响产物,
+    // 保持串行/并行逐字节一致门。
+    let det_hires = detect_hires_enabled();
+    let (det_pw, det_ph) = proxy_dims(w, h, det_hires);
+    let det_np = ((det_pw as i64) * (det_ph as i64)).max(1) as usize;
+    let det_threads = if par_threads(opt) > 1 {
+        let t = par_threads_decode(opt);
+        if det_hires { t.min((18_000_000usize / det_np).max(1)) } else { t }
+    } else { 1 };
+    let (mut det_rej_shape, mut det_rej_sat, mut det_split) = (0i32, 0i32, 0i32);
+    let (mut det_stars_min, mut det_stars_max) = (i32::MAX, 0i32);
     // v3.1.5: 逐帧并行检测的启用条件 (地面降噪累加与检测同带
     // 交织, 该模式保持串行; 帧源须可 fork)。
-    let use_par_det = par_threads(opt) > 1 && src.fork().is_some(); // v68.33 地面时序通路不再与检测交织
+    let use_par_det = det_threads > 1 && src.fork().is_some(); // v68.33 地面时序通路不再与检测交织
     if use_par_det {
         // v3.1.5 逐帧并行检测: 每帧解码/代理/检测互相独立, worker
         // 各持 fork 帧源; fp 累加为饱和整数加 (可交换可结合) 走共
@@ -1745,6 +1872,9 @@ fn stack_aligned_inner(
             surface: Option<[Vec<f32>; 2]>,
             stars: Vec<Star>,
             level: i32,
+            rej_shape: i32,
+            rej_sat: i32,
+            split_added: i32,
             expo: f64,
             geom: (i32, i32, f64),
             raw: bool,
@@ -1761,7 +1891,7 @@ fn stack_aligned_inner(
             s.begin_frame(idx)?;
             let dec = t_bf.elapsed().as_secs_f64();
             let t_det = std::time::Instant::now();
-            let mut pb = ProxyBuilder::new(w, h, opt.exposure_match || opt.hdr_bracket);
+            let mut pb = ProxyBuilder::new_det(w, h, opt.exposure_match || opt.hdr_bracket, det_hires);
             let mut band_r = vec![0f32; (BAND_DET * w) as usize];
             let mut band_g = vec![0f32; (BAND_DET * w) as usize];
             let mut band_b = vec![0f32; (BAND_DET * w) as usize];
@@ -1783,23 +1913,15 @@ fn stack_aligned_inner(
             let surface = proxy.chroma.take();
             let geom = (proxy.cgw, proxy.cgh, proxy.ccell);
             let expo = proxy.expo;
-            let det = crate::detector::detect_masked(&proxy.gray, proxy.pw, proxy.ph, DEFAULT_THRESHOLD_COEFF, Some(&proxy.valid_mask));
-            let q_cells = std::mem::take(&mut proxy.cells);
-            let fq = quality::measure_masked(&proxy.gray, proxy.linear_gray.as_deref(), proxy.linear_saturated.as_deref(), proxy.pw, proxy.ph, q_cells, &det.stars, det.sigma_robust, Some(&proxy.valid_mask));
-            drop(proxy.linear_gray);
-            drop(proxy.linear_saturated);
-            let stars = if opt.refine_centroid {
-                let sig = if fq.fwhm > 0.5 { (fq.fwhm / 2.355).clamp(0.6, 4.0) } else { 1.1 };
-                let refined = crate::detector::refine_stars_masked(&proxy.gray, proxy.pw, proxy.ph, &det.stars, sig, &proxy.valid_mask);
-                scale_stars(&refined, proxy.kx, proxy.ky)
-            } else {
-                scale_stars(&det.stars, proxy.kx, proxy.ky)
-            };
+            let (det, stars, fq) = detect_proxy_frame(&mut proxy, opt.refine_centroid);
             let det_secs = t_det.elapsed().as_secs_f64();
             *slots_ref[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(DetSlot {
                 surface,
                 stars,
                 level: det.level,
+                rej_shape: det.rejected_shape,
+                rej_sat: det.rejected_sat,
+                split_added: det.split_added,
                 expo,
                 geom,
                 raw: s.is_raw(idx),
@@ -1813,7 +1935,7 @@ fn stack_aligned_inner(
         report(prog, 0, n, "正在检测星点…");
         crate::progress::begin(n as usize);
         let t_par = std::time::Instant::now();
-        let par_res = par_for_each_src(n as usize, par_threads_decode(opt), &*src, &job);
+        let par_res = par_for_each_src(n as usize, det_threads, &*src, &job);
         let wall = t_par.elapsed().as_secs_f64();
         // 串行口径的错误优先序: 第一帧星数不足先于后续帧错误
         if let Some(slot) = slots[0].lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1834,6 +1956,11 @@ fn stack_aligned_inner(
                 .ok_or_else(|| format!("检测槽缺失（第 {} 帧）", i + 1))?;
             dec_sum += slot.dec;
             det_sum += slot.det;
+            det_rej_shape += slot.rej_shape;
+            det_rej_sat += slot.rej_sat;
+            det_split += slot.split_added;
+            det_stars_min = det_stars_min.min(slot.stars.len() as i32);
+            det_stars_max = det_stars_max.max(slot.stars.len() as i32);
             surfaces.push(slot.surface);
             if i == 0 {
                 grid_geom = slot.geom;
@@ -1847,7 +1974,7 @@ fn stack_aligned_inner(
             fi.quality = slot.q;
             infos.push(fi);
             if i == 0 && landscape {
-                model = Some(skymask::estimate(&stars, w, h));
+                model = Some(skymask::estimate(&model_stars(&stars), w, h));
             }
             // 参考帧同样过滤 (旧 i==0 直推原表, 地面亮灯挤占最亮配对槽;
             // 多帧时后文 union 模型会再统一过滤一遍, 此处保证单帧/union
@@ -1874,7 +2001,7 @@ fn stack_aligned_inner(
         src.begin_frame(i)?;
         t_decode += t_bf.elapsed().as_secs_f64();
         let t_det = std::time::Instant::now();
-        let mut pb = ProxyBuilder::new(w, h, opt.exposure_match || opt.hdr_bracket);
+        let mut pb = ProxyBuilder::new_det(w, h, opt.exposure_match || opt.hdr_bracket, det_hires);
         let mut band_valid = vec![0u8; band_r.len()];
         let det_res = (|| -> LRes<()> {
             for y0 in (0..h).step_by(BAND_DET as usize) {
@@ -1894,19 +2021,12 @@ fn stack_aligned_inner(
             grid_geom = (proxy.cgw, proxy.cgh, proxy.ccell);
             ref_expo = proxy.expo;
         }
-        let det = crate::detector::detect_masked(&proxy.gray, proxy.pw, proxy.ph, DEFAULT_THRESHOLD_COEFF, Some(&proxy.valid_mask));
-        let q_cells = std::mem::take(&mut proxy.cells);
-        let fq = quality::measure_masked(&proxy.gray, proxy.linear_gray.as_deref(), proxy.linear_saturated.as_deref(), proxy.pw, proxy.ph, q_cells, &det.stars, det.sigma_robust, Some(&proxy.valid_mask));
-        drop(proxy.linear_gray);
-        drop(proxy.linear_saturated);
-        let stars = if opt.refine_centroid {
-            // v3.9: 高斯加权质心精修 (阈值连通域质心在暗星上误差约 5 倍于此)
-            let sig = if fq.fwhm > 0.5 { (fq.fwhm / 2.355).clamp(0.6, 4.0) } else { 1.1 };
-            let refined = crate::detector::refine_stars_masked(&proxy.gray, proxy.pw, proxy.ph, &det.stars, sig, &proxy.valid_mask);
-            scale_stars(&refined, proxy.kx, proxy.ky)
-        } else {
-            scale_stars(&det.stars, proxy.kx, proxy.ky)
-        };
+        let (det, stars, fq) = detect_proxy_frame(&mut proxy, opt.refine_centroid);
+        det_rej_shape += det.rejected_shape;
+        det_rej_sat += det.rejected_sat;
+        det_split += det.split_added;
+        det_stars_min = det_stars_min.min(stars.len() as i32);
+        det_stars_max = det_stars_max.max(stars.len() as i32);
         let mut fi = FrameInfo::new(i);
         fi.star_count = stars.len() as i32;
         fi.level = det.level;
@@ -1921,7 +2041,7 @@ fn stack_aligned_inner(
                 ));
             }
             if landscape {
-                model = Some(skymask::estimate(&stars, w, h));
+                model = Some(skymask::estimate(&model_stars(&stars), w, h));
             }
             align_stars_list.push(if landscape {
                 sky_filtered_or(&stars, model.as_ref().unwrap())
@@ -1946,10 +2066,12 @@ fn stack_aligned_inner(
         // 真实 77%)。帧间星点位移远小于蒙版格子, 并集只增密度不改几何;
         // 取前 12 帧限制长序列位移涂抹。对齐星表过滤对参考帧同样施加,
         // 消除原先参考帧不过滤、其余帧过滤的不对称。
+        // 每帧只取最亮 300 颗进模型估计 (见 model_stars: 弱假检
+        // 会把地平线推到画面底部)。
         let union: Vec<Star> = all_stars
             .iter()
             .take(12)
-            .flat_map(|s| s.iter().copied())
+            .flat_map(|s| model_stars(s))
             .collect();
         model = Some(skymask::estimate(&union, w, h));
         for (i, stars) in all_stars.iter().enumerate() {
@@ -2013,6 +2135,29 @@ fn stack_aligned_inner(
     r.ref_star_count = ref_stars.len() as i32;
     r.ref_level = infos[0].level;
     sum.push_str(&format!("参考帧星点: {} 颗\n", ref_stars.len()));
+    // 检测路径明示 (不静默): 路径/代理尺寸/星数范围/过滤计数。
+    r.detect_path = if det_hires { "linear-hires".into() } else { "gamma-proxy".into() };
+    r.detect_pw = det_pw;
+    r.detect_ph = det_ph;
+    r.detect_stars_min = if det_stars_min == i32::MAX { 0 } else { det_stars_min };
+    r.detect_stars_max = det_stars_max;
+    r.detect_rejected_shape = det_rej_shape;
+    r.detect_rejected_sat = det_rej_sat;
+    r.detect_split_added = det_split;
+    if det_hires {
+        sum.push_str(&format!(
+            "星点检测: 线性高分代理 {}×{} (半分线性域, 形状/饱和/分峰过滤{}, 动态MAX_AREA={}), 星数/帧 {}–{}, 形状剔除 {}, 饱和剔除 {}, 分峰净增 {}\n",
+            det_pw, det_ph,
+            if detect_shape_enabled() { "开" } else { "关(SF_DETECT_SHAPE=0)" },
+            crate::detector::dynamic_max_area(det_pw, det_ph),
+            r.detect_stars_min, det_stars_max, det_rej_shape, det_rej_sat, det_split
+        ));
+    } else {
+        sum.push_str(&format!(
+            "星点检测: 旧 gamma 代理 {}×{} (SF_DETECT_LINEAR_HIRES=0), 星数/帧 {}–{}\n",
+            det_pw, det_ph, r.detect_stars_min, det_stars_max
+        ));
+    }
     if landscape {
         let m = model.as_ref().unwrap();
         sum.push_str(if m.all_sky {
@@ -2036,8 +2181,8 @@ fn stack_aligned_inner(
                 });
             }
         }
-        let proxy_scale = (2048.0 / w as f64).min(2048.0 / h as f64).min(1.0);
-        let fwhm_scale = (1.0 / proxy_scale) as f32;
+        // 代理 px -> 全分辨率 px (hires 时代理更大, 旧硬编码 2048 会报错 FWHM)
+        let fwhm_scale = (w as f64 / det_pw.max(1) as f64) as f32;
         let qo = QOptions {
             reject: opt.quality_reject,
             weight: opt.quality_weight,
@@ -2412,6 +2557,10 @@ fn stack_aligned_inner(
         p_silhouette: -1,
         p_partial: -1,
         clip_applied: false,
+        var_shifted: false,
+        reject_path: String::new(),
+        reject_kept: 0,
+        reject_rejected: 0,
         chroma_gw: acc_cgw,
         chroma_gh: acc_cgh,
         chroma_cell: acc_ccell,
@@ -2596,6 +2745,9 @@ fn stack_aligned_inner(
         }
     }
     r.purity_clip_applied = acc.clip_applied;
+    r.reject_path = acc.reject_path.clone();
+    r.reject_kept = acc.reject_kept;
+    r.reject_rejected = acc.reject_rejected;
     let p_img = [acc.p_mean_r, acc.p_mean_g, acc.p_mean_b];
     dump_stage_s(store, p_img, w, h, "0_accum");
     // 计时: 累加段墙钟 (含其中解码, 结算时扣) + 流星融合段开始

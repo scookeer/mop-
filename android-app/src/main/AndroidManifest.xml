@@ -8,7 +8,7 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
-    <!-- v3.0.1 保活: 堆栈期间前台服务 + CPU 唤醒锁, 防息屏冻结 -->
+    <!-- v3.0.1 保活: 堆栈/全景拼接期间前台服务 + CPU 唤醒锁, 防息屏冻结 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -31,7 +31,7 @@
             </intent-filter>
         </activity>
 
-        <!-- v3.0.1: 堆栈保活前台服务 (仅常驻进度通知, 计算仍在工作线程) -->
+        <!-- v3.0.1: 任务保活前台服务 (堆栈与全景共用; 仅常驻进度通知, 计算仍在工作线程) -->
         <service
             android:name=".StackService"
             android:exported="false"

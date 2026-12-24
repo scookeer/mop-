@@ -280,6 +280,9 @@ pub(super) fn accumulate_pass_a_drizzle(
     let (p_sum_r, p_sum_g, p_sum_b, p_sum_w, p_sum_sq) =
         (acc.p_sum_r, acc.p_sum_g, acc.p_sum_b, acc.p_sum_w, acc.p_sum_sq);
     let (p_max_r, p_max_g, p_max_b, p_arg) = (acc.p_max_r, acc.p_max_g, acc.p_max_b, acc.p_arg);
+    // v68.60 B-07: 与 1x 路径同口径首样本偏移方差 (K 借 SIGMA 槽)。
+    let shifted = purity && acc.var_shifted && acc.p_sig >= 0;
+    let p_shift = if shifted { acc.p_sig } else { -1 };
     let (cgw, cgh, ccell) = (acc.chroma_gw, acc.chroma_gh, acc.chroma_cell);
     let st_ref: &BandStore = store;
     let n_bands = ((gh + BAND_G - 1) / BAND_G) as usize;
@@ -294,6 +297,7 @@ pub(super) fn accumulate_pass_a_drizzle(
         let mut st_b = vec![0f32; bn];
         let mut st_w = vec![0f32; bn];
         let mut st_sq = if purity { vec![0f32; bn] } else { Vec::new() };
+        let mut k_band: Vec<f32> = if shifted { vec![f32::NAN; bn] } else { Vec::new() };
         for plan in plans.iter() {
             let (sy0, sy1) = band_source_range(cfg, plan, w, h, gy0, gy1);
             let (by0, by1) = expand_min_rows((sy0 - 16).max(0), (sy1 + 16).min(h), h);
@@ -327,6 +331,7 @@ pub(super) fn accumulate_pass_a_drizzle(
                         stage_sample(
                             &mut st_r, &mut st_g, &mut st_b, &mut st_w,
                             if purity { Some(&mut st_sq) } else { None },
+                            if shifted { Some(&mut k_band) } else { None },
                             j, wgt, r, g, b,
                         );
                         if meteor_frame && feather >= 0.5 {
@@ -362,6 +367,14 @@ pub(super) fn accumulate_pass_a_drizzle(
         if purity {
             flush_one(st_ref, p_sum_sq, gw, gy0, rows, &st_sq)?;
         }
+        if shifted {
+            for v in k_band.iter_mut() {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+            }
+            st_ref.write_band_f(p_shift, gy0, &k_band, rows)?;
+        }
         Ok(dec)
     };
     crate::progress::begin(n_bands * plans.len());
@@ -372,9 +385,12 @@ pub(super) fn accumulate_pass_a_drizzle(
     Ok(())
 }
 
-/// drizzle Pass B sigma clip: 逐帧核样本对网格均值/σ 做与 1×
-/// 路径相同的 clip_sample (含 PSF 豁免门, 门在网格均值上算,
+/// drizzle Pass B sigma clip: 逐帧核样本对网格均值/σ 做
+/// clip_sample (含 PSF 豁免门, 门在网格均值上算,
 /// purity_mf_gate 半径已按 grid_scale 缩放)。
+/// v68.60 B-07: drizzle 的 σ 已是偏移方差口径, 但最终拒绝仍为
+/// 单遍 (Winsorized 带内迭代未移植到 drizzle 网格, 默认关的
+/// 实验功能; summary/result 明示 legacy-single-pass-drizzle)。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_sigma_clip_pass_b_drizzle(
     src: &mut dyn LinearSource,
@@ -431,6 +447,8 @@ pub(super) fn apply_sigma_clip_pass_b_drizzle(
     let (cgw, cgh, ccell) = (acc.chroma_gw, acc.chroma_gh, acc.chroma_cell);
     let st_ref: &BandStore = store;
     let n_bands = ((gh + BAND_G - 1) / BAND_G) as usize;
+    let kept_total = std::sync::atomic::AtomicU64::new(0);
+    let rejected_total = std::sync::atomic::AtomicU64::new(0);
     let job = |bi: usize, s: &mut dyn LinearSource| -> LRes<f64> {
         let gy0 = bi as i32 * BAND_G;
         let gy1 = (gy0 + BAND_G).min(gh);
@@ -452,6 +470,7 @@ pub(super) fn apply_sigma_clip_pass_b_drizzle(
             Vec::new()
         };
         let k_base = clip_sigma();
+        let (mut kept, mut rejected) = (0u64, 0u64);
         for plan in plans.iter() {
             let (sy0, sy1) = band_source_range(cfg, plan, w, h, gy0, gy1);
             let t_bf = std::time::Instant::now();
@@ -468,7 +487,7 @@ pub(super) fn apply_sigma_clip_pass_b_drizzle(
                 for_each_sample(
                     cfg, plan, w, h, gw, gy0, gy1, sy0, &s_r, &s_g, &s_b, &s_valid, chroma,
                     |j, wgt, r, g, b, _feather, _rx, _ry| {
-                        clip_sample(
+                        if clip_sample(
                             &m_r, &m_g, &m_b, &sig_b,
                             &mut st_r, &mut st_g, &mut st_b, &mut st_w, &mut st_cnt,
                             j, wgt, r, g, b,
@@ -477,7 +496,11 @@ pub(super) fn apply_sigma_clip_pass_b_drizzle(
                             } else {
                                 k_base + gate_b[j].clamp(0.0, 1.0) * (k_psf - k_base)
                             },
-                        );
+                        ) {
+                            kept += 1;
+                        } else {
+                            rejected += 1;
+                        }
                     },
                 );
                 Ok(())
@@ -497,6 +520,8 @@ pub(super) fn apply_sigma_clip_pass_b_drizzle(
         st_ref.write_band_f(p_mean_r, gy0, &m_r, rows)?;
         st_ref.write_band_f(p_mean_g, gy0, &m_g, rows)?;
         st_ref.write_band_f(p_mean_b, gy0, &m_b, rows)?;
+        kept_total.fetch_add(kept, std::sync::atomic::Ordering::Relaxed);
+        rejected_total.fetch_add(rejected, std::sync::atomic::Ordering::Relaxed);
         Ok(dec)
     };
     crate::progress::begin(n_bands * plans.len());
@@ -508,6 +533,12 @@ pub(super) fn apply_sigma_clip_pass_b_drizzle(
     }
     let sums = sums?;
     acc.decode_secs += sums.iter().cloned().fold(0.0f64, f64::max);
+    acc.reject_kept = kept_total.load(std::sync::atomic::Ordering::Relaxed);
+    acc.reject_rejected = rejected_total.load(std::sync::atomic::Ordering::Relaxed);
+    acc.reject_path = format!(
+        "legacy-single-pass-drizzle(var={})",
+        if acc.var_shifted { "shifted" } else { "legacy" }
+    );
     acc.clip_applied = true;
     Ok(())
 }

@@ -101,6 +101,24 @@ class PhotographyWorkflowPolicyTest {
         assertFalse(landscape.darkSubtract)
     }
 
+    @Test fun clipChromaGuardSwitchIsTruthful() {
+        // v70 第④期幽灵键给开关: 默认开与此前恒开一致 (对齐模式)
+        val landscape = PhotographyWorkflowPolicy.resolve(
+            StarStackParameterState(mode = PhotographyMode.LANDSCAPE.workflowId))
+        assertTrue(landscape.clipChromaGuard)
+        // 用户关掉后有效值真关 (NativeEngine 下发 clip_chroma_guard=0)
+        val off = PhotographyWorkflowPolicy.resolve(StarStackParameterState(
+            mode = PhotographyMode.LANDSCAPE.workflowId,
+            options = StarStackParameterState.defaultOptions + ("clip_chroma_guard" to false)))
+        assertFalse(off.clipChromaGuard)
+        // 星轨 Policy 强制关 (与给开关前下发 =0 一致), 开关不在星轨显示
+        val trails = PhotographyWorkflowPolicy.resolve(
+            StarStackParameterState(mode = PhotographyMode.TRAILS.workflowId))
+        assertFalse(trails.clipChromaGuard)
+        assertTrue(StarStackParameterState.booleanKeys.contains("clip_chroma_guard"))
+        assertEquals(true, StarStackParameterState.defaultOptions["clip_chroma_guard"])
+    }
+
     @Test fun drizzleDefaultsOffAndOnlySkyModeScales() {
         val sky = PhotographyWorkflowPolicy.resolve(
             StarStackParameterState(mode = PhotographyMode.SKY.workflowId))

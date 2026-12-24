@@ -3057,8 +3057,246 @@ fn bilinear_renorm_sub_f(
     }
 }
 
+
 // ======================================================================
-// Catmull-Rom 双三次重采样 (opt-in: LinOptions::interp_cubic)
+// 重采样核三态 (审计 Phase2/3 第3项标定): bilinear / cubic / lanczos3
+// ----------------------------------------------------------------------
+// 图像本体 warp 的采样核; 门控/有效性等标志平面恒用双线性 (核的负瓣
+// 会把 0/1 平面打出过冲, 语义不对)。抗振铃策略: cubic 钳在中心 2x2
+// 邻域 [min,max] 内 (Siril clamping 思路,
+// 现行基线不动); lanczos3 用非对称钳制 [min, max+0.25*(max-min)] —
+// 合成 PSF 标定 (synth_psf.py) 显示严格钳制下两核峰值/FWHM 几乎
+// 逐值相同 (峰值被中心邻域样本封顶, Lanczos 优势被钳掉), 非对称
+// 钳制保留下冲封底 (无黑月牙) 的同时按局部动态范围放行峰值恢复,
+// 平坦饱和区 max=min 时自动零过冲。边界抽头坐标钳到有效
+// 范围 (复制边缘), 与 feather 权重配合影响可忽略。
+// ======================================================================
+
+/// 图像本体 warp 的重采样核。默认 Bilinear 与既有基线逐字节一致;
+/// 深空档默认 Cubic 由 job 层策略决定 (见 job::lin_options)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResampleKernel {
+    #[default]
+    Bilinear,
+    /// Catmull-Rom 双三次 (4x4 抽头)。
+    Cubic,
+    /// Lanczos-3 (6x6 抽头, a=3 窗 sinc), 中心 2x2 非对称抗振铃钳制。
+    Lanczos3,
+}
+
+impl ResampleKernel {
+    /// 稳定机器名 (spec/env/summary/result 共用, 不随文案改动)。
+    pub fn name(self) -> &'static str {
+        match self {
+            ResampleKernel::Bilinear => "bilinear",
+            ResampleKernel::Cubic => "cubic",
+            ResampleKernel::Lanczos3 => "lanczos3",
+        }
+    }
+
+    /// 解析 spec/env 值; 接受别名 lanczos/lanczos-3/catmull-rom/linear。
+    /// 无法识别返回 None, 调用方必须明示回退, 不得静默当默认。
+    pub fn parse(s: &str) -> Option<ResampleKernel> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bilinear" | "linear" | "0" => Some(ResampleKernel::Bilinear),
+            "cubic" | "catmull-rom" | "catmull_rom" | "bicubic" | "1" => {
+                Some(ResampleKernel::Cubic)
+            }
+            "lanczos3" | "lanczos-3" | "lanczos" | "2" => Some(ResampleKernel::Lanczos3),
+            _ => None,
+        }
+    }
+}
+
+/// Lanczos-3 六抽头权重: 抽头位于 ix-2..=ix+3, t in [0,1) 为小数偏移。
+/// w(d)=sinc(d)*sinc(d/3), |d|<3; 归一化使权重和恒为 1 (常数图精确)。
+#[inline]
+fn lanczos3_w(t: f64) -> [f64; 6] {
+    // 三角恒等式降本: sin(pi*(t+2-k)) = (-1)^k sin(pi*t);
+    // sin(pi*(t+2-k)/3) = sin(A-k*pi/3), A=pi*(t+2)/3, 用和角公式
+    // + 预置 cos/sin(k*pi/3)。每轴只算 1 次 sin + 1 次 sin_cos,
+    // 而非 12 次 sin (微基准: 逐抽头 sin 版慢 cubic 约 6 倍)。
+    const COS_K: [f64; 6] = [1.0, 0.5, -0.5, -1.0, -0.5, 0.5];
+    const SIN_K: [f64; 6] = [
+        0.0,
+        0.8660254037844386,
+        0.8660254037844386,
+        0.0,
+        -0.8660254037844386,
+        -0.8660254037844386,
+    ];
+    let pi = std::f64::consts::PI;
+    let s1 = (pi * t).sin();
+    let (sin_a, cos_a) = (pi * (t + 2.0) / 3.0).sin_cos();
+    let mut w = [0f64; 6];
+    let mut sum = 0f64;
+    for k in 0..6 {
+        // 采样点到抽头 k 的距离: sx-(ix-2+k) = t+2-k
+        let d = t + 2.0 - k as f64;
+        let v = if d.abs() < 1e-12 {
+            1.0
+        } else if d.abs() >= 3.0 {
+            0.0
+        } else {
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let sinc1 = sign * s1 / (pi * d);
+            let sinc2 = (sin_a * COS_K[k] - cos_a * SIN_K[k]) / (pi * d / 3.0);
+            sinc1 * sinc2
+        };
+        w[k] = v;
+        sum += v;
+    }
+    if sum.abs() > 1e-12 {
+        for v in w.iter_mut() {
+            *v /= sum;
+        }
+    }
+    w
+}
+
+/// Lanczos 非对称钳制的过冲放行比例 (合成标定 0.25; env
+/// SF_LANCZOS_OVER 可覆盖做 A/B, 0 = 与 cubic 严格钳制同口径)。
+fn lanczos_over() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("SF_LANCZOS_OVER")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(0.25)
+    })
+}
+
+/// 对单个平面做 6x6 Lanczos-3 采样 (中心 2x2 非对称抗振铃钳位:
+/// 下限 = 邻域 min 封底防黑月牙, 上限 = max + over*(max-min)。
+/// `src` 只含全图行 [src_y0, src_y0 + src_rows)。
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn lanczos3_plane_sub(
+    src: &[f32],
+    src_y0: i32,
+    src_rows: i32,
+    w: i32,
+    h: i32,
+    ix: i32,
+    iy: i32,
+    wxs: &[f64; 6],
+    wys: &[f64; 6],
+) -> f64 {
+    let mut acc = 0f64;
+    let mut lo = f64::MAX;
+    let mut hi = f64::MIN;
+    for k in 0..6i32 {
+        let yy = (iy - 2 + k).clamp(0, h - 1);
+        let ly = (yy - src_y0).clamp(0, src_rows - 1);
+        let row = (ly * w) as usize;
+        let mut racc = 0f64;
+        for i in 0..6i32 {
+            let xx = (ix - 2 + i).clamp(0, w - 1);
+            let v = src[row + xx as usize] as f64;
+            racc += v * wxs[i as usize];
+            // 中心 2x2 = 抽头下标 2,3 (ix, ix+1)
+            if (k == 2 || k == 3) && (i == 2 || i == 3) {
+                if v < lo {
+                    lo = v;
+                }
+                if v > hi {
+                    hi = v;
+                }
+            }
+        }
+        acc += racc * wys[k as usize];
+    }
+    if !(lo <= hi) || acc.is_nan() {
+        return acc;
+    }
+    acc.clamp(lo, hi + lanczos_over() * (hi - lo))
+}
+
+/// 子矩形源 warp 的 Lanczos-3 版本: 接口/feather/布局与双线性版一致。
+#[allow(clippy::too_many_arguments)]
+pub fn warp_band_sub_f_lanczos3(
+    src_r: &[f32],
+    src_g: Option<&[f32]>,
+    src_b: Option<&[f32]>,
+    src_y0: i32,
+    w: i32,
+    h: i32,
+    t: &Transform,
+    feather_px: f32,
+    y0: i32,
+    y1: i32,
+) -> WarpResultF {
+    let bh = y1 - y0;
+    let mut r = WarpResultF {
+        r: vec![0f32; (bh * w) as usize],
+        g: src_g.map(|_| vec![0f32; (bh * w) as usize]),
+        b: src_b.map(|_| vec![0f32; (bh * w) as usize]),
+        weight: vec![0f32; (bh * w) as usize],
+        y0,
+    };
+    let src_rows = (src_r.len() as i32) / w;
+    if src_rows <= 0 || h <= 0 {
+        return r;
+    }
+    for y in y0..y1 {
+        let base = ((y - y0) * w) as usize;
+        for x in 0..w {
+            let s = t.map(x as f64, y as f64);
+            let (sx, sy) = (s.0, s.1);
+            let d = sx.min(sy).min((w - 1) as f64 - sx).min((h - 1) as f64 - sy);
+            if d < -1.0 {
+                continue;
+            }
+            let j = base + x as usize;
+            r.weight[j] = (d / (feather_px as f64)).clamp(0.0, 1.0) as f32;
+            let ix = sx.floor() as i32;
+            let iy = sy.floor() as i32;
+            let wxs = lanczos3_w(sx - (ix as f64));
+            let wys = lanczos3_w(sy - (iy as f64));
+            r.r[j] = lanczos3_plane_sub(src_r, src_y0, src_rows, w, h, ix, iy, &wxs, &wys) as f32;
+            if let (Some(sg), Some(og)) = (src_g, r.g.as_mut()) {
+                og[j] = lanczos3_plane_sub(sg, src_y0, src_rows, w, h, ix, iy, &wxs, &wys) as f32;
+            }
+            if let (Some(sb), Some(ob)) = (src_b, r.b.as_mut()) {
+                ob[j] = lanczos3_plane_sub(sb, src_y0, src_rows, w, h, ix, iy, &wxs, &wys) as f32;
+            }
+        }
+    }
+    r
+}
+
+/// 按核分发子矩形源 warp (图像本体专用; 标志平面请直调双线性版)。
+#[allow(clippy::too_many_arguments)]
+pub fn warp_band_sub_f_kernel(
+    kernel: ResampleKernel,
+    src_r: &[f32],
+    src_g: Option<&[f32]>,
+    src_b: Option<&[f32]>,
+    src_y0: i32,
+    w: i32,
+    h: i32,
+    t: &Transform,
+    feather_px: f32,
+    y0: i32,
+    y1: i32,
+) -> WarpResultF {
+    match kernel {
+        ResampleKernel::Bilinear => {
+            warp_band_sub_f(src_r, src_g, src_b, src_y0, w, h, t, feather_px, y0, y1)
+        }
+        ResampleKernel::Cubic => {
+            warp_band_sub_f_cubic(src_r, src_g, src_b, src_y0, w, h, t, feather_px, y0, y1)
+        }
+        ResampleKernel::Lanczos3 => {
+            warp_band_sub_f_lanczos3(src_r, src_g, src_b, src_y0, w, h, t, feather_px, y0, y1)
+        }
+    }
+}
+
+// ======================================================================
+// Catmull-Rom 双三次重采样 (LinOptions::interp_kernel=Cubic)
 // ----------------------------------------------------------------------
 // 动机: 双线性对每个采样点只用 2x2 邻域, 等价于一次低通, 多帧在随机亚
 // 像素相位下叠加后星点 FWHM 明显展宽 (Siril/PixInsight/DSS 默认均为
@@ -3225,6 +3463,106 @@ mod cubic_tests {
         // 边角处不得越界 panic
         let _ = cubic_plane_sub(&img, 0, h, w, h, -3, -3, &wx, &wy);
         let _ = cubic_plane_sub(&img, 0, h, w, h, w + 2, h + 2, &wx, &wy);
+    }
+
+    #[test]
+    fn lanczos3_weights_sum_to_one_interpolate_and_have_negative_lobes() {
+        for k in 0..=20 {
+            let t = (k as f64) / 20.0;
+            let w = lanczos3_w(t);
+            assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-12, "t={t}");
+        }
+        // t=0: 抽头下标 2 (ix 本身) 权重 1, 其余 0 (插值性)
+        let w0 = lanczos3_w(0.0);
+        assert!((w0[2] - 1.0).abs() < 1e-12);
+        assert!(w0.iter().enumerate().all(|(i, v)| i == 2 || v.abs() < 1e-12));
+        // 半像素: 必须有负瓣 (否则就不是 Lanczos, 锐度无从谈起)
+        let wh = lanczos3_w(0.5);
+        assert!(wh.iter().any(|v| *v < -0.01), "{wh:?}");
+        // 中心两抽头权重高于 cubic 同位置 (更保像素尺度)
+        let ch = catmull_rom_w(0.5);
+        assert!(wh[2] > ch[1] && wh[3] > ch[2]);
+    }
+
+    #[test]
+    fn lanczos3_constant_exact_and_antiringing_clamp() {
+        let (w, h) = (16, 16);
+        let img = vec![0.37f32; (w * h) as usize];
+        let wx = lanczos3_w(0.31);
+        let wy = lanczos3_w(0.77);
+        let v = lanczos3_plane_sub(&img, 0, h, w, h, 7, 8, &wx, &wy);
+        assert!((v - 0.37).abs() < 1e-6, "{v}");
+        // 单亮点: 旁瓣位置不得为负 (黑月牙), 过冲不超 hi+0.25*(hi-lo)
+        let mut img = vec![0f32; (w * h) as usize];
+        img[(8 * w + 8) as usize] = 100.0;
+        for (ix, iy, tx, ty) in [(8, 8, 0.5, 0.0), (7, 8, 0.5, 0.5), (9, 8, 0.25, 0.0), (6, 6, 0.5, 0.5)] {
+            let v = lanczos3_plane_sub(&img, 0, h, w, h, ix, iy, &lanczos3_w(tx), &lanczos3_w(ty));
+            assert!(v >= 0.0 && v <= 125.0, "({ix},{iy}) -> {v}");
+        }
+        // 阶跃边: 全程不出 [0,1] (无振铃过冲/下冲)
+        let mut img = vec![0f32; (w * h) as usize];
+        for y in 0..h {
+            for x in 8..w {
+                img[(y * w + x) as usize] = 1.0;
+            }
+        }
+        for ix in 4..12 {
+            for k in 0..10 {
+                let t = k as f64 / 10.0;
+                let v = lanczos3_plane_sub(&img, 0, h, w, h, ix, 8, &lanczos3_w(t), &lanczos3_w(0.0));
+                assert!((0.0..=1.0).contains(&v), "ix={ix} t={t} v={v}");
+            }
+        }
+        // 边角不 panic
+        let _ = lanczos3_plane_sub(&img, 0, h, w, h, -3, -3, &wx, &wy);
+        let _ = lanczos3_plane_sub(&img, 0, h, w, h, w + 2, h + 2, &wx, &wy);
+    }
+
+    #[test]
+    fn resample_kernel_parse_and_name_roundtrip() {
+        for k in [ResampleKernel::Bilinear, ResampleKernel::Cubic, ResampleKernel::Lanczos3] {
+            assert_eq!(ResampleKernel::parse(k.name()), Some(k));
+        }
+        assert_eq!(ResampleKernel::parse(" Lanczos-3 "), Some(ResampleKernel::Lanczos3));
+        assert_eq!(ResampleKernel::parse("bicubic"), Some(ResampleKernel::Cubic));
+        assert_eq!(ResampleKernel::parse("sinc"), None);
+        assert_eq!(ResampleKernel::default(), ResampleKernel::Bilinear);
+    }
+
+
+    /// 核耗时微基准 (手动跑: cargo test --release warp_kernel_timing -- --ignored --nocapture)
+    #[test]
+    #[ignore]
+    fn warp_kernel_timing() {
+        let (w, h) = (4000, 3000);
+        let img: Vec<f32> = (0..(w * h) as usize)
+            .map(|i| ((i >> 8) % 251) as f32 / 255.0)
+            .collect();
+        let tf = Transform::from_affine([[1.0, 0.0, 0.37], [0.0, 1.0, 0.61]]);
+        for k in [ResampleKernel::Bilinear, ResampleKernel::Cubic, ResampleKernel::Lanczos3] {
+            let mut best = f64::MAX;
+            let mut acc = 0f64;
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                let r = warp_band_sub_f_kernel(k, &img, Some(&img), Some(&img), 0, w, h, &tf, 64.0, 0, h);
+                best = best.min(t0.elapsed().as_secs_f64());
+                acc += r.r[(w * h / 2) as usize] as f64;
+            }
+            println!("kernel={} warp_4000x3000x3ch_best={:.3}s acc={:.4}", k.name(), best, acc);
+        }
+    }
+
+    #[test]
+    fn warp_kernel_identity_transform_is_exact_for_all_kernels() {
+        let (w, h) = (12, 10);
+        let img: Vec<f32> = (0..w * h).map(|i| (i as f32) * 0.01).collect();
+        let tf = Transform::from_affine([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        for k in [ResampleKernel::Bilinear, ResampleKernel::Cubic, ResampleKernel::Lanczos3] {
+            let r = warp_band_sub_f_kernel(k, &img, None, None, 0, w, h, &tf, 64.0, 0, h);
+            for (a, b) in r.r.iter().zip(img.iter()) {
+                assert!((a - b).abs() < 1e-6, "{k:?} {a} vs {b}");
+            }
+        }
     }
 }
 
