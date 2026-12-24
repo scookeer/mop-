@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- v67.4.5: 深色、无系统 ActionBar（界面自带顶栏），状态栏/导航栏与深空蓝底色一致。 -->
+    <style name="StarTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF070B16</item>
+        <item name="android:statusBarColor">#FF070B16</item>
+        <item name="android:navigationBarColor">#FF070B16</item>
+    </style>
+</resources>
