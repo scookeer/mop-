@@ -1,0 +1,86 @@
+# 上传 starfield-v*-source.zip 后自动解压更新源码树，并触发构建。
+# 防循环：本 workflow 只在 zip 变更时触发；它提交的源码变更不含 zip，不会再次触发自己。
+# 构建 workflow 对 zip/README 变更 paths-ignore，不会用旧源码树抢先构建；
+# 本 workflow 提交源码后显式 workflow_dispatch 触发构建（GITHUB_TOKEN 的 push 本身不触发其他 workflow）。
+# 冲突处理：解压内容不覆盖 .github/、README.md、LICENSE* 等根文件；zip 内同名文件以 zip 为准。
+name: Import source zip
+
+on:
+  push:
+    branches: [ main, master ]
+    paths: [ '**.zip' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: import-source
+  cancel-in-progress: false
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unpack latest source zip into tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip=$(ls starfield-v*-source.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$zip" ]; then
+            echo "No starfield-v*-source.zip found, nothing to import."
+            exit 0
+          fi
+          echo "Importing $zip"
+          rm -rf /tmp/import && mkdir -p /tmp/import
+          unzip -q "$zip" -d /tmp/import
+          root=/tmp/import
+          # zip 内若只有一个顶层目录，进入它
+          entries=$(find /tmp/import -mindepth 1 -maxdepth 1 | wc -l)
+          if [ "$entries" -eq 1 ] && [ -d "$(find /tmp/import -mindepth 1 -maxdepth 1)" ]; then
+            root=$(find /tmp/import -mindepth 1 -maxdepth 1)
+          fi
+          # 逐顶层条目同步（目录内删除已不存在的旧文件），跳过受保护根文件
+          for entry in "$root"/* "$root"/.[!.]*; do
+            [ -e "$entry" ] || continue
+            name=$(basename "$entry")
+            case "$name" in
+              .github|README.md|LICENSE|LICENSE.*|*.zip) echo "skip protected: $name"; continue ;;
+            esac
+            if [ -d "$entry" ]; then
+              rsync -a --delete "$entry/" "./$name/"
+            else
+              cp -f "$entry" "./$name"
+            fi
+          done
+          echo "ZIP_NAME=$zip" >> "$GITHUB_ENV"
+
+      - name: Commit source tree update
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- ':!*.zip'
+          if git diff --cached --quiet; then
+            echo "Source tree already up to date."
+            echo "CHANGED=0" >> "$GITHUB_ENV"
+          else
+            git commit -m "Import source tree from ${ZIP_NAME:-zip}"
+            git push
+            echo "CHANGED=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Trigger build
+        if: env.CHANGED == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: gh workflow run build-starstack-apk.yml --ref "${{ github.ref_name }}"
