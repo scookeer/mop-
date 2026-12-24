@@ -1,0 +1,29 @@
+# 引擎主机测试 (不需要 Android SDK)。与现有 APK 构建工作流互不影响。
+# 要点: 用 debug 模式跑测试 —— debug 才开启整数溢出检查, 能抓到 release 下被回绕掩盖的 bug
+# (例如 v67.2.1 的 half.rs 下溢)。
+name: engine-tests
+on:
+  schedule:
+    - cron: '17 19 * * *'  # 每晚 UTC 19:17 (北京时间次日 03:17) debug 溢出检查
+  workflow_dispatch:
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: cargo test (debug, 含溢出检查)
+        run: cargo test --locked --no-fail-fast
+      - name: 开发工具特性仍可构建
+        run: cargo build --locked --features devtools
+      - name: clippy (仅报告, 不阻塞)
+        run: cargo clippy --locked --lib -- -W clippy::all
+        continue-on-error: true
