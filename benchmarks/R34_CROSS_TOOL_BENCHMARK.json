@@ -1,0 +1,103 @@
+{
+  "deep_sky": {
+    "single_frame_bg_sigma": 0.00944,
+    "methods": {
+      "mean": {
+        "bg_sigma": 0.00334,
+        "snr_gain_vs_single": 2.83,
+        "satellite_residual_mae": 0.04663,
+        "hot_pixel_residual_mae": 0.05761,
+        "rmse_vs_ground_truth": 0.00969
+      },
+      "median": {
+        "bg_sigma": 0.00374,
+        "snr_gain_vs_single": 2.53,
+        "satellite_residual_mae": 0.00421,
+        "hot_pixel_residual_mae": 0.00269,
+        "rmse_vs_ground_truth": 0.00482
+      },
+      "starstack_v67_mean_lum_clip": {
+        "bg_sigma": 0.00323,
+        "snr_gain_vs_single": 2.92,
+        "satellite_residual_mae": 0.00374,
+        "hot_pixel_residual_mae": 0.00443,
+        "rmse_vs_ground_truth": 0.00415
+      },
+      "pixinsight_siril_winsorized": {
+        "bg_sigma": 0.00334,
+        "snr_gain_vs_single": 2.82,
+        "satellite_residual_mae": 0.00345,
+        "hot_pixel_residual_mae": 0.00443,
+        "rmse_vs_ground_truth": 0.00432
+      },
+      "percentile_clip": {
+        "bg_sigma": 0.00411,
+        "snr_gain_vs_single": 2.3,
+        "satellite_residual_mae": 0.00446,
+        "hot_pixel_residual_mae": 0.00392,
+        "rmse_vs_ground_truth": 0.00538
+      },
+      "winsorized_jpg_input": {
+        "bg_sigma": 0.00363,
+        "snr_gain_vs_single": 2.6,
+        "satellite_residual_mae": 0.00358,
+        "hot_pixel_residual_mae": 0.00377,
+        "rmse_vs_ground_truth": 0.00422
+      }
+    }
+  },
+  "nightscape": {
+    "methods": {
+      "naive_sky_aligned_no_mask": {
+        "sky_rmse": 0.01128,
+        "foreground_rmse": 0.01384,
+        "foreground_sharpness_ratio": 0.643
+      },
+      "sequator_starfans_freeze_ground": {
+        "sky_rmse": 0.01205,
+        "foreground_rmse": 0.00584,
+        "foreground_sharpness_ratio": 1.273
+      },
+      "freeze_ground_jpg_input": {
+        "sky_rmse": 0.01257,
+        "foreground_rmse": 0.00585,
+        "foreground_sharpness_ratio": 1.306
+      }
+    }
+  },
+  "meteor": {
+    "methods": {
+      "winsorized_reject_mode": {
+        "bg_sigma": 0.00333,
+        "meteor_flux_retention": 0.004,
+        "rmse_vs_clean_sky": 0.00486
+      },
+      "pure_max_naive": {
+        "bg_sigma": 0.00556,
+        "meteor_flux_retention": 0.997,
+        "rmse_vs_clean_sky": 0.09299
+      },
+      "starfans_meteor_composite": {
+        "bg_sigma": 0.00335,
+        "meteor_flux_retention": 0.997,
+        "rmse_vs_clean_sky": 0.09026
+      }
+    }
+  },
+  "star_trails": {
+    "methods": {
+      "starstack_v67_pure_max": {
+        "trail_continuity_coverage": 0.9859,
+        "rmse_vs_gapless_gt": 0.0154
+      },
+      "r34_gap_fill_trails": {
+        "trail_continuity_coverage": 0.9934,
+        "rmse_vs_gapless_gt": 0.032
+      },
+      "r34_comet_fade_trails": {
+        "trail_continuity_coverage": 0.5024,
+        "rmse_vs_gapless_gt": 0.0992
+      }
+    }
+  }
+}
