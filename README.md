@@ -7,7 +7,7 @@ It aligns frames on the stars, averages them to suppress noise, and keeps the
 foreground frozen instead of smeared by the sky's motion — the workflow
 landscape astrophotographers know from desktop tools, done entirely on-device.
 
-当前版本：v68.35.0（versionCode 444，crate 6.11.38）
+当前版本：v68.35.1（versionCode 445，crate 6.11.39）
 
 ## 为什么做这个
 
@@ -63,7 +63,7 @@ landscape astrophotographers know from desktop tools, done entirely on-device.
 
 另有假星门控：村庄灯火、近黑噪声被误检为星点时，不会把地平线拖进地面。
 
-## v68.28 → v68.35 升级点
+## v68.28 → v68.35.1 升级点
 
 这一段的主线是与桌面工具的成片对照：每版修复都用四方同图
 （单张 / Siril 1.4.3 / Sequator 1.6.2 / 本软件）100% 放大同裁切实跑验收，
@@ -103,6 +103,14 @@ landscape astrophotographers know from desktop tools, done entirely on-device.
   - **横竖混组自动旋转**：混组与未混组成片逐字节相同（主机实测）。
   - **界面收敛**：移除未接通的窄带入口，主界面回六模式（SHO/HOO 引擎
     代码保留、无入口）；诊断/摘要加应用与引擎版本戳，失败不再静默。
+- **v68.35.1**（地景小版，真机闭环）：修复小占比近黑剪影地景被误判为
+  纯天空——地景只占画面左下约三成宽时，星点到底判据仍会判 all_sky，
+  且 AI 已压出的地面蒙版被门控跳过，山脊被星点对齐吃掉。修复为连贯
+  地面段否决 all_sky、蒙版地面占比兜底合成并在摘要明示；地面合成
+  单列计时。地景涂抹五滑杆加一行说明、标签提亮，手动优先权重 0%
+  （涂了不生效）时红色警告，不再静默。同一组 66 张 DNG 无涂抹真机
+  复跑：已检测到地平线、地面冻结，66 张全对齐，总计 311.2 秒
+  （地面合成 85.6 秒）。
 
 ## 处理细节
 
@@ -137,10 +145,10 @@ landscape astrophotographers know from desktop tools, done entirely on-device.
 - 已在小米 17 真机验证：佳能 EOS 60D 40 张 CR2 纯天空 valid 40/40、
   残差中位 0.49px；尼康 10 张 NEF 地景 valid 9/10、残差中位 0.65px，
   逐帧结果与主机基线对上。
-- v68.35.0 已由 GitHub Actions 编包成功；本版真机闭环
-  （六模式入口、SPCC 解包与开关差、drizzle 真机内存、AI 加载、
-  横竖混组实拍）仍待真机确认，主机四方实跑与回归已通过：
-  地景三组与 v68.34 逐字节相同，cargo 两档 305+11 全过。
+- v68.35.1 已由 GitHub Actions 编包成功，小占比地景自动冻结已在
+  小米 17 真机闭环（见上）。其余真机项（六模式/彗星完整链、SPCC
+  解包与开关差、drizzle 真机内存、HDR 真实包围、AI 加载、校准帧
+  整链）仍待逐项确认，不宣称已验。
 - 已知差距：M42 星云纹理约为 Siril 的 71%；NGC 7000 颗粒超 Siril 约 6%；
   drizzle 细节净增益未证明（默认关）；SPCC 星色位移约为增益的 1/5；
   HDR 无真实包围序列验证，CR3 EXIF 未解析（回退星通量并标注）。
@@ -149,8 +157,8 @@ landscape astrophotographers know from desktop tools, done entirely on-device.
 
 ## 路线图
 
-1. 真机闭环：v68.35 编包跑地景/深空对照，确认 AI 加载、SPCC 与成片观感。
-2. 源码审计 Phase 2/3 结构项（检测、校准、重采样等）。
+1. 真机闭环余项：SPCC 开关差、drizzle 内存、HDR 真实包围、校准帧整链、AI 加载。
+2. 源码审计 Phase 2/3 五项（检测、校准、重采样、方差、posts 拆分）副本验证已完成，全量验证后逐项合并。
 3. 深空纹理继续向 Siril 靠拢（M42 后期链路）；覆盖补齐 X-Trans。
 
 ## 致谢与署名
