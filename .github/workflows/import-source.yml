@@ -52,7 +52,7 @@ jobs:
             [ -e "$entry" ] || continue
             name=$(basename "$entry")
             case "$name" in
-              .github|README.md|LICENSE|LICENSE.*|*.zip) echo "skip protected: $name"; continue ;;
+              .github|.gitignore|README.md|LICENSE|LICENSE.*|*.zip) echo "skip protected: $name"; continue ;;
             esac
             if [ -d "$entry" ]; then
               rsync -a --delete "$entry/" "./$name/"
