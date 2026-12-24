@@ -1,0 +1,133 @@
+#include <jni.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "ncnn/net.h"
+
+namespace {
+std::mutex g_net_mu;
+ncnn::Net g_skynet;
+bool g_loaded = false;
+std::string g_loaded_param;
+std::string g_loaded_bin;
+
+bool ensure_loaded(const std::string& param_path, const std::string& bin_path, bool use_vulkan) {
+    if (g_loaded && g_loaded_param == param_path && g_loaded_bin == bin_path) {
+        return true;
+    }
+    g_skynet.clear();
+    g_skynet.opt.use_vulkan_compute = use_vulkan;
+    g_skynet.opt.use_fp16_storage = true;
+    g_skynet.opt.use_fp16_arithmetic = true;
+    if (g_skynet.load_param(param_path.c_str()) != 0) {
+        g_loaded = false;
+        return false;
+    }
+    if (g_skynet.load_model(bin_path.c_str()) != 0) {
+        g_loaded = false;
+        return false;
+    }
+    g_loaded_param = param_path;
+    g_loaded_bin = bin_path;
+    g_loaded = true;
+    return true;
+}
+} // namespace
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_muse_starfieldstacker_NcnnSkySemanticSegmenter_nativeSegmentSky(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring j_param_path,
+    jstring j_bin_path,
+    jintArray j_argb,
+    jint src_w,
+    jint src_h,
+    jboolean j_use_vulkan
+) {
+    if (!j_param_path || !j_bin_path || !j_argb || src_w <= 0 || src_h <= 0) {
+        return nullptr;
+    }
+    const jsize expected_len = src_w * src_h;
+    if (env->GetArrayLength(j_argb) != expected_len) {
+        return nullptr;
+    }
+
+    const char* c_param = env->GetStringUTFChars(j_param_path, nullptr);
+    const char* c_bin = env->GetStringUTFChars(j_bin_path, nullptr);
+    std::string param_path = c_param ? c_param : "";
+    std::string bin_path = c_bin ? c_bin : "";
+    if (c_param) env->ReleaseStringUTFChars(j_param_path, c_param);
+    if (c_bin) env->ReleaseStringUTFChars(j_bin_path, c_bin);
+
+    std::lock_guard<std::mutex> lock(g_net_mu);
+    if (!ensure_loaded(param_path, bin_path, j_use_vulkan == JNI_TRUE)) {
+        // Fallback to CPU if Vulkan initialization failed on a device driver
+        if (j_use_vulkan == JNI_TRUE && !ensure_loaded(param_path, bin_path, false)) {
+            return nullptr;
+        }
+        if (j_use_vulkan != JNI_TRUE) {
+            return nullptr;
+        }
+    }
+
+    // Convert Android ARGB_8888 (0xAARRGGBB) -> packed RGB888 buffer
+    jint* argb = env->GetIntArrayElements(j_argb, nullptr);
+    if (!argb) {
+        return nullptr;
+    }
+    std::vector<unsigned char> rgb(static_cast<size_t>(expected_len) * 3);
+    for (jsize i = 0; i < expected_len; ++i) {
+        const unsigned int p = static_cast<unsigned int>(argb[i]);
+        rgb[i * 3 + 0] = static_cast<unsigned char>((p >> 16) & 0xFF);
+        rgb[i * 3 + 1] = static_cast<unsigned char>((p >> 8) & 0xFF);
+        rgb[i * 3 + 2] = static_cast<unsigned char>(p & 0xFF);
+    }
+    env->ReleaseIntArrayElements(j_argb, argb, JNI_ABORT);
+
+    // Exact preprocessing from skyseg-ncnn.cpp.in: 384x384 RGB, ImageNet mean/norm
+    ncnn::Mat in = ncnn::Mat::from_pixels_resize(
+        rgb.data(),
+        ncnn::Mat::PIXEL_RGB,
+        static_cast<int>(src_w),
+        static_cast<int>(src_h),
+        384,
+        384
+    );
+    const float mean_vals[3] = {0.485f * 255.f, 0.456f * 255.f, 0.406f * 255.f};
+    const float norm_vals[3] = {1.f / 0.229f / 255.f, 1.f / 0.224f / 255.f, 1.f / 0.225f / 255.f};
+    in.substract_mean_normalize(mean_vals, norm_vals);
+
+    ncnn::Extractor ex = g_skynet.create_extractor();
+    ex.set_light_mode(true);
+    ex.set_num_threads(4);
+    if (ex.input("input.1", in) != 0) {
+        return nullptr;
+    }
+    ncnn::Mat out;
+    if (ex.extract("1959", out) != 0 || out.w <= 0 || out.h <= 0) {
+        return nullptr;
+    }
+
+    const int out_n = out.w * out.h;
+    std::vector<jfloat> probs(static_cast<size_t>(out_n));
+    const float* src_ptr = static_cast<const float*>(out.data);
+    for (int i = 0; i < out_n; ++i) {
+        const float v = src_ptr[i];
+        probs[i] = std::isfinite(v) ? std::max(0.0f, std::min(1.0f, v)) : 0.5f;
+    }
+
+    // Encode [out_w, out_h, p0, p1, ...] so Kotlin knows the exact model output dimensions.
+    jfloatArray result = env->NewFloatArray(out_n + 2);
+    if (!result) {
+        return nullptr;
+    }
+    jfloat header[2] = {static_cast<jfloat>(out.w), static_cast<jfloat>(out.h)};
+    env->SetFloatArrayRegion(result, 0, 2, header);
+    env->SetFloatArrayRegion(result, 2, out_n, probs.data());
+    return result;
+}

@@ -1,0 +1,3723 @@
+//! 任务协议层: Java 壳 (或 CLI) 写 spec 文件 (key=value), Rust 执行后
+//! 写 result 文件 (key=value)。JNI 边界只传这两个文件路径 + 进度回调,
+//! 不跨界传像素数组 (蒙版预览的小图走临时文件)。
+
+use crate::detector::{detect, DEFAULT_THRESHOLD_COEFF};
+use crate::dng;
+use crate::calib;
+use crate::linear::{self, ArgbLinSource, DngSource, F16Source, LinOptions, LinearSource, MixedSource, FrameKind};
+use crate::linear::{majority_dims, rotation_correction_deg};
+use crate::pano;
+use crate::skymask::{self, Model};
+use crate::writers;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+pub type JobProg<'a> = &'a mut (dyn FnMut(i32, i32, &str) + 'a);
+
+/// 引擎 crate 版本（单一来源: rust/Cargo.toml [package] version）。
+/// 每个 job 的 result 都带 engine_crate_version 键自报，壳侧 diag/summary
+/// 版本头以此为实际值，与 BuildConfig 构建预期对账（防 .so 未随源码重编）。
+pub const ENGINE_CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// ---------- base64 (标准字母表, 仅编码; 解码供 spec 内的名字) ----------
+
+const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+pub fn b64_decode(s: &str) -> Vec<u8> {
+    let mut vals = Vec::new();
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        let n = ((chunk[0] as u32) << 18)
+            | ((chunk[1] as u32) << 12)
+            | ((*chunk.get(2).unwrap_or(&0) as u32) << 6)
+            | (*chunk.get(3).unwrap_or(&0) as u32);
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    out
+}
+
+// ---------- spec / result ----------
+
+pub struct Spec {
+    pub kv: HashMap<String, String>,
+    pub frames: Vec<(String, String)>, // (kind, path)
+    /// 窄带分组帧 (job=sho): (group s/h/o/c, kind, path),
+    /// spec 行 frame_s=fits:<path> 等。既有任务恒为空。
+    pub group_frames: Vec<(String, String, String)>,
+}
+
+impl Spec {
+    pub fn get(&self, k: &str) -> Option<&str> {
+        self.kv.get(k).map(|s| s.as_str())
+    }
+    pub fn get_i32(&self, k: &str, def: i32) -> i32 {
+        self.get(k).and_then(|v| v.parse().ok()).unwrap_or(def)
+    }
+    pub fn get_f32(&self, k: &str, def: f32) -> f32 {
+        self.get(k).and_then(|v| v.parse().ok()).unwrap_or(def)
+    }
+    pub fn get_bool(&self, k: &str, def: bool) -> bool {
+        match self.get(k) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => def,
+        }
+    }
+}
+
+pub fn parse_spec(text: &str) -> Spec {
+    let mut kv = HashMap::new();
+    let mut frames = Vec::new();
+    let mut group_frames = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("frame=") {
+            if let Some((kind, path)) = rest.split_once(':') {
+                frames.push((kind.to_string(), path.to_string()));
+            }
+            continue;
+        }
+        // 窄带分组帧: frame_s= / frame_h= / frame_o= / frame_c=
+        if let Some(rest) = line.strip_prefix("frame_") {
+            if let Some((group, rest)) = rest.split_once('=') {
+                if ["s", "h", "o", "c"].contains(&group) {
+                    if let Some((kind, path)) = rest.split_once(':') {
+                        group_frames.push((group.to_string(), kind.to_string(), path.to_string()));
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.starts_with("calib_") || k.starts_with("excl_") || k == "image" || k == "image_raw" {
+                let e = kv.entry(k.to_string()).or_insert_with(String::new);
+                if !e.is_empty() {
+                    e.push('\n');
+                }
+                e.push_str(v);
+            } else {
+                kv.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    Spec { kv, frames, group_frames }
+}
+
+pub struct JobResult {
+    pub kv: Vec<(String, String)>,
+}
+
+impl JobResult {
+    pub fn new() -> JobResult {
+        JobResult { kv: Vec::new() }
+    }
+    pub fn set(&mut self, k: &str, v: &str) {
+        self.kv.push((k.to_string(), v.to_string()));
+    }
+    pub fn set_i64(&mut self, k: &str, v: i64) {
+        self.set(k, &v.to_string());
+    }
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        for (k, v) in &self.kv {
+            s.push_str(k);
+            s.push('=');
+            s.push_str(v);
+            s.push('\n');
+        }
+        s
+    }
+}
+
+/// Parse Linux procfs memory values. VmRSS is already expressed in KiB,
+/// avoiding the old assumption that every Android device uses 4 KiB pages.
+fn parse_vm_rss_kb(text: &str) -> Option<i64> {
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("VmRSS:") {
+            let value = fields.next()?.parse::<i64>().ok()?;
+            let unit = fields.next().unwrap_or("kB");
+            return if value >= 0 && (unit == "kB" || unit == "KB") { Some(value) } else { None };
+        }
+    }
+    None
+}
+
+pub fn rss_kb() -> i64 {
+    // Linux/Android reports VmRSS in KiB independent of the kernel page size.
+    // Try smaps_rollup first, then status; never multiply statm pages by a
+    // guessed constant (Android devices may use 16 KiB pages).
+    for path in ["/proc/self/smaps_rollup", "/proc/self/status"] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Some(value) = parse_vm_rss_kb(&text) {
+                return value;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod rss_tests {
+    use super::parse_vm_rss_kb;
+
+    #[test]
+    fn parses_rss_in_kib_without_page_size_assumptions() {
+        let proc = "Name:\ttest\nVmSize:\t100000 kB\nVmRSS:\t12345 kB\n";
+        assert_eq!(parse_vm_rss_kb(proc), Some(12345));
+    }
+
+    #[test]
+    fn rejects_missing_malformed_or_negative_rss() {
+        assert_eq!(parse_vm_rss_kb("Name:\ttest\n"), None);
+        assert_eq!(parse_vm_rss_kb("VmRSS: nope kB"), None);
+        assert_eq!(parse_vm_rss_kb("VmRSS: -1 kB"), None);
+        assert_eq!(parse_vm_rss_kb("VmRSS: 12 pages"), None);
+    }
+}
+
+// ---------- 模型文件 ----------
+
+pub fn write_model(path: &Path, m: &Model) -> Result<(), String> {
+    let total = checked_image_pixels(m.w, m.h)?;
+    if m.cell <= 0 || m.gw != (m.w - 1) / m.cell + 1 || m.gh != (m.h - 1) / m.cell + 1 {
+        return Err("模型网格参数无效".into());
+    }
+    let grid_count = (m.gw as usize)
+        .checked_mul(m.gh as usize)
+        .ok_or("模型网格数量溢出")?;
+    if grid_count > total || m.horizon.len() != m.w as usize || !m.median_horizon.is_finite()
+        || m.horizon.iter().any(|v| !v.is_finite())
+    {
+        return Err("模型数据长度或数值无效".into());
+    }
+    if let Some(cm) = &m.cell_mask {
+        if cm.len() != grid_count || cm.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
+            return Err("模型网格蒙版长度或数值无效".into());
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"SFM1");
+    let wi = |out: &mut Vec<u8>, v: i32| out.extend_from_slice(&v.to_le_bytes());
+    let wf = |out: &mut Vec<u8>, v: f32| out.extend_from_slice(&v.to_le_bytes());
+    wi(&mut out, m.w);
+    wi(&mut out, m.h);
+    out.push((if m.all_sky { 1 } else { 0 }) | (if m.boundary_fill { 2 } else { 0 }));
+    wf(&mut out, m.median_horizon);
+    wi(&mut out, m.cell);
+    wi(&mut out, m.gw);
+    wi(&mut out, m.gh);
+    out.push(if m.cell_mask.is_some() { 1 } else { 0 });
+    for v in &m.horizon {
+        wf(&mut out, *v);
+    }
+    if let Some(cm) = &m.cell_mask {
+        for v in cm {
+            wf(&mut out, *v);
+        }
+    }
+    std::fs::write(path, out).map_err(|e| e.to_string())
+}
+
+fn read_model_i32(data: &[u8], off: &mut usize) -> Result<i32, String> {
+    let end = (*off).checked_add(4).ok_or("模型偏移溢出")?;
+    let bytes = data.get(*off..end).ok_or("模型文件截断")?;
+    *off = end;
+    Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_model_f32(data: &[u8], off: &mut usize) -> Result<f32, String> {
+    let end = (*off).checked_add(4).ok_or("模型偏移溢出")?;
+    let bytes = data.get(*off..end).ok_or("模型文件截断")?;
+    *off = end;
+    let value = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if !value.is_finite() {
+        return Err("模型包含非有限浮点数".into());
+    }
+    Ok(value)
+}
+
+fn checked_image_pixels(w: i32, h: i32) -> Result<usize, String> {
+    if w <= 0 || h <= 0 {
+        return Err(format!("无效图像尺寸: {}x{}", w, h));
+    }
+    let pixels = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or("图像像素数量溢出")?;
+    if pixels > i32::MAX as usize {
+        return Err(format!("图像尺寸过大: {}x{}", w, h));
+    }
+    Ok(pixels)
+}
+
+fn read_f32_plane_file(path: &str, count: usize) -> Result<Vec<f32>, String> {
+    let byte_len = count.checked_mul(4).ok_or("F32 输入长度溢出")?;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() != byte_len as u64 {
+        return Err("F32 输入文件长度不匹配".into());
+    }
+    const CHUNK_VALUES: usize = 16 * 1024;
+    let mut raw = vec![0u8; CHUNK_VALUES * 4];
+    let mut out = Vec::with_capacity(count);
+    let mut left = count;
+    while left > 0 {
+        let values = left.min(CHUNK_VALUES);
+        let bytes = values * 4;
+        file.read_exact(&mut raw[..bytes]).map_err(|e| e.to_string())?;
+        for chunk in raw[..bytes].chunks_exact(4) {
+            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !value.is_finite() {
+                return Err("F32 输入包含非有限数值".into());
+            }
+            out.push(value);
+        }
+        left -= values;
+    }
+    Ok(out)
+}
+
+fn read_i32_plane_file(path: &str, count: usize) -> Result<Vec<i32>, String> {
+    let byte_len = count.checked_mul(4).ok_or("I32 输入长度溢出")?;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() != byte_len as u64 {
+        return Err("I32 输入文件长度不匹配".into());
+    }
+    const CHUNK_VALUES: usize = 16 * 1024;
+    let mut raw = vec![0u8; CHUNK_VALUES * 4];
+    let mut out = Vec::with_capacity(count);
+    let mut left = count;
+    while left > 0 {
+        let values = left.min(CHUNK_VALUES);
+        let bytes = values * 4;
+        file.read_exact(&mut raw[..bytes]).map_err(|e| e.to_string())?;
+        for chunk in raw[..bytes].chunks_exact(4) {
+            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        left -= values;
+    }
+    Ok(out)
+}
+
+pub fn read_model(path: &Path) -> Result<Model, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    if data.len() < 30 || data.get(0..4) != Some(&b"SFM1"[..]) {
+        return Err("模型文件损坏".into());
+    }
+    let mut off = 4usize;
+    let w = read_model_i32(&data, &mut off)?;
+    let h = read_model_i32(&data, &mut off)?;
+    let total = checked_image_pixels(w, h)?;
+    let all_sky_byte = *data.get(off).ok_or("模型文件截断")?;
+    off += 1;
+    if all_sky_byte > 3 {
+        return Err("模型标志位无效".into());
+    }
+    let median_horizon = read_model_f32(&data, &mut off)?;
+    let cell = read_model_i32(&data, &mut off)?;
+    let gw = read_model_i32(&data, &mut off)?;
+    let gh = read_model_i32(&data, &mut off)?;
+    let has_cm_byte = *data.get(off).ok_or("模型文件截断")?;
+    off += 1;
+    if has_cm_byte > 1 || cell <= 0 || gw <= 0 || gh <= 0 {
+        return Err("模型网格参数无效".into());
+    }
+    let expected_gw = (w - 1) / cell + 1;
+    let expected_gh = (h - 1) / cell + 1;
+    if gw != expected_gw || gh != expected_gh {
+        return Err("模型网格尺寸与图像尺寸不匹配".into());
+    }
+    let grid_count = (gw as usize)
+        .checked_mul(gh as usize)
+        .ok_or("模型网格数量溢出")?;
+    if grid_count > total {
+        return Err("模型网格数量异常".into());
+    }
+    let horizon_bytes = (w as usize).checked_mul(4).ok_or("地平线数据长度溢出")?;
+    let mask_bytes = if has_cm_byte == 1 {
+        grid_count.checked_mul(4).ok_or("网格蒙版长度溢出")?
+    } else {
+        0
+    };
+    let expected_len = off
+        .checked_add(horizon_bytes)
+        .and_then(|v| v.checked_add(mask_bytes))
+        .ok_or("模型文件长度溢出")?;
+    if data.len() != expected_len {
+        return Err("模型文件长度不匹配".into());
+    }
+
+    let mut horizon = Vec::with_capacity(w as usize);
+    for _ in 0..w {
+        horizon.push(read_model_f32(&data, &mut off)?);
+    }
+    let cell_mask = if has_cm_byte == 1 {
+        let mut cm = Vec::with_capacity(grid_count);
+        for _ in 0..grid_count {
+            let value = read_model_f32(&data, &mut off)?;
+            if !(0.0..=1.0).contains(&value) {
+                return Err("模型网格蒙版数值越界".into());
+            }
+            cm.push(value);
+        }
+        Some(cm)
+    } else {
+        None
+    };
+    if !median_horizon.is_finite() {
+        return Err("模型地平线中位数无效".into());
+    }
+    Ok(Model {
+        horizon,
+        all_sky: all_sky_byte & 1 == 1,
+        boundary_fill: all_sky_byte & 2 == 2,
+        w,
+        h,
+        median_horizon,
+        cell_mask,
+        cell,
+        gw,
+        gh,
+    })
+}
+
+// ---------- 任务执行 ----------
+
+pub fn run_job(spec_path: &Path, result_path: &Path, prog: JobProg) -> i32 {
+    let text = match std::fs::read_to_string(spec_path) {
+        Ok(t) => t,
+        Err(e) => {
+            let mut r = JobResult::new();
+            r.set("engine_crate_version", ENGINE_CRATE_VERSION);
+            r.set("ok", "0");
+            r.set("error_b64", &b64_encode(format!("无法读取任务规格: {}", e).as_bytes()));
+            let _ = std::fs::write(result_path, r.render());
+            return 1;
+        }
+    };
+    let spec = parse_spec(&text);
+    // v3.1.4-diag 诊断开关管道: spec 键 diag_no_a1 / diag_no_chroma_stack
+    // 存在时为准, 翻译成引擎既有的 SF_NO_A1 / SF_NO_CHROMA_STACK 环境
+    // 开关 (§25 主机控制跑同语义, 引擎数值代码零改动); 键缺省时不动
+    // 环境, 主机 env 口径工作流保持。壳 (NativeEngine) 每次 stack 都
+    // 显式写两键 (0/1), 故真机上每趟状态都被钉死, 不受进程内残留影响。
+    apply_diag_switches(&spec);
+    let mut result = JobResult::new();
+    result.set("engine_crate_version", ENGINE_CRATE_VERSION);
+    result.set("diag_mode", diag_mode_label());
+    let job = spec.get("job").unwrap_or("").to_string();
+    let outcome = match job.as_str() {
+        "stack" => job_stack(&spec, &mut result, prog),
+        "sho" => job_sho(&spec, &mut result, prog),
+        "comet" => job_comet(&spec, &mut result, prog),
+        "probe" => job_probe(&spec, &mut result),
+        "mask_model" => job_mask_model(&spec, &mut result),
+        "mask_render" => job_mask_render(&spec, &mut result),
+        "trail_toggle" => job_trails(&spec, &mut result),
+        "pano" => job_pano(&spec, &mut result, prog),
+        "render_preview" => job_render_preview(&spec, &mut result),
+        "export_png16" => job_export(&spec, &mut result, true),
+        "export_tiff16" => job_export(&spec, &mut result, false),
+        "export_tiff16_float" => job_export_float(&spec, &mut result),
+        "export_fits16" => job_export_fits(&spec, &mut result),
+        "export_fits32" => job_export_fits32(&spec, &mut result),
+        "spcc" => job_spcc(&spec, &mut result),
+        _ => Err(format!("未知任务类型: {}", job)),
+    };
+    match outcome {
+        Ok(()) => {
+            result.set("ok", "1");
+        }
+        Err(e) => {
+            result.set("ok", "0");
+            result.set("error_b64", &b64_encode(e.as_bytes()));
+        }
+    }
+    result.set_i64("rss_kb", rss_kb());
+    let _ = std::fs::write(result_path, result.render());
+    if result.kv.iter().any(|(k, v)| k == "ok" && v == "1") {
+        0
+    } else {
+        1
+    }
+}
+
+/// v3.1.4-diag: 把 spec 的诊断开关翻译到引擎环境开关 (见 run_job)。
+fn apply_diag_switches(spec: &Spec) {
+    // v68.34: jpg_neut 为强度值 (0 关), 原样透传 env
+    if let Some(v) = spec.get("jpg_neut") {
+        std::env::set_var("SF_JPG_NEUT", v);
+    }
+    // v68.37: ds_bg_sub 深空背景扣除量 (0 关, 缺省自适应), 透传 env
+    if let Some(v) = spec.get("ds_bg_sub") {
+        std::env::set_var("SF_DS_BG_SUB", v);
+    }
+    // v68.39: ds_tex 深空纹理保全 (0 关回旧口径, 缺省深空档开), 透传 env
+    if let Some(v) = spec.get("ds_tex") {
+        std::env::set_var("SF_DS_TEX", v);
+    }
+    for (key, env_name) in [
+        ("diag_no_a1", "SF_NO_A1"),
+        ("diag_no_chroma_stack", "SF_NO_CHROMA_STACK"),
+        ("tone_deepsky", "SF_TONE_DEEPSKY"),
+    ] {
+        if let Some(v) = spec.get(key) {
+            if v == "1" {
+                std::env::set_var(env_name, "1");
+            } else {
+                std::env::remove_var(env_name);
+            }
+        }
+    }
+}
+
+/// 当前诊断模式标识 (result 的 diag_mode 键; 读环境开关的实际状态)。
+fn diag_mode_label() -> &'static str {
+    match (
+        std::env::var("SF_NO_A1").is_ok(),
+        std::env::var("SF_NO_CHROMA_STACK").is_ok(),
+    ) {
+        (true, true) => "NO_A1+NO_CHROMA_STACK",
+        (true, false) => "NO_A1",
+        (false, true) => "NO_CHROMA_STACK",
+        (false, false) => "off",
+    }
+}
+
+/// 摘要首行的诊断模式自报 (用户可见文案; 任一诊断开关生效时
+/// 才出现, 防混淆)。v3.1.5 正式版: 无开关时不输出此行 (诊断
+/// 勾选框不进正式版, 引擎 spec/env 开关保留)。
+fn diag_summary_line() -> String {
+    match diag_mode_label() {
+        "NO_A1" => "诊断模式: NO_A1 (A1 背景层防漏光已关)\n".to_string(),
+        "NO_CHROMA_STACK" => {
+            "诊断模式: NO_CHROMA_STACK (堆栈域色度收缩已关)\n".to_string()
+        }
+        "NO_A1+NO_CHROMA_STACK" => {
+            "诊断模式: NO_A1 + NO_CHROMA_STACK (两机制全关)\n".to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod engine_crate_version_tests {
+    use super::{run_job, ENGINE_CRATE_VERSION};
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "sf-cratever-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn result_reports_crate_version_on_success_and_failure_paths() {
+        // 未知 job 走失败路径, result 仍须自报 crate 版本供 diag 对账。
+        let spec = temp_path("spec");
+        let result = temp_path("result");
+        std::fs::write(&spec, "job=bogus\n").unwrap();
+        let mut prog = |_: i32, _: i32, _: &str| {};
+        assert_eq!(run_job(&spec, &result, &mut prog), 1);
+        let text = std::fs::read_to_string(&result).unwrap();
+        assert!(
+            text.contains(&format!("engine_crate_version={}\n", ENGINE_CRATE_VERSION)),
+            "result 缺 engine_crate_version: {text}"
+        );
+        assert_eq!(ENGINE_CRATE_VERSION, env!("CARGO_PKG_VERSION"));
+        let _ = std::fs::remove_file(&spec);
+        let _ = std::fs::remove_file(&result);
+
+        // spec 不可读的早退路径同样自报。
+        let missing = temp_path("missing");
+        let result2 = temp_path("result2");
+        assert_eq!(run_job(&missing, &result2, &mut prog), 1);
+        let text2 = std::fs::read_to_string(&result2).unwrap();
+        assert!(text2.contains(&format!("engine_crate_version={}\n", ENGINE_CRATE_VERSION)));
+        let _ = std::fs::remove_file(&result2);
+    }
+}
+
+/// 帧探测: 每行 `supported,displayW,displayH,reason_b64,kind`,
+/// kind = fits | dng | raw (相机 RAW 直读, 不支持时 supported=0 且 reason 给原因)
+/// | none (JPG/PNG 等走 argb)。FITS 只探测头部元数据，不解码整幅图像；
+/// 其它格式先试 DNG 原生解码, 不支持再试 LibRaw,
+/// 故 Pentax DNG 等 DNG 解码器不支持的也能直读。
+fn job_probe(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
+    let mut lines = Vec::new();
+    for (kind, path) in &spec.frames {
+        if kind == "fits" {
+            match crate::fits::FitsStream::open(Path::new(path)) {
+                Ok(meta) => lines.push(format!("1,{},{},,fits", meta.width, meta.height)),
+                Err(e) => lines.push(format!("0,0,0,{},fits", b64_encode(e.as_bytes()))),
+            }
+            continue;
+        }
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        let p = dng::probe(&data);
+        if p.supported {
+            lines.push(format!("1,{},{},{},dng", p.display_width, p.display_height,
+                b64_encode(p.reason.clone().unwrap_or_default().as_bytes())));
+            continue;
+        }
+        #[cfg(feature = "camraw")]
+        {
+            match crate::camraw::probe(Path::new(path)) {
+                Ok(meta) => match crate::camraw::meta_to_probe(&meta) {
+                    Ok(rp) => lines.push(format!("1,{},{},,raw", rp.display_width, rp.display_height)),
+                    Err(e) => lines.push(format!("0,0,0,{},raw", b64_encode(e.as_bytes()))),
+                },
+                Err(_) => lines.push(format!("0,{},{},{},none", p.display_width, p.display_height,
+                    b64_encode(p.reason.clone().unwrap_or_default().as_bytes()))),
+            }
+            continue;
+        }
+        #[cfg(not(feature = "camraw"))]
+        lines.push(format!(
+            "0,{},{},{},none",
+            p.display_width,
+            p.display_height,
+            b64_encode(p.reason.clone().unwrap_or_default().as_bytes())
+        ));
+    }
+    result.set("probes", &lines.join(";"));
+    Ok(())
+}
+
+/// 相机 RAW / DNG 渲染成 8 位 ARGB 平面 (全景输入与蒙版底图预览共用):
+/// 去马赛克到线性 sRGB 平面, 按绿通道 99.9 分位自动曝光, gamma 1/2.2,
+/// 盒式降采样到长边 max_dim。分带处理, 不物化全幅 f32 平面。
+#[cfg(feature = "camraw")]
+fn render_raw_argb(path: &Path, max_dim: i32) -> Result<pano::Image, String> {
+    let (meta, kind, bayer) = crate::camraw::decode(path)?;
+    if kind != 0 {
+        return Err(format!(
+            "相机 RAW 数据为 {} 通道而非 Bayer 单通道 ({}), 不支持; 像素偏移移/mRAW/sRAW/小尺寸无损档请改用标准 RAW 档位",
+            crate::camraw::kind_name(kind),
+            path.display()
+        ));
+    }
+    let p = crate::camraw::meta_to_probe(&meta)?;
+    render_bayer_argb(&bayer, &p, max_dim)
+}
+
+/// DNG 渲染 (蒙版底图): 与相机 RAW 同一渲染口径。
+fn render_dng_argb(path: &Path, max_dim: i32) -> Result<pano::Image, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let p = dng::probe(&data);
+    if !p.supported {
+        return Err(p.reason.clone().unwrap_or_else(|| "DNG 不受支持".into()));
+    }
+    let bayer = dng::decode_bayer(&data, &p).map_err(|e| e.0)?;
+    render_bayer_argb(&bayer, &p, max_dim)
+}
+
+fn render_bayer_argb(bayer: &[u16], p: &dng::Probe, max_dim: i32) -> Result<pano::Image, String> {
+    let (dw, dh) = (p.display_width, p.display_height);
+    if dw <= 0 || dh <= 0 {
+        return Err("渲染尺寸非法".into());
+    }
+    let max_dim = max_dim.clamp(256, 8192);
+    let scale = (max_dim as f64 / dw.max(dh) as f64).min(1.0);
+    let ow = ((dw as f64 * scale).round() as i32).max(1);
+    let oh = ((dh as f64 * scale).round() as i32).max(1);
+    // 第一遍: 抽样绿通道估曝光 (99.9 分位 -> 0.85)
+    let band = 256i32;
+    let mut samples: Vec<f32> = Vec::new();
+    let (mut r, mut g, mut b) = (vec![0f32; (dw * band) as usize], vec![0f32; (dw * band) as usize], vec![0f32; (dw * band) as usize]);
+    let mut y = 0;
+    while y < dh {
+        let y1 = (y + band).min(dh);
+        let n = (dw * (y1 - y)) as usize;
+        dng::decode_band_to_planar(bayer, p, y, y1, &mut r[..n], &mut g[..n], &mut b[..n]);
+        samples.extend(g[..n].iter().step_by(16).cloned());
+        y = y1;
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let p999 = if samples.is_empty() { 1.0 } else { samples[((samples.len() as f64 * 0.999) as usize).min(samples.len() - 1)] };
+    let exposure = if p999 > 1e-6 { 0.85 / p999 } else { 1.0 };
+    // 第二遍: 盒式降采样累积
+    let mut acc = vec![0f32; (ow * oh * 3) as usize];
+    let mut cnt = vec![0f32; (ow * oh) as usize];
+    let mut y = 0;
+    while y < dh {
+        let y1 = (y + band).min(dh);
+        let n = (dw * (y1 - y)) as usize;
+        dng::decode_band_to_planar(bayer, p, y, y1, &mut r[..n], &mut g[..n], &mut b[..n]);
+        for yy in y..y1 {
+            let oy = ((yy as f64 * scale) as i32).min(oh - 1);
+            for xx in 0..dw {
+                let ox = ((xx as f64 * scale) as i32).min(ow - 1);
+                let src = ((yy - y) * dw + xx) as usize;
+                let dst = (oy * ow + ox) as usize;
+                acc[dst * 3] += r[src];
+                acc[dst * 3 + 1] += g[src];
+                acc[dst * 3 + 2] += b[src];
+                cnt[dst] += 1.0;
+            }
+        }
+        y = y1;
+    }
+    let mut px = vec![0i32; (ow * oh) as usize];
+    for i in 0..px.len() {
+        let c = cnt[i].max(1.0);
+        let enc = |v: f32| -> i32 {
+            let lin = (v / c * exposure).clamp(0.0, 1.0);
+            (lin.powf(1.0 / 2.2) * 255.0 + 0.5) as i32
+        };
+        px[i] = (0xFF << 24) | (enc(acc[i * 3]) << 16) | (enc(acc[i * 3 + 1]) << 8) | enc(acc[i * 3 + 2]);
+    }
+    Ok(pano::Image { w: ow, h: oh, px })
+}
+
+/// 蒙版底图预览: `file=<path> max_dim=<n> out_file=<argb路径>`。
+/// 先试 DNG 原生, 再试相机 RAW 直读; 都不行明确报错。
+fn job_render_preview(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
+    let path = Path::new(spec.get("file").ok_or("缺 file")?);
+    let max_dim = spec.get_i32("max_dim", 1600);
+    let out = spec.get("out_file").ok_or("缺 out_file")?;
+    let img = match render_dng_argb(path, max_dim) {
+        Ok(img) => img,
+        Err(dng_err) => {
+            #[cfg(feature = "camraw")]
+            {
+                render_raw_argb(path, max_dim).map_err(|e| format!("{}; {}", dng_err, e))?
+            }
+            #[cfg(not(feature = "camraw"))]
+            {
+                return Err(dng_err);
+            }
+        }
+    };
+    let bytes: Vec<u8> = img.px.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(out, bytes).map_err(|e| format!("写预览失败: {}", e))?;
+    result.set_i64("width", img.w as i64);
+    result.set_i64("height", img.h as i64);
+    Ok(())
+}
+
+/// 全景拼接: `image=宽,高,argb路径` (多行), 输出 `<out_prefix>.argb`。
+fn job_pano(spec: &Spec, result: &mut JobResult, prog: &mut linear::Prog) -> Result<(), String> {
+    let out_prefix = spec.get("out_prefix").ok_or("缺 out_prefix")?;
+    let mut images = Vec::new();
+    let mut total = 0usize;
+    // 相机 RAW / DNG 直读渲染接入: image_raw=<路径> (多行), 引擎渲染到
+    // 长边 pano_max_dim (缺省 4096, 与 JPG 路径同封顶) 再拼接。
+    if let Some(raw_lines) = spec.get("image_raw") {
+        let max_dim = spec.get_i32("pano_max_dim", 4096);
+        for line in raw_lines.lines().filter(|l| !l.is_empty()) {
+            if images.len() >= 12 {
+                return Err("全景输入过多: 最多 12 张".into());
+            }
+            prog(0, 0, &format!("正在渲染第 {} 张 RAW…", images.len() + 1));
+            let img = match render_dng_argb(Path::new(line), max_dim) {
+                Ok(img) => img,
+                Err(dng_err) => {
+                    #[cfg(feature = "camraw")]
+                    {
+                        render_raw_argb(Path::new(line), max_dim)
+                            .map_err(|e| format!("{}; {}", dng_err, e))?
+                    }
+                    #[cfg(not(feature = "camraw"))]
+                    {
+                        return Err(dng_err);
+                    }
+                }
+            };
+            total = total.saturating_add((img.w as usize) * (img.h as usize));
+            if total > 160_000_000 {
+                return Err("全景输入过多: 合计 1.6 亿像素".into());
+            }
+            images.push(img);
+        }
+    }
+    for line in spec.get("image").unwrap_or("").lines().filter(|l| !l.is_empty()) {
+        let mut it = line.splitn(3, ',');
+        let w: i32 = it.next().and_then(|v| v.parse().ok()).ok_or("image 行无效")?;
+        let h: i32 = it.next().and_then(|v| v.parse().ok()).ok_or("image 行无效")?;
+        let path = it.next().ok_or("image 行无效")?;
+        let n = checked_image_pixels(w, h)?;
+        total = total.saturating_add(n);
+        if total > 160_000_000 || images.len() >= 12 {
+            return Err("全景输入过多: 最多 12 张, 合计 1.6 亿像素".into());
+        }
+        images.push(pano::Image { w, h, px: read_i32_plane_file(path, n)? });
+    }
+    if images.len() < 2 {
+        return Err("全景至少需要 2 张照片".into());
+    }
+    let max_pixels = spec.get_i32("max_pixels", 24_000_000).clamp(1_000_000, 80_000_000) as usize;
+    let out = pano::stitch(&images, max_pixels, spec.get_bool("crop", true), &mut |s| prog(0, 0, s))?;
+    let argb = format!("{}.argb", out_prefix);
+    let bytes: Vec<u8> = out.px.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(&argb, bytes).map_err(|e| format!("写出全景失败: {}", e))?;
+    result.set("argb_file", &argb);
+    result.set_i64("width", out.w as i64);
+    result.set_i64("height", out.h as i64);
+    let mut sum = format!("全景拼接: {} 张 → {}×{}{}\n", images.len(), out.w, out.h, if out.cropped { " (已裁掉黑边)" } else { "" });
+    sum.push_str(&format!("估计焦距: {:.0} px\n", out.focal_px));
+    for (i, k, count, err) in &out.links {
+        sum.push_str(&format!("第 {} 张 ↔ 第 {} 张: 匹配 {} 颗星, 误差 {:.1} px\n", i + 1, k + 1, count, err));
+    }
+    result.set("summary_b64", &b64_encode(sum.as_bytes()));
+    Ok(())
+}
+
+fn job_mask_model(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
+    let gray_path = spec.get("gray_file").ok_or("缺 gray_file")?;
+    let w = spec.get_i32("width", 0);
+    let h = spec.get_i32("height", 0);
+    let n = checked_image_pixels(w, h)?;
+    let gray = read_f32_plane_file(gray_path, n)?;
+    let det = detect(&gray, w, h, DEFAULT_THRESHOLD_COEFF);
+    if det.stars.len() < 6 {
+        return Err(format!(
+            "参考图中检测到的星点太少（{} 颗），无法估计天空范围与对齐。请换一张星点更明显的照片作底图。",
+            det.stars.len()
+        ));
+    }
+    let model = skymask::estimate(&det.stars, w, h);
+    let model_path = spec.get("model_file").ok_or("缺 model_file")?;
+    write_model(Path::new(model_path), &model)?;
+    result.set_i64("stars", det.stars.len() as i64);
+    result.set_i64("level", det.level as i64);
+    result.set("all_sky", if model.all_sky { "1" } else { "0" });
+    result.set("median_horizon", &format!("{}", model.median_horizon));
+    Ok(())
+}
+
+fn job_mask_render(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
+    let model = read_model(Path::new(spec.get("model_file").ok_or("缺 model_file")?))?;
+    let w = spec.get_i32("width", model.w);
+    let h = spec.get_i32("height", model.h);
+    let n = checked_image_pixels(w, h)?;
+    if w != model.w || h != model.h {
+        return Err("蒙版模型与请求图像尺寸不匹配".into());
+    }
+    let offset_px = spec.get_i32("offset_px", 0);
+    let feather = spec.get_f32("feather", skymask::default_feather(w));
+    if !feather.is_finite() || feather < 0.0 {
+        return Err("蒙版羽化参数无效".into());
+    }
+    let mut mask = skymask::rasterize(&model, offset_px, feather);
+    if let Some(base_path) = spec.get("base_argb_file") {
+        let px = read_i32_plane_file(base_path, n)?;
+        skymask::carve_silhouettes(&mut mask, &px, &model, offset_px, feather);
+        if skymask::mask_v2_enabled() {
+            // v68.28: 预览与堆栈同序同参 —— semantic 全域置信约束 ->
+            // guided 最后吸附 (AI 开/关都跑) -> semantic re-clamp。
+            // 唯一差异: 预览无多帧 motion 证据 (单张底图), 最终蒙版
+            // 还会经 motion 精修, 预览是近似 (result 标注)。
+            let mut sem_applied: Option<(Vec<f32>, i32, i32, f32)> = None;
+            if let Some(sem_path) = spec.get("semantic_mask_file") {
+                let sw = spec.get_i32("semantic_mask_w", 0);
+                let sh = spec.get_i32("semantic_mask_h", 0);
+                let sweight = spec.get_f32("semantic_weight", skymask::SEMANTIC_WEIGHT_DEFAULT);
+                let sem = skymask::load_semantic_prior(sem_path, sw, sh)?;
+                skymask::fuse_semantic_prior_v2(
+                    &mut mask, &sem, sw, sh, w, h, sweight, Some(&px), None,
+                );
+                sem_applied = Some((sem, sw, sh, sweight));
+            }
+            let (gr, geps) = skymask::guided_params();
+            skymask::guided_filter_mask(&mut mask, &px, w, h, gr, geps);
+            if let Some((sem, sw, sh, sweight)) = &sem_applied {
+                skymask::fuse_semantic_prior_v2(
+                    &mut mask, sem, *sw, *sh, w, h, *sweight, Some(&px), None,
+                );
+            }
+            result.set("mask_v2", "1");
+            result.set("preview_no_motion", "1");
+        } else if let Some(sem_path) = spec.get("semantic_mask_file") {
+            // SF_MASK_V2=0: v68.27 预览口径 (snap 内 guided + gate 融合
+            // + 融合后 guided 双重, weight 默认 0.65)
+            let sw = spec.get_i32("semantic_mask_w", 0);
+            let sh = spec.get_i32("semantic_mask_h", 0);
+            let sweight = spec.get_f32("semantic_weight", 0.65);
+            let sem = skymask::load_semantic_prior(sem_path, sw, sh)?;
+            skymask::fuse_semantic_prior(&mut mask, &sem, sw, sh, w, h, sweight);
+            skymask::guided_filter_mask(&mut mask, &px, w, h, 6, 0.008);
+        }
+    }
+    if let Some(path) = spec.get("mask_paint_file") {
+        // 像素级涂抹 (format=2 带符号 alpha) 与堆栈同口径, 最后套用
+        // = 手动优先于 AI/DP/guided; weight<1 按比例让回自动。
+        let p = skymask::MaskPaint::load_fmt(
+            path, spec.get_i32("mask_paint_w", 0), spec.get_i32("mask_paint_h", 0),
+            spec.get_i32("mask_paint_format", 1), spec.get_f32("mask_paint_weight", 1.0))?;
+        p.apply(&mut mask, 0, w, h);
+        result.set_i64("mask_paint_format", p.format as i64);
+    }
+    let out_path = spec.get("mask_file").ok_or("缺 mask_file")?;
+    let byte_capacity = mask.len().checked_mul(4).ok_or("蒙版输出长度溢出")?;
+    let mut bytes = Vec::with_capacity(byte_capacity);
+    for v in &mask {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(out_path, bytes).map_err(|e| e.to_string())?;
+    result.set_i64("pixels", mask.len() as i64);
+    Ok(())
+}
+
+fn job_export(spec: &Spec, result: &mut JobResult, png: bool) -> Result<(), String> {
+    let w = spec.get_i32("width", 0);
+    let h = spec.get_i32("height", 0);
+    let paths = [
+        PathBuf::from(spec.get("lin16r").ok_or("缺 lin16r")?),
+        PathBuf::from(spec.get("lin16g").ok_or("缺 lin16g")?),
+        PathBuf::from(spec.get("lin16b").ok_or("缺 lin16b")?),
+    ];
+    let out = Path::new(spec.get("out_file").ok_or("缺 out_file")?);
+    // v3.1.4-diag: 导出编码单独计时, 写本任务 result 的 phase_timing
+    let t_exp = std::time::Instant::now();
+    let rc = if png {
+        writers::write_png16_files(paths, w, h, out, spec.get_bool("linear", true))
+    } else {
+        writers::write_tiff16_files(paths, w, h, out)
+    };
+    result.set(
+        "phase_timing",
+        &format!(
+            "导出编码 ({}): {:.1}s",
+            if png { "PNG16" } else { "TIFF16" },
+            t_exp.elapsed().as_secs_f64()
+        ),
+    );
+    rc
+}
+
+fn job_export_fits(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
+    let w = spec.get_i32("width", 0);
+    let h = spec.get_i32("height", 0);
+    let paths = [
+        PathBuf::from(spec.get("lin16r").ok_or("缺 lin16r")?),
+        PathBuf::from(spec.get("lin16g").ok_or("缺 lin16g")?),
+        PathBuf::from(spec.get("lin16b").ok_or("缺 lin16b")?),
+    ];
+    let out = Path::new(spec.get("out_file").ok_or("缺 out_file")?);
+    let t_exp = std::time::Instant::now();
+    let rc = writers::write_fits16_files(paths, w, h, out);
+    result.set(
+        "phase_timing",
+        &format!("导出编码 (FITS16): {:.1}s", t_exp.elapsed().as_secs_f64()),
+    );
+    rc
+}
+
+fn job_export_fits32(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
+    let w = spec.get_i32("width", 0);
+    let h = spec.get_i32("height", 0);
+    let paths = [
+        PathBuf::from(spec.get("lin32r").ok_or("缺 lin32r")?),
+        PathBuf::from(spec.get("lin32g").ok_or("缺 lin32g")?),
+        PathBuf::from(spec.get("lin32b").ok_or("缺 lin32b")?),
+    ];
+    let out = Path::new(spec.get("out_file").ok_or("缺 out_file")?);
+    let t_exp = std::time::Instant::now();
+    let rc = writers::write_fits32_files(paths, w, h, out);
+    result.set(
+        "phase_timing",
+        &format!("导出编码 (FITS32): {:.1}s", t_exp.elapsed().as_secs_f64()),
+    );
+    rc
+}
+
+fn job_export_float(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
+    let w = spec.get_i32("width", 0);
+    let h = spec.get_i32("height", 0);
+    let paths = [
+        PathBuf::from(spec.get("fr").ok_or("缺 fr")?),
+        PathBuf::from(spec.get("fg").ok_or("缺 fg")?),
+        PathBuf::from(spec.get("fb").ok_or("缺 fb")?),
+    ];
+    let out = Path::new(spec.get("out_file").ok_or("缺 out_file")?);
+    let t_exp = std::time::Instant::now();
+    let rc = writers::write_tiff16_float_files(paths, w, h, out);
+    result.set(
+        "phase_timing",
+        &format!("导出编码 (TIFF16-float): {:.1}s", t_exp.elapsed().as_secs_f64()),
+    );
+    rc
+}
+
+fn lin_options(spec: &Spec) -> LinOptions {
+    let mut opt = LinOptions::default();
+    opt.mode = spec.get_i32("mode", 0);
+    opt.ground_denoise = spec.get_bool("ground_denoise", true); // v68.33 默认开
+    opt.remove_gradient = spec.get_bool("remove_gradient", true);
+    opt.meteor = spec.get_bool("meteor", true);
+    opt.purity = spec.get_bool("purity", true);
+    opt.enhance_mode = spec.get_i32("enhance", 1);
+    opt.mw_enhance = spec.get_i32("mw", 1);
+    opt.sky_flatten = spec.get_bool("sky_flatten", true);
+    opt.export_float = spec.get_bool("export_float", false);
+    opt.export_fits32 = spec.get_bool("export_fits32", false)
+        || std::env::var("SF_EXPORT_FITS32").map(|v| v == "1").unwrap_or(false);
+    opt.deepsky = spec.get_bool("tone_deepsky", false)
+        || std::env::var("SF_TONE_DEEPSKY").map(|v| v == "1").unwrap_or(false);
+    // v68.32 SPCC (opt-in): spcc=1 + spcc_catalog + hint 才启用;
+    // 缺包/缺 hint 不启用 (界面须先解包 assets 星表并填 hint)。
+    opt.spcc_requested = spec.get_bool("spcc_requested", false) || spec.get_bool("spcc", false);
+    if let Some(reason) = spec.get("spcc_unavailable") {
+        // 壳层已判定未启用 (missing_hint/invalid_hint/catalog_unavailable):
+        // 透传原因码进 summary/diag, 成片不校准但必须明示。
+        let msg = match reason {
+            "missing_hint" => "SPCC 已开启但目标中心 RA/Dec 为空, 未做星色校准",
+            "invalid_hint" => "SPCC 目标中心 RA/Dec 无效, 未做星色校准",
+            "catalog_unavailable" => "SPCC 星表包不可用 (解包/校验失败), 未做星色校准",
+            _ => "SPCC 未启用, 未做星色校准",
+        };
+        opt.spcc_unavailable = Some(msg.to_string());
+        opt.spcc_unavailable_reason = reason.to_string();
+    } else if spec.get_bool("spcc", false) {
+        let cat = spec.get("spcc_catalog").filter(|v| !v.trim().is_empty());
+        let ra_raw = spec.get("spcc_hint_ra").filter(|v| !v.trim().is_empty());
+        let dec_raw = spec.get("spcc_hint_dec").filter(|v| !v.trim().is_empty());
+        let ra = ra_raw.and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
+        let dec = dec_raw.and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
+        if let (Some(cat), Some(ra), Some(dec)) = (cat, ra, dec) {
+            opt.spcc = Some(crate::spcc::SpccCfg {
+                catalog_path: cat.to_string(),
+                hint_ra: ra,
+                hint_dec: dec,
+                radius_deg: spec.get_f32("spcc_radius", 4.5) as f64,
+                g_max: spec.get_f32("spcc_g_max", 11.0),
+            });
+        } else {
+            // 请求了却缺件/无效: 区分原因码, 摘要明示未校准。
+            let (reason, msg) = if ra_raw.is_none() || dec_raw.is_none() {
+                ("missing_hint", "SPCC 已开启但目标中心 RA/Dec 为空, 未做星色校准")
+            } else if ra.is_none() || dec.is_none() {
+                ("invalid_hint", "SPCC 目标中心 RA/Dec 无效, 未做星色校准")
+            } else {
+                ("catalog_unavailable", "SPCC 星表包路径缺失, 未做星色校准")
+            };
+            opt.spcc_unavailable = Some(msg.to_string());
+            opt.spcc_unavailable_reason = reason.to_string();
+        }
+    } else if opt.spcc_requested {
+        opt.spcc_unavailable = Some("SPCC 已开启但未下发星表包/hint, 未做星色校准".to_string());
+        opt.spcc_unavailable_reason = "missing_hint".to_string();
+    }
+    // 直给增益 (主机 A/B / 已标定复用): spcc_gain_r/b -> 调性链 env
+    for (key, env_name) in [("spcc_gain_r", "SF_SPCC_GAIN_R"), ("spcc_gain_b", "SF_SPCC_GAIN_B")] {
+        match spec.get(key) {
+            Some(v) => std::env::set_var(env_name, v),
+            None => std::env::remove_var(env_name),
+        }
+    }
+    opt.horizon_offset_frac = spec.get_f32("horizon_offset", 0.0);
+    if let Some(path) = spec.get("mask_paint_file") {
+        // mask_paint_format=2 像素级带符号 alpha 平面 (默认 1 旧网格);
+        // mask_paint_weight 手动融合权重 (默认 1 手动优先)。
+        let p = skymask::MaskPaint::load_fmt(
+            path, spec.get_i32("mask_paint_w", 0), spec.get_i32("mask_paint_h", 0),
+            spec.get_i32("mask_paint_format", 1), spec.get_f32("mask_paint_weight", 1.0));
+        opt.mask_paint = p.ok().map(std::sync::Arc::new);
+    }
+    // R58: 读取端侧 AI 语义分割天空概率图，正式堆栈与预览使用同一套融合先验。
+    if let Some(sem_path) = spec.get("semantic_mask_file") {
+        let sw = spec.get_i32("semantic_mask_w", 0);
+        let sh = spec.get_i32("semantic_mask_h", 0);
+        // v68.28: weight 默认全链统一 0.35; SF_MASK_V2=0 保旧默认 0.55 逐字节
+        let sweight = spec.get_f32(
+            "semantic_weight",
+            if skymask::mask_v2_enabled() { skymask::SEMANTIC_WEIGHT_DEFAULT } else { 0.55 },
+        ).clamp(0.0, 1.0);
+        if let Ok(sem) = skymask::load_semantic_prior(sem_path, sw, sh) {
+            opt.semantic_mask = Some((std::sync::Arc::new(sem), sw, sh, sweight));
+        }
+    }
+    opt.hot_filter = spec.get_bool("hot_filter", true);
+    opt.clip_reconstruct = spec.get_bool("clip_reconstruct", true);
+    opt.spike_clean = spec.get_bool("spike_clean", true);
+    opt.gradient_level = spec.get_i32("gradient_level", 1).clamp(0, 2);
+    opt.denoise_level = spec.get_i32("denoise_level", 0).clamp(0, 2); // v68.24 默认轻档
+    opt.meteor_star_veto = spec.get_bool("meteor_star_veto", true);
+    opt.meteor_sky_strict = spec.get_bool("meteor_sky_strict", true);
+    opt.refine_centroid = spec.get_bool("refine_centroid", true);
+    opt.chroma_manage = spec.get_bool("chroma_manage", true);
+    // 逐帧低频色度归一化默认关 (spec chroma_frame=1 可开): v3.1.4
+    // 25 帧验收实测 (§25) — 开启时 D1/D5 的 4–32px 色斑多格上升
+    // (触色斑硬门), 其浮点域色度高频收益被导出量化地板掩盖;
+    // 堆栈域色度收缩 (chroma_stack) 默认开, 是本版的治理主力。
+    opt.chroma_frame = spec.get_bool("chroma_frame", false);
+    if std::env::var("SF_CHROMA_STACK").map(|v| v == "0").unwrap_or(false) {
+        opt.chroma_stack = false;
+    }
+    if std::env::var("SF_CHROMA_FRAME").map(|v| v == "1").unwrap_or(false) {
+        opt.chroma_frame = true;
+    }
+    if std::env::var("SF_CHROMA_FRAME").map(|v| v == "0").unwrap_or(false) {
+        opt.chroma_frame = false;
+    }
+    opt.corr_grid = spec.get_bool("corr_grid", false);
+    opt.trail_fade = spec.get_i32("trail_fade", 0);
+    opt.trail_gap_fill = spec.get_i32("trail_gap_fill", 0).clamp(0, 3);
+    opt.clip_chroma_guard = spec.get_bool("clip_chroma_guard", true);
+    // 手动排除区: excl_disc=fx,fy,fr (归一化, 可多行); excl_aspect = 预览 宽/高
+    if let Some(v) = spec.get("excl_disc") {
+        for line in v.lines() {
+            let p: Vec<f32> = line.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+            if p.len() == 3 && p[2] > 0.0 {
+                opt.exclude_norm.push((p[0], p[1], p[2]));
+            }
+        }
+    }
+    opt.exclude_aspect = spec.get("excl_aspect").and_then(|s| s.trim().parse().ok()).unwrap_or(0.0);
+    // 重采样核: interp_cubic=1 启用 Catmull-Rom 双三次。
+    // v68.42 M45 线定版: 深空档 (mode1+tone_deepsky) 默认开 —
+    // 双线性 warp 吃像素尺度是 hp 超 Siril 的结构性来源之一
+    // (cubic 全量臂 lap/hp 2.10->2.22, rel_noise +17% 为代价,
+    // 与 B19/色度弱化/频带再平衡组合后 hp13.5/lap35.9/p40 184
+    // 对 Siril 13.51/33.38/172); interp_cubic=0 可回双线性。
+    // 地景/纯天空档默认不变 (双线性基线逐字节)。
+    opt.interp_cubic = spec.get_bool("interp_cubic", opt.mode == 1 && opt.deepsky);
+    // v68.45 深空 drizzle: spec drizzle_scale=1.5/2.0 (0/1 关,
+    // 默认关逐字节不变) + drizzle_pixfrac (默认 0.8, 钳 0.3..1)。
+    // env SF_DRIZZLE_SCALE/SF_DRIZZLE_PIXFRAC 覆盖 (主机 A/B)。
+    opt.drizzle_scale = spec.get_f32("drizzle_scale", 0.0);
+    if let Ok(v) = std::env::var("SF_DRIZZLE_SCALE") {
+        if let Ok(x) = v.trim().parse::<f32>() {
+            opt.drizzle_scale = x;
+        }
+    }
+    opt.drizzle_pixfrac = spec.get_f32("drizzle_pixfrac", 0.8).clamp(0.3, 1.0);
+    if let Ok(v) = std::env::var("SF_DRIZZLE_PIXFRAC") {
+        if let Ok(x) = v.trim().parse::<f32>() {
+            opt.drizzle_pixfrac = x.clamp(0.3, 1.0);
+        }
+    }
+    // drizzle 核替代 warp 重采样: interp_cubic 在 drizzle 下无作用
+    // (核样本不走 warp), 保持原值供摘要/指纹区分, 不静默改参。
+    // 彩噪: 色度收缩档位 0..3 (0 = 现行基线) / 单通道彩点抑制。
+    opt.chroma_nr = spec.get_i32("chroma_nr", 0).clamp(0, 3);
+    // 帧质量: 剔帧 / 加权 / 逐帧背景归一化 (均默认关; 质量报告始终只读输出)。
+    opt.quality_reject = spec.get_bool("q_reject", false);
+    opt.quality_weight = spec.get_bool("q_weight", false);
+    // R57: 默认开启逐帧天空背景归一化 (norm_bg=0 可关闭)，消除大漂移晚拍帧边缘竖直拼缝。
+    opt.normalize_bg = spec.get_bool("norm_bg", true);
+    opt.exposure_match = spec.get_bool("exposure_match", false);
+    // 部分冻结 + HDR 包围 (默认关): spec 键 partial_mode/partial_mask_*/
+    // partial_rect/hdr; env SF_PARTIAL_MODE/SF_PARTIAL_RECT/SF_HDR 覆盖
+    // (主机 A/B 口径, 与 SF_CHROMA_* 同例)。
+    opt.partial_mode = spec.get_i32("partial_mode", 0).clamp(0, 2);
+    if let Ok(v) = std::env::var("SF_PARTIAL_MODE") {
+        if let Ok(m) = v.trim().parse::<i32>() {
+            opt.partial_mode = m.clamp(0, 2);
+        }
+    }
+    if let Some(path) = spec.get("partial_mask_file") {
+        // 部分冻结选区复用同一涂抹平面 (含像素级 format=2)。
+        let p = skymask::MaskPaint::load_fmt(
+            path, spec.get_i32("partial_mask_w", 0), spec.get_i32("partial_mask_h", 0),
+            spec.get_i32("partial_mask_format", 1), spec.get_f32("partial_mask_weight", 1.0));
+        opt.partial_mask = p.ok().map(std::sync::Arc::new);
+    }
+    let rect_text = std::env::var("SF_PARTIAL_RECT").ok()
+        .or_else(|| spec.get("partial_rect").map(|v| v.to_string()));
+    if let Some(v) = rect_text {
+        let p: Vec<f32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        if p.len() == 4 && p.iter().all(|x| x.is_finite()) {
+            opt.partial_rect = Some([p[0], p[1], p[2], p[3]]);
+        }
+    }
+    opt.hdr_bracket = spec.get_bool("hdr", false);
+    if let Ok(v) = std::env::var("SF_HDR") {
+        opt.hdr_bracket = v == "1";
+    }
+    // 逐帧 EXIF 有效曝光 EV 注入 (逗号分隔, 空段=未知): 壳层已读
+    // EXIF 时经此传入; 缺省时 job_stack 对 raw/dng/fits 文件头自动读。
+    if let Some(v) = spec.get("frame_ev") {
+        opt.frame_ev = v.split(',')
+            .map(|s| s.trim().parse::<f64>().ok().filter(|x| x.is_finite()))
+            .collect();
+    }
+    // v3.1.5 逐帧并行 worker 数 (0 = 自动; 1 = 强制单线程)。
+    // 环境变量 SF_THREADS 优先于 spec (见 linear::par_threads)。
+    opt.threads = spec.get_i32("threads", 0);
+    // v3.1.6 线四: 解码+检测段专用 worker 数 (0 = 跟随 threads)。
+    opt.threads_decode = spec.get_i32("threads_decode", 0);
+    // v3.1.6 线三: 自检开关 (默认开; selfcheck=0 关)。
+    opt.selfcheck = spec.get_i32("selfcheck", 1) != 0;
+    opt.fast = spec.get_i32("fast", 0) != 0;
+    if opt.fast {
+        opt.selfcheck = false;
+    }
+    if let Some(td) = spec.get("temp_dir") {
+        opt.temp_dir = PathBuf::from(td);
+    }
+    // Enable engine-level resume only when the complete identity tuple is present.
+    // job_stack validates the identity file before constructing LinOptions.
+    if let (Some(dir), Some(source), Some(request)) = (
+        spec.get("checkpoint_dir"),
+        spec.get("checkpoint_source_fingerprint"),
+        spec.get("checkpoint_request_fingerprint"),
+    ) {
+        opt.checkpoint_dir = Some(PathBuf::from(dir));
+        opt.checkpoint_fingerprint = format!("{}:{}", source, request);
+    }
+    // 彗星对齐逐帧预平移: spec frame_offsets=dx,dy;dx,dy;...
+    // 环境变量 SF_FRAME_OFFSETS 同格式兜底 (主机 A/B)。解析失败
+    // 的段跳过; 全空 = 关, 既有路径不变。
+    let offsets_text = spec.get("frame_offsets").map(|v| v.to_string())
+        .or_else(|| std::env::var("SF_FRAME_OFFSETS").ok());
+    if let Some(text) = offsets_text {
+        opt.frame_offsets = text.split(';').filter_map(|seg| {
+            let (a, b) = seg.trim().split_once(',')?;
+            Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))
+        }).collect();
+    }
+    if let Some(names) = spec.get("names_b64") {
+        opt.display_names = names
+            .split(',')
+            .map(|s| String::from_utf8_lossy(&b64_decode(s)).to_string())
+            .collect();
+    }
+    opt
+}
+
+/// 检查点身份校验的失败分类: `Invalid` = 身份/参数不一致 (必须拒绝, 不能静默继续);
+/// `Io` = 文件系统环境问题 (权限、空间等), 此时只是“断点续算不可用”, 主任务照常运行。
+#[derive(Debug)]
+enum IdentityError {
+    Invalid(String),
+    Io(String),
+    /// 目录里是**另一个任务/另一批源文件**的旧检查点 (任务编号被复用、或上次异常退出后遗留)。
+    /// 这不是错误: 旧检查点对本任务毫无用处, 清掉后按新任务从头开始。
+    Stale(String),
+}
+
+impl From<&str> for IdentityError {
+    fn from(s: &str) -> Self {
+        IdentityError::Invalid(s.to_string())
+    }
+}
+
+impl From<String> for IdentityError {
+    fn from(s: String) -> Self {
+        IdentityError::Invalid(s)
+    }
+}
+
+impl IdentityError {
+    #[cfg(test)]
+    fn into_message(self) -> String {
+        match self {
+            IdentityError::Invalid(m) | IdentityError::Io(m) | IdentityError::Stale(m) => m,
+        }
+    }
+}
+
+/// 以“不覆盖已存在目标”的语义发布文件。优先硬链接 (原子且不会替换并发创建的目标);
+/// Android 上应用私有目录的 link() 会被 SELinux 拒绝 (EACCES, v67.4 真机日志: “提交检查点身份失败：
+/// Permission denied (os error 13)”), 此时回退为 rename —— 同样原子, 内容始终完整。
+/// 回退路径在“目标已不存在”的检查与 rename 之间有极小竞态窗口; 可接受, 因为同一任务目录
+/// 只会被一个引擎任务写入, 且检查点日志自带指纹校验 (linear_checkpoint_bundle::load_generation)。
+fn publish_no_replace(
+    temp: &Path,
+    dest: &Path,
+    link: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match link(temp, dest) {
+        Ok(()) => std::fs::remove_file(temp),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            if std::fs::symlink_metadata(dest).is_ok() {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            }
+            std::fs::rename(temp, dest)
+        }
+    }
+}
+
+#[cfg(test)]
+fn validate_checkpoint_identity(spec: &Spec) -> Result<Option<String>, String> {
+    check_identity(spec).map_err(IdentityError::into_message)
+}
+
+fn check_identity(spec: &Spec) -> Result<Option<String>, IdentityError> {
+    use IdentityError::{Invalid, Io};
+    let task = match spec.get("checkpoint_task_id") {
+        Some(value) => value.parse::<i64>().map_err(|_| "检查点任务 ID 无效")?,
+        None => return Ok(None),
+    };
+    if task < 0 { return Err("检查点任务 ID 不能为负数".into()); }
+    let source = spec.get("checkpoint_source_fingerprint").ok_or("缺少源内容指纹")?;
+    let request = spec.get("checkpoint_request_fingerprint").ok_or("缺少请求指纹")?;
+    let valid_hash = |v: &str| v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !valid_hash(source) || !valid_hash(request) {
+        return Err("检查点身份指纹格式无效".into());
+    }
+    let dir = Path::new(spec.get("checkpoint_dir").ok_or("缺少检查点目录")?);
+    if dir.as_os_str().is_empty() { return Err("检查点目录为空".into()); }
+    std::fs::create_dir_all(dir).map_err(|e| Io(format!("创建检查点身份目录失败：{}", e)))?;
+    let dir_meta = std::fs::symlink_metadata(dir).map_err(|e| Io(format!("检查检查点身份目录失败：{}", e)))?;
+    if !dir_meta.file_type().is_dir() { return Err("检查点身份目录不是普通目录".into()); }
+    let meta = dir.join("identity.v1");
+    let expected = format!("STARSTACK-CHECKPOINT-IDENTITY\n1\n{}\n{}\n{}\n", task, request, source);
+    let mismatch = || Invalid("现有检查点身份与当前任务或源文件不一致，拒绝复用".to_string());
+    match std::fs::symlink_metadata(&meta) {
+        Ok(md) => {
+            if !md.file_type().is_file() { return Err("检查点身份文件不是普通文件".into()); }
+            let actual = std::fs::read_to_string(&meta).map_err(|e| Io(format!("读取检查点身份失败：{}", e)))?;
+            if actual != expected {
+                return Err(IdentityError::Stale("目录里是另一个任务或另一批源文件的旧检查点".to_string()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos()).unwrap_or(0);
+            let temp = dir.join(format!("identity.v1.{}.{}.part", std::process::id(), nonce));
+            let write_result = (|| -> Result<(), IdentityError> {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)
+                    .map_err(|e| Io(format!("创建检查点身份临时文件失败：{}", e)))?;
+                file.write_all(expected.as_bytes()).map_err(|e| Io(format!("写入检查点身份失败：{}", e)))?;
+                file.sync_all().map_err(|e| Io(format!("同步检查点身份失败：{}", e)))?;
+                match publish_no_replace(&temp, &meta, &|a, b| std::fs::hard_link(a, b)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        // 并发写入者先一步提交: 内容一致则等同成功, 否则拒绝复用。
+                        let actual = std::fs::read_to_string(&meta)
+                            .map_err(|e| Io(format!("读取检查点身份失败：{}", e)))?;
+                        if actual != expected { return Err(mismatch()); }
+                    }
+                    Err(e) => return Err(Io(format!("提交检查点身份失败：{}", e))),
+                }
+                if let Ok(directory) = std::fs::File::open(dir) { let _ = directory.sync_all(); }
+                Ok(())
+            })();
+            if temp.exists() { let _ = std::fs::remove_file(&temp); }
+            write_result?;
+        }
+        Err(e) => return Err(Io(format!("检查检查点身份文件失败：{}", e))),
+    }
+    Ok(Some(format!("task={} source={}", task, &source[..16])))
+}
+
+/// 相邻帧拍摄间隔说明 (按引擎帧序)。读不到时间的帧跳过; 全读不到则返回空串。
+fn capture_gap_note(paths: &[PathBuf], names: &[String]) -> String {
+    let times: Vec<Option<f64>> = paths.iter().map(|p| dng::read_capture_secs(p)).collect();
+    gap_note_from_times(&times, names)
+}
+
+fn gap_note_from_times(times: &[Option<f64>], names: &[String]) -> String {
+    let mut gaps: Vec<(usize, f64)> = Vec::new(); // (后一帧的帧序, 间隔秒)
+    let mut prev: Option<(usize, f64)> = None;
+    for (i, t) in times.iter().enumerate() {
+        if let Some(t) = *t {
+            if let Some((_, pt)) = prev {
+                gaps.push((i, t - pt));
+            }
+            prev = Some((i, t));
+        }
+    }
+    if gaps.is_empty() {
+        return String::new();
+    }
+    let label = |i: usize| names.get(i).cloned().unwrap_or_else(|| format!("帧序 {}", i));
+    let line: Vec<String> = gaps.iter().map(|(_, g)| format!("{:+.1}", g)).collect();
+    let mut out = format!("拍摄时间间隔 (按引擎帧序相邻, 秒): {}\n", line.join(" "));
+    if gaps.iter().any(|(_, g)| *g < 0.0) {
+        out.push_str("  [提示] 帧序与拍摄先后不一致 (出现负间隔), 对齐按帧序链式传递时可能多绕路。\n");
+    }
+    let mut abs: Vec<f64> = gaps.iter().map(|(_, g)| g.abs()).collect();
+    abs.sort_by(|a, b| a.total_cmp(b));
+    let med = abs[abs.len() / 2];
+    if med > 0.0 && abs.len() >= 3 {
+        for (i, g) in &gaps {
+            if g.abs() > 2.0 * med && g.abs() >= med + 3.0 {
+                out.push_str(&format!(
+                    "  [提示] {} 与前一张相隔 {:.0} 秒, 是中位间隔 {:.0} 秒的 {:.1} 倍——两者之间可能缺了照片, 链式对齐的相邻重叠变少。\n",
+                    label(*i), g.abs(), med, g.abs() / med
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 清理遗留的旧检查点目录。只在路径含 `starstack_checkpoints` 这一级 (应用约定的检查点根)
+/// 且目标是普通目录 (非符号链接) 时才删; 否则拒绝删除, 由调用方降级为"本次不续算"。
+fn reset_stale_checkpoint_dir(dir: &Path) -> Result<(), String> {
+    let in_root = dir.components().any(|c| c.as_os_str() == "starstack_checkpoints");
+    if !in_root {
+        return Err("检查点目录不在应用约定的检查点根目录下，未清理".to_string());
+    }
+    let md = std::fs::symlink_metadata(dir).map_err(|e| format!("检查旧检查点目录失败：{}", e))?;
+    if !md.file_type().is_dir() {
+        return Err("旧检查点目录不是普通目录，未清理".to_string());
+    }
+    std::fs::remove_dir_all(dir).map_err(|e| format!("清理旧检查点失败：{}", e))
+}
+
+/// `check_identity` + 旧检查点自动清理。返回 (身份串, 说明)。说明非空表示发生过清理。
+fn check_identity_or_reset(spec: &Spec) -> Result<(Option<String>, String), IdentityError> {
+    match check_identity(spec) {
+        Ok(v) => Ok((v, String::new())),
+        Err(IdentityError::Stale(why)) => {
+            let dir = Path::new(spec.get("checkpoint_dir").unwrap_or(""));
+            match reset_stale_checkpoint_dir(dir) {
+                Ok(()) => {
+                    let v = check_identity(spec)?;
+                    Ok((v, format!("已清理上一个任务遗留的检查点（{}），本次从头开始。\n", why)))
+                }
+                Err(m) => Err(IdentityError::Io(format!("{}；{}", why, m))),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// FITS 头 EXPTIME -> 有效曝光 EV (log2 秒; FITS 无 ISO/光圈口径,
+/// 同组同相机时增益比只差曝光秒)。只扫前两个 2880 头块。
+fn fits_exptime_ev(path: &Path) -> Option<f64> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 5760];
+    let n = f.read(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    for card in text.as_bytes().chunks(80) {
+        let c = String::from_utf8_lossy(card);
+        if c.starts_with("EXPTIME") {
+            let v: f64 = c[8..].trim_start_matches(['=', ' '])
+                .split('/').next()?.trim().parse().ok()?;
+            if v > 0.0 && v.is_finite() {
+                return Some(v.log2());
+            }
+            return None;
+        }
+        if c.starts_with("END     ") {
+            break;
+        }
+    }
+    None
+}
+
+fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), String> {
+    let engine = spec.get("engine").unwrap_or("linear");
+    let out_prefix = spec.get("out_prefix").ok_or("缺 out_prefix")?.to_string();
+    // 旧壳对 JPG/PNG 传 engine=8bit: 已并入线性管线 (帧种类为 argb)
+    let _ = engine;
+    // 身份不一致 → 报错; 仅文件系统环境问题 → 断点续算不可用, 主任务照常运行并如实告知。
+    let mut checkpoint_ok = true;
+    let mut ckpt_note = String::new();
+    let checkpoint_identity = match check_identity_or_reset(spec) {
+        Ok((v, note)) => {
+            ckpt_note = note;
+            v
+        }
+        Err(IdentityError::Invalid(m)) => return Err(m),
+        // Stale 已在 check_identity_or_reset 内处理; 若仍出现, 按"不可用"降级
+        Err(IdentityError::Io(m)) | Err(IdentityError::Stale(m)) => {
+            checkpoint_ok = false;
+            result.set("checkpoint_unavailable_b64", &b64_encode(m.as_bytes()));
+            None
+        }
+    };
+    if !ckpt_note.is_empty() {
+        result.set("checkpoint_reset_b64", &b64_encode(ckpt_note.as_bytes()));
+    }
+    if let Some(identity) = checkpoint_identity.as_deref() {
+        result.set("checkpoint_identity", identity);
+    }
+    let mut opt = lin_options(spec);
+    // HDR 增益真值: spec 未注入 frame_ev 时读文件头 EXIF/EXPTIME
+    // (argb 已成像帧无 EXIF 通道, 留 None 走星流量估计并在摘要明示)。
+    if opt.hdr_bracket && opt.frame_ev.is_empty() {
+        opt.frame_ev = spec.frames.iter().map(|(kind, path)| {
+            let k = kind.split('@').next().unwrap_or(kind.as_str());
+            match k {
+                "raw" | "dng" => dng::read_exposure_ev(Path::new(path)),
+                "fits" => fits_exptime_ev(Path::new(path)),
+                _ => None,
+            }
+        }).collect();
+    }
+    if !checkpoint_ok {
+        opt.checkpoint_dir = None;
+        opt.checkpoint_fingerprint.clear();
+    }
+    let w_spec = spec.get_i32("width", 0);
+    let h_spec = spec.get_i32("height", 0);
+    // 构建帧源
+    let kinds: Vec<&str> = spec.frames.iter()
+        .map(|(k, _)| k.split('@').next().unwrap_or(k.as_str())).collect();
+    let all_dng = kinds.iter().all(|k| *k == "dng");
+    let all_argb = kinds.iter().all(|k| *k == "argb");
+    let all_f16 = kinds.iter().all(|k| *k == "f16");
+    let all_fits = !kinds.is_empty() && kinds.iter().all(|k| *k == "fits");
+    // 相机 RAW 直读: frame=raw:<path> (NEF/CR3/ARW/RAF/ORF/RW2/PEF...)
+    let all_raw = !kinds.is_empty() && kinds.iter().all(|k| *k == "raw");
+    // 第二梯队 6: RAW/DNG/JPG 混合帧组统一线性管线 (MixedSource
+    // 逐帧尺寸/方向归一), 混选不再报错。FITS 仍须整组 (线性科学
+    // 数据与已成像帧色域/位深口径不同, 混入无物理意义)。
+    if kinds.iter().any(|k| *k == "fits") && !all_fits {
+        return Err("FITS 须整组使用，不能与 RAW/DNG/JPG 混合；请分组处理。".into());
+    }
+    // 校准帧: 亮场含 DNG/相机 RAW 时生效 (混合组中 JPG 帧同样在
+    // 线性域受平场/主暗场校正, 摘要注明为近似); 纯 JPG/FITS 组
+    // 带校准键明确报错, 不静默忽略用户显式选择的帧。
+    let has_raw_light = kinds.iter().any(|k| *k == "dng" || *k == "raw");
+    if !has_raw_light
+        && (!calib_list(spec, "calib_dark").is_empty()
+            || !calib_list(spec, "calib_bias").is_empty()
+            || !calib_list(spec, "calib_flat").is_empty())
+    {
+        return Err("校准帧（暗场/偏置/平场）需要亮场含 DNG 或相机 RAW；当前帧组为纯 JPG/PNG/FITS，校准无法生效。请去掉校准帧，或加入 RAW 亮场。".into());
+    }
+    // 深空主暗场全量相减 (opt-in): spec dark_subtract=1 或 env
+    // SF_DARK_SUBTRACT=1; env =0 强制关 (A/B 回旧语义)。默认关 =
+    // 既有语义 (暗/偏置只做坏点修补、平场粗网格) 逐字节不变。
+    let dark_subtract = match std::env::var("SF_DARK_SUBTRACT").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => spec.get_bool("dark_subtract", false),
+    };
+    if dark_subtract
+        && calib_list(spec, "calib_dark").is_empty()
+        && calib_list(spec, "calib_bias").is_empty()
+    {
+        return Err("已开启主暗场相减 (dark_subtract) 但未选择暗场/偏置帧; 请先选暗场帧 (深空同曝光同温), 或关闭该开关。".into());
+    }
+    let mut prog2 = |d: i32, t: i32, s: &str| prog(d, t, s);
+    // diag: 逐帧顺时针旋转角 (0=不旋转); 归一路径在 stack_mixed
+    // 内覆盖为实际值, 其余路径全 0。
+    result.set("frame_rotations",
+        &vec!["0"; spec.frames.len()].join(","));
+    // 横竖混组自动旋转: 纯 DNG/相机 RAW/JPG 组内有帧与多数帧
+    // 方向不一致 (转置或 180° 倒置) 时改走归一路径, 画布取多数
+    // 帧尺寸/方向, 只旋转少数帧; 无混组时走原路径逐字节不变。
+    // 同宽高比不同分辨率仍按旧口径报错 (不借旋转路径静默缩放)。
+    if pure_group_needs_rotation(spec) {
+        return stack_mixed(spec, result, &mut opt, w_spec, h_spec,
+            dark_subtract, &ckpt_note, &out_prefix, true, &mut prog2);
+    }
+    if all_dng {
+        let paths: Vec<PathBuf> = spec.frames.iter().map(|(_, p)| PathBuf::from(p)).collect();
+        let mut src = DngSource::new(paths, opt.hot_filter)?;
+        // 探测失败的 DNG 帧必须有回退: 壳应把它们标为 argb 帧; 若仍标 dng 且不支持, 报错
+        for (i, p) in src.probes.iter().enumerate() {
+            if !p.supported {
+                return Err(format!(
+                    "第 {} 张 DNG 不受支持 ({})，且未提供预览回退帧。",
+                    i + 1,
+                    p.reason.clone().unwrap_or_default()
+                ));
+            }
+        }
+        let vignette = spec.get_bool("vignette", true);
+        if !vignette {
+            strip_gain_maps(&mut src);
+        }
+        let dark_paths = calib_list(spec, "calib_dark");
+        let bias_paths = calib_list(spec, "calib_bias");
+        let flat_paths = calib_list(spec, "calib_flat");
+        if dark_paths.is_empty() && bias_paths.is_empty() && flat_paths.is_empty() {
+            let (cache_note, reserved) = maybe_enable_cache(&mut src, &opt.temp_dir);
+            opt.space_reserved_bytes = reserved;
+            let cache_guard = src.cache_tag().map(|(dir, tag)| DngCacheCleanup {
+                dir, tag, frames: src.paths.len(),
+            });
+            let rr = linear::stack(&mut src, &opt, &mut prog2);
+            drop(cache_guard);
+            let mut r = rr?;
+            r.summary.insert_str(0, &format!("{}{}{}", ckpt_note, cache_note, src.probes[0].lens_note));
+            let gaps = capture_gap_note(&src.paths, &opt.display_names);
+            r.summary.push_str(&gaps);
+            return finish_linear(result, r, &out_prefix);
+        }
+        let (w, h) = (linear::LinearSource::width(&src), linear::LinearSource::height(&src));
+        let (cal, note, defects) = build_calib(&dark_paths, &bias_paths, &flat_paths, w, h, src.probes[0].orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
+        let mut light = DngSource::new(src.paths.clone(), opt.hot_filter)?;
+        light.defects = defects;
+        if !vignette {
+            strip_gain_maps(&mut light);
+        }
+        let (cache_note, reserved) = maybe_enable_cache(&mut light, &opt.temp_dir);
+        opt.space_reserved_bytes = reserved;
+        let cache_guard = light.cache_tag().map(|(dir, tag)| DngCacheCleanup {
+            dir, tag, frames: light.paths.len(),
+        });
+        let mut csrc = calib::CalibSource::new(Box::new(light), std::sync::Arc::new(cal));
+        let rr = linear::stack(&mut csrc, &opt, &mut prog2);
+        drop(csrc);
+        drop(cache_guard);
+        let mut r = rr?;
+        r.summary.insert_str(0, &format!("{}{}{}{}", ckpt_note, note, cache_note, src.probes[0].lens_note));
+        let gaps = capture_gap_note(&src.paths, &opt.display_names);
+        r.summary.push_str(&gaps);
+        finish_linear(result, r, &out_prefix)
+    } else if all_raw {
+        #[cfg(feature = "camraw")]
+        {
+            let paths: Vec<PathBuf> = spec.frames.iter().map(|(_, p)| PathBuf::from(p)).collect();
+            let dark_paths = calib_list(spec, "calib_dark");
+            let bias_paths = calib_list(spec, "calib_bias");
+            let flat_paths = calib_list(spec, "calib_flat");
+            if dark_paths.is_empty() && bias_paths.is_empty() && flat_paths.is_empty() {
+                let mut src = crate::camraw::CameraRawSource::new(paths, opt.hot_filter)?;
+                let (cache_note, reserved) = maybe_enable_cache_camraw(&mut src, &opt.temp_dir);
+                opt.space_reserved_bytes = reserved;
+                let cache_guard = src.cache_tag().map(|(dir, tag)| DngCacheCleanup {
+                    dir, tag, frames: src.paths.len(),
+                });
+                let rr = linear::stack(&mut src, &opt, &mut prog2);
+                drop(cache_guard);
+                let mut r = rr?;
+                r.summary.insert_str(0, &cache_note);
+                finish_linear(result, r, &out_prefix)
+            } else {
+                let probe_src = crate::camraw::CameraRawSource::new(paths.clone(), opt.hot_filter)?;
+                let (w, h) = (linear::LinearSource::width(&probe_src), linear::LinearSource::height(&probe_src));
+                let light_orientation = probe_src.probes[0].orientation;
+                drop(probe_src);
+                let vignette = spec.get_bool("vignette", true);
+                let (cal, note, defects) =
+                    build_calib(&dark_paths, &bias_paths, &flat_paths, w, h, light_orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
+                let mut light = crate::camraw::CameraRawSource::new(paths, opt.hot_filter)?;
+                light.defects = defects;
+                let (cache_note, reserved) = maybe_enable_cache_camraw(&mut light, &opt.temp_dir);
+                opt.space_reserved_bytes = reserved;
+                let cache_guard = light.cache_tag().map(|(dir, tag)| DngCacheCleanup {
+                    dir, tag, frames: light.paths.len(),
+                });
+                let mut csrc = calib::CalibSource::new(Box::new(light), std::sync::Arc::new(cal));
+                let rr = linear::stack(&mut csrc, &opt, &mut prog2);
+                drop(csrc);
+                drop(cache_guard);
+                let mut r = rr?;
+                r.summary.insert_str(0, &format!("{}{}", note, cache_note));
+                finish_linear(result, r, &out_prefix)
+            }
+        }
+        #[cfg(not(feature = "camraw"))]
+        {
+            Err("此构建未启用相机 RAW 直读 (Android 默认启用; 主机 sfcli 需 --features camraw)。".into())
+        }
+    } else if all_argb && spec.frames.iter().all(|(k, _)| k == "argb") {
+        let paths: Vec<PathBuf> = spec.frames.iter().map(|(_, p)| PathBuf::from(p)).collect();
+        let mut src = ArgbLinSource::new(paths, w_spec, h_spec);
+        let r = linear::stack(&mut src, &opt, &mut prog2)?;
+        finish_linear(result, r, &out_prefix)
+    } else if all_f16 {
+        let paths: Vec<PathBuf> = spec.frames.iter().map(|(_, p)| PathBuf::from(p)).collect();
+        let mut src = F16Source::new(paths, w_spec, h_spec);
+        let r = linear::stack(&mut src, &opt, &mut prog2)?;
+        finish_linear(result, r, &out_prefix)
+    } else if all_fits {
+        let paths: Vec<PathBuf> = spec.frames.iter().map(|(_, p)| PathBuf::from(p)).collect();
+        let mut src = linear::FitsLinSource::new(paths)?;
+        let r = linear::stack(&mut src, &opt, &mut prog2)?;
+        finish_linear(result, r, &out_prefix)
+    } else {
+        stack_mixed(spec, result, &mut opt, w_spec, h_spec, dark_subtract, &ckpt_note, &out_prefix, false, &mut prog2)
+    }
+}
+
+/// 解析混合帧 kind: dng | raw | argb | argb@宽x高 | argb@宽x高@EXIF方向。
+fn parse_frame_kind(kind: &str, path: &str) -> Result<FrameKind, String> {
+    let mut parts = kind.split('@');
+    match parts.next().unwrap_or("") {
+        "dng" => Ok(FrameKind::Dng(PathBuf::from(path))),
+        #[cfg(feature = "camraw")]
+        "raw" => Ok(FrameKind::Raw(PathBuf::from(path))),
+        #[cfg(not(feature = "camraw"))]
+        "raw" => Err("此构建未启用相机 RAW 直读 (Android 默认启用; 主机 sfcli 需 --features camraw)。".into()),
+        "argb" => {
+            let dims = match parts.next() {
+                Some(d) => {
+                    let (w, h) = d.split_once('x')
+                        .and_then(|(w, h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))
+                        .ok_or_else(|| format!("argb 帧尺寸声明无效: {}", kind))?;
+                    if w <= 0 || h <= 0 {
+                        return Err(format!("argb 帧尺寸声明无效: {}", kind));
+                    }
+                    Some((w, h))
+                }
+                None => None,
+            };
+            let ori = parts.next().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+            Ok(FrameKind::Argb(PathBuf::from(path), dims, ori))
+        }
+        other => Err(format!("未知帧种类: {}", other)),
+    }
+}
+
+/// 纯组 (全 DNG / 全相机 RAW / 全 JPG·ARGB) 是否含与多数帧方向
+/// 不一致的帧。探测失败/尺寸未知时返回 false, 交原路径报错,
+/// 不在此掩盖不支持帧的明确错误。
+fn pure_group_needs_rotation(spec: &Spec) -> bool {
+    if spec.frames.len() < 2 {
+        return false;
+    }
+    let base = |k: &str| k.split('@').next().unwrap_or(k).to_string();
+    let kind0 = base(&spec.frames[0].0);
+    if !matches!(kind0.as_str(), "dng" | "raw" | "argb")
+        || spec.frames.iter().any(|(k, _)| base(k) != kind0)
+    {
+        return false;
+    }
+    let mut infos: Vec<((i32, i32), i32)> = Vec::with_capacity(spec.frames.len());
+    for (kind, path) in &spec.frames {
+        let info = match kind0.as_str() {
+            "dng" => std::fs::read(path).ok().and_then(|data| {
+                let p = dng::probe(&data);
+                if p.supported {
+                    Some(((p.display_width, p.display_height), p.orientation))
+                } else {
+                    None
+                }
+            }),
+            "raw" => {
+                #[cfg(feature = "camraw")]
+                {
+                    crate::camraw::probe(Path::new(path))
+                        .and_then(|m| crate::camraw::meta_to_probe(&m))
+                        .ok()
+                        .map(|p| ((p.display_width, p.display_height), p.orientation))
+                }
+                #[cfg(not(feature = "camraw"))]
+                {
+                    None
+                }
+            }
+            _ => match parse_frame_kind(kind, path) {
+                Ok(FrameKind::Argb(_, Some(dims), ori)) => Some((dims, ori)),
+                _ => None,
+            },
+        };
+        match info {
+            Some(v) if v.0.0 > 0 && v.0.1 > 0 => infos.push(v),
+            _ => return false,
+        }
+    }
+    let dims: Vec<(i32, i32)> = infos.iter().map(|v| v.0).collect();
+    let Some(canvas) = majority_dims(&dims) else { return false };
+    // 画布方向: 画布尺寸帧的多数 EXIF (并列取最早)。
+    let mut canvas_ori = 0i32;
+    let mut best = 0usize;
+    for (i, &(d, ori)) in infos.iter().enumerate() {
+        if d != canvas || linear::orientation_angle_deg(ori).is_none()
+            || infos[..i].iter().any(|&(_, o)| o == ori)
+        {
+            continue;
+        }
+        let count = infos.iter().filter(|&&(dd, o)| dd == canvas && o == ori).count();
+        if count > best {
+            best = count;
+            canvas_ori = ori;
+        }
+    }
+    infos.iter().any(|&((nw, nh), ori)| {
+        match rotation_correction_deg(ori, canvas_ori) {
+            // 镜像性不一致也走归一路径, 由其明确报错。
+            Err(_) => true,
+            Ok(Some(deg)) => deg != 0,
+            Ok(None) => {
+                // 方向未知: 宽高比与画布互为转置才算横竖混组。
+                let aspect = nw as f64 / nh as f64;
+                let canvas_aspect = canvas.0 as f64 / canvas.1 as f64;
+                (nw, nh) != canvas
+                    && (1.0 / aspect - canvas_aspect).abs() / canvas_aspect <= 0.02
+                    && (aspect - canvas_aspect).abs() / canvas_aspect > 0.02
+            }
+        }
+    })
+}
+
+/// 混合帧组堆栈 (RAW/DNG/JPG 任意组合, 含纯组横竖混组经此归一)。
+/// pure_rotate=true 为纯组自动旋转: 画布取多数帧 (忽略 spec
+/// width/height 的首帧/最大帧口径), 曝光匹配/背景归一不默认
+/// 开启 (与未混组同口径, 成片同档)。
+#[allow(clippy::too_many_arguments)]
+fn stack_mixed(
+    spec: &Spec,
+    result: &mut JobResult,
+    opt: &mut LinOptions,
+    w_spec: i32,
+    h_spec: i32,
+    dark_subtract: bool,
+    ckpt_note: &str,
+    out_prefix: &str,
+    pure_rotate: bool,
+    prog: &mut dyn FnMut(i32, i32, &str),
+) -> Result<(), String> {
+    let frames: Vec<FrameKind> = spec.frames.iter()
+        .map(|(k, p)| parse_frame_kind(k, p))
+        .collect::<Result<_, _>>()?;
+    let (mut n_dng, mut n_raw, mut n_argb) = (0usize, 0usize, 0usize);
+    for f in &frames {
+        match f {
+            FrameKind::Dng(_) => n_dng += 1,
+            #[cfg(feature = "camraw")]
+            FrameKind::Raw(_) => n_raw += 1,
+            FrameKind::Argb(_, _, _) => n_argb += 1,
+        }
+    }
+    let mut src = MixedSource::new(frames, opt.hot_filter)?;
+    if !spec.get_bool("vignette", true) {
+        if let Some(d) = src.dng_mut() {
+            strip_gain_maps(d);
+        }
+    }
+    if pure_rotate {
+        // 画布已是多数帧尺寸/方向 (MixedSource 缺省), 不被 spec
+        // 的首帧/最大帧尺寸覆盖成少数帧方向。
+        if src.w <= 0 || src.h <= 0 {
+            return Err("横竖混组画布尺寸未确定 (帧尺寸未知)".into());
+        }
+    } else if w_spec != 0 || h_spec != 0 {
+        src.set_canvas(w_spec, h_spec)?;
+    } else if src.w <= 0 || src.h <= 0 {
+        return Err("混合帧组首帧为未声明尺寸的预览图，且任务未提供有效画布尺寸".into());
+    }
+    // 混合组默认开启曝光匹配 + 背景归一 (不同格式/曝光的亮度口径
+    // 必须对齐; spec 显式 exposure_match=0 / norm_bg=0 可关)。
+    // 纯组自动旋转与未混组同口径 (lin_options 缺省: 曝光匹配关、
+    // 背景归一开), 不因走归一路径改变成片口径。
+    opt.exposure_match = spec.get_bool("exposure_match", !pure_rotate);
+    opt.normalize_bg = spec.get_bool("norm_bg", true);
+    let rotations = src.frame_rotations();
+    result.kv.retain(|(k, _)| k != "frame_rotations");
+    result.set("frame_rotations",
+        &rotations.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","));
+    let mut note = if pure_rotate {
+        format!(
+            "横竖混组自动旋转: DNG {} 张 / 相机RAW {} 张 / JPG·PNG {} 张, 画布 {}×{} (多数帧方向, 统一线性管线)\n",
+            n_dng, n_raw, n_argb, src.w, src.h
+        )
+    } else {
+        format!(
+            "混合帧组: DNG {} 张 / 相机RAW {} 张 / JPG·PNG {} 张, 画布 {}×{} (统一线性管线)\n",
+            n_dng, n_raw, n_argb, src.w, src.h
+        )
+    };
+    note.push_str(&format!(
+        "逐帧旋转角 (顺时针, 0=不旋转): {}\n",
+        rotations.iter().enumerate()
+            .map(|(i, d)| format!("第{}帧 {}°", i + 1, d))
+            .collect::<Vec<_>>().join("; ")
+    ));
+    let normalized = src.normalized_frames();
+    if normalized.is_empty() {
+        note.push_str("尺寸/方向归一: 全部帧与画布同尺寸直通\n");
+    } else {
+        note.push_str(&format!(
+            "尺寸/方向归一 (旋转后同尺寸逐像素精确, 余者线性域双线性): {}\n",
+            normalized.join("; ")));
+    }
+    if n_argb > 0 && (n_dng + n_raw) > 0 {
+        note.push_str("色域注明: JPG/PNG 为已成像 sRGB (白平衡/色调曲线已烘焙、色域裁到 sRGB、8位量化), 线性化后与 RAW 线性数据同管线; RAW 高光与广色域在 JPG 帧中不可恢复, 曝光匹配与背景归一已默认开启对齐亮度口径\n");
+    }
+    // 解码缓存: DNG/RAW 子源各一份 (tag 后缀区分, 防同名覆盖)
+    let mut guards: Vec<DngCacheCleanup> = Vec::new();
+    let mut reserved = 0i64;
+    if let Some(d) = src.dng_mut() {
+        let (cache_note, r) = maybe_enable_cache_tagged(d, &opt.temp_dir, "d");
+        note.push_str(&cache_note);
+        reserved = reserved.max(r);
+        if let Some((dir, tag)) = d.cache_tag() {
+            guards.push(DngCacheCleanup { dir, tag, frames: d.paths.len() });
+        }
+    }
+    #[cfg(feature = "camraw")]
+    if let Some(r) = src.raw_mut() {
+        let (cache_note, rr) = maybe_enable_cache_camraw_tagged(r, &opt.temp_dir, "r");
+        note.push_str(&cache_note);
+        reserved = reserved.max(rr);
+        if let Some((dir, tag)) = r.cache_tag() {
+            guards.push(DngCacheCleanup { dir, tag, frames: r.paths.len() });
+        }
+    }
+    opt.space_reserved_bytes = reserved;
+    let dark_paths = calib_list(spec, "calib_dark");
+    let bias_paths = calib_list(spec, "calib_bias");
+    let flat_paths = calib_list(spec, "calib_flat");
+    let vignette = spec.get_bool("vignette", true);
+    let mut prog2 = |d: i32, t: i32, s: &str| prog(d, t, s);
+    let rr = if dark_paths.is_empty() && bias_paths.is_empty() && flat_paths.is_empty() {
+        linear::stack(&mut src, opt, &mut prog2)
+    } else {
+        // 校准主帧须变换到画布 (多数帧) 方向, 不是首帧方向:
+        // 首帧横幅时按首帧方向建主帧会与竖画布逐像素错位。
+        let light_orientation = if src.canvas_orientation() != 0 {
+            src.canvas_orientation()
+        } else {
+            (0..src.count())
+                .map(|i| src.frame_orientation(i))
+                .find(|&o| o != 0)
+                .unwrap_or(1)
+        };
+        let (cal, cal_note, defects) = build_calib(
+            &dark_paths, &bias_paths, &flat_paths, src.w, src.h,
+            light_orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
+        note.push_str(&cal_note);
+        if n_argb > 0 {
+            note.push_str("校准注明: 平场/主暗场按画布逐像素作用于全部帧, JPG 帧为已成像数据, 该校正对其为近似\n");
+        }
+        src.set_defects(defects);
+        let mut csrc = calib::CalibSource::new(Box::new(src), std::sync::Arc::new(cal));
+        let r = linear::stack(&mut csrc, opt, &mut prog2);
+        drop(csrc);
+        r
+    };
+    drop(guards);
+    let mut r = rr?;
+    r.summary.insert_str(0, &format!("{}{}", ckpt_note, note));
+    finish_linear(result, r, out_prefix)
+}
+
+#[cfg(test)]
+mod checkpoint_identity_tests {
+    use super::{check_identity, publish_no_replace, validate_checkpoint_identity, IdentityError, Spec};
+    use std::path::Path;
+    use std::collections::HashMap;
+
+    #[test]
+    fn pure_group_rotation_detection() {
+        use super::pure_group_needs_rotation;
+        let mk = |frames: Vec<(&str, &str)>| Spec {
+            kv: HashMap::new(),
+            frames: frames.into_iter()
+                .map(|(k, p)| (k.to_string(), p.to_string())).collect(),
+            group_frames: Vec::new(),
+        };
+        // 纯 JPG 首帧横幅、其余竖幅 (EXIF 6) -> 需旋转。
+        assert!(pure_group_needs_rotation(&mk(vec![
+            ("argb@4096x3072@1", "a"), ("argb@3072x4096@6", "b"),
+            ("argb@3072x4096@6", "c")])));
+        // 同尺寸 180° 倒置 -> 需旋转。
+        assert!(pure_group_needs_rotation(&mk(vec![
+            ("argb@4096x3072@1", "a"), ("argb@4096x3072@3", "b"),
+            ("argb@4096x3072@1", "c")])));
+        // 全同方向 -> 不走归一 (原路径逐字节不变)。
+        assert!(!pure_group_needs_rotation(&mk(vec![
+            ("argb@3072x4096@6", "a"), ("argb@3072x4096@6", "b")])));
+        // 同宽高比不同分辨率 -> 不借旋转路径缩放, 旧口径处理。
+        assert!(!pure_group_needs_rotation(&mk(vec![
+            ("argb@4096x3072@1", "a"), ("argb@2048x1536@1", "b")])));
+        // 混合种类不算纯组 (走既有混合路径)。
+        assert!(!pure_group_needs_rotation(&mk(vec![
+            ("argb@4096x3072@1", "a"), ("dng", "b")])));
+        // 未声明尺寸的 argb 无方向信息 -> 不判定。
+        assert!(!pure_group_needs_rotation(&mk(vec![
+            ("argb", "a"), ("argb", "b")])));
+    }
+
+    fn spec(dir: &std::path::Path, source: &str) -> Spec {
+        let mut kv = HashMap::new();
+        kv.insert("checkpoint_task_id".into(), "42".into());
+        kv.insert("checkpoint_source_fingerprint".into(), source.into());
+        kv.insert("checkpoint_request_fingerprint".into(), "b".repeat(64));
+        kv.insert("checkpoint_dir".into(), dir.to_string_lossy().into_owned());
+        Spec { kv, frames: Vec::new(), group_frames: Vec::new() }
+    }
+
+    #[test]
+    fn identity_is_created_then_reused_only_for_same_inputs() {
+        let dir = std::env::temp_dir().join(format!("sf-checkpoint-id-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let first = spec(&dir, &"a".repeat(64));
+        assert!(validate_checkpoint_identity(&first).unwrap().is_some());
+        assert!(validate_checkpoint_identity(&first).unwrap().is_some());
+        let changed = spec(&dir, &"c".repeat(64));
+        assert!(validate_checkpoint_identity(&changed).unwrap_err().contains("旧检查点"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_checkpoint_from_another_task_is_reset_not_fatal() {
+        use super::check_identity_or_reset;
+        let root = std::env::temp_dir().join(format!("sf-stale-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = root.join("starstack_checkpoints").join("task_1").join("native");
+        // 旧任务 (66 帧那次) 留下的目录: 身份 + 一个子目录里的检查点碎片
+        let old = spec(&dir, &"a".repeat(64));
+        assert!(validate_checkpoint_identity(&old).unwrap().is_some());
+        std::fs::create_dir_all(dir.join("gen")).unwrap();
+        std::fs::write(dir.join("gen").join("junk.bin"), b"x").unwrap();
+        // 新任务: 源指纹不同 -> 旧的 check_identity 会拒绝, 现在应清理后成功
+        let new = spec(&dir, &"c".repeat(64));
+        assert!(validate_checkpoint_identity(&new).is_err());
+        let (id, note) = check_identity_or_reset(&new).map_err(|e| e.into_message()).unwrap();
+        assert!(id.is_some());
+        assert!(note.contains("已清理"), "note={}", note);
+        assert!(!dir.join("gen").exists(), "旧碎片应被清掉");
+        assert!(validate_checkpoint_identity(&new).unwrap().is_some(), "新身份应已写入");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_reset_refuses_directories_outside_the_checkpoint_root() {
+        use super::check_identity_or_reset;
+        let dir = std::env::temp_dir().join(format!("sf-notroot-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let old = spec(&dir, &"a".repeat(64));
+        assert!(validate_checkpoint_identity(&old).unwrap().is_some());
+        std::fs::write(dir.join("keep.txt"), b"x").unwrap();
+        let new = spec(&dir, &"c".repeat(64));
+        // 不在 starstack_checkpoints 下: 不删, 降级为 Io (本次不续算, 任务照跑)
+        match check_identity_or_reset(&new) {
+            Err(IdentityError::Io(m)) => assert!(m.contains("未清理"), "m={}", m),
+            other => panic!("应降级为 Io, 实际 {:?}", other.map(|_| ())),
+        }
+        assert!(dir.join("keep.txt").exists(), "目录外约定之外的内容不得被删");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gap_note_flags_a_missing_stretch_of_photos() {
+        use super::gap_note_from_times;
+        let names: Vec<String> = (0..6).map(|i| format!("第{}张", i)).collect();
+        let t = |v: &[f64]| v.iter().map(|x| Some(*x)).collect::<Vec<_>>();
+        let even = gap_note_from_times(&t(&[0.0, 12.0, 24.0, 36.0, 48.0, 60.0]), &names);
+        assert!(even.contains("+12.0") && !even.contains("[提示]"), "{}", even);
+        let gap = gap_note_from_times(&t(&[0.0, 12.0, 24.0, 36.0, 48.0, 180.0]), &names);
+        assert!(gap.contains("第5张") && gap.contains("可能缺了照片"), "{}", gap);
+        assert!(gap_note_from_times(&[None, None], &names).is_empty());
+    }
+
+    #[test]
+    fn publish_falls_back_to_rename_when_hard_links_are_denied() {
+        let dir = std::env::temp_dir().join(format!("sf-publish-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let denied = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let (temp, dest) = (dir.join("a.part"), dir.join("a"));
+        std::fs::write(&temp, "payload").unwrap();
+        publish_no_replace(&temp, &dest, &denied).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "payload");
+        assert!(!temp.exists());
+        // 目标已存在时, 回退路径不得覆盖
+        std::fs::write(&temp, "other").unwrap();
+        let e = publish_no_replace(&temp, &dest, &denied).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "payload");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn io_failure_is_classified_as_unavailable_not_invalid() {
+        // 把检查点目录指到一个“普通文件”之下, create_dir_all 必然失败 (环境类错误)
+        let base = std::env::temp_dir().join(format!("sf-ckpt-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let blocker = base.join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        let input = spec(&blocker.join("sub"), &"a".repeat(64));
+        assert!(matches!(check_identity(&input), Err(IdentityError::Io(_))));
+        // 身份不一致 = 旧检查点属于别的任务 (Stale, 由上层清理后重来), 不再是致命错误
+        let dir = base.join("ok");
+        let first = spec(&dir, &"a".repeat(64));
+        assert!(check_identity(&first).is_ok());
+        let changed = spec(&dir, &"c".repeat(64));
+        assert!(matches!(check_identity(&changed), Err(IdentityError::Stale(_))));
+        // 参数本身非法才是 Invalid
+        let mut bad = spec(&dir, &"a".repeat(64));
+        bad.kv.insert("checkpoint_task_id".into(), "-3".into());
+        assert!(matches!(check_identity(&bad), Err(IdentityError::Invalid(_))));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_symlink_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("sf-checkpoint-link-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.with_extension("outside");
+        std::fs::write(&outside, "not an identity").unwrap();
+        symlink(&outside, dir.join("identity.v1")).unwrap();
+        let input = spec(&dir, &"a".repeat(64));
+        assert!(validate_checkpoint_identity(&input).unwrap_err().contains("普通文件"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(outside);
+    }
+}
+
+/// DNG 缓存作用域守卫。放在 job 层而非 DngSource 上，避免并行 fork
+/// 的多个帧源共享同一缓存时，任一 worker Drop 就提前删除其他 worker 的文件。
+struct DngCacheCleanup {
+    dir: PathBuf,
+    tag: String,
+    frames: usize,
+}
+
+impl Drop for DngCacheCleanup {
+    fn drop(&mut self) {
+        linear::clear_dng_cache(&self.dir, &self.tag, self.frames);
+    }
+}
+
+/// 解码缓存: 空间充足时启用 (每帧 W×H×2 字节), 返回摘要行。
+/// DNG 与相机 RAW 共用空间判定; 相机 RAW 无分带熵解码, 无缓存
+/// 时累积每带每帧整帧重解 LibRaw, 缓存收益远大于 DNG。
+/// 启用解码缓存所需的可用空间: 缓存本体 + BandStore 峰值估算
+/// (64 B/px; 实测峰值 59 B/px, 见 cache-threshold PEAK-REPORT)
+/// + 固定预留。预留覆盖产物文件 (argb+weakmask+f16 约 11 B/px,
+/// 且在缓存清理后才写)、掩版/规格等小文件与文件系统余量;
+/// 实测 10 张 NEF 峰值 = 缓存 467 + BandStore 1378 MiB, 预留
+/// 本身未被占用, 256 MiB 足够。注意: 检查点 generation
+/// (旧+新约 100 B/px) 不在本公式内, 由 linear 层单独判定
+/// (空间不够时优先保缓存、自动关检查点)。
+pub(crate) fn cache_need_bytes(width: i32, height: i32, frames: usize) -> i64 {
+    let px = width as i64 * height as i64;
+    px * 2 * frames as i64 + px * 64 + (256 << 20)
+}
+
+fn cache_decision(width: i32, height: i32, frames: usize, dir: &std::path::Path) -> (Option<String>, String) {
+    if std::env::var("SF_NO_DECODE_CACHE").is_ok() || frames == 0 {
+        return (None, String::new());
+    }
+    let need = width as i64 * height as i64 * 2 * frames as i64;
+    let total = cache_need_bytes(width, height, frames);
+    let free = linear::statvfs_free(dir);
+    if free <= 0 || free < total {
+        return (None, format!(
+            "解码缓存: 未启用 (可用空间 {} MB 不足, 需约 {} MB)\n",
+            free.max(0) >> 20,
+            total >> 20
+        ));
+    }
+    let tag = format!(
+        "{:x}{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        std::process::id()
+    );
+    (Some(tag), format!("解码缓存: 已启用 (每帧只做一次熵解码, 约 {} MB 临时文件, 结束后自动清理)\n", need >> 20))
+}
+
+/// 返回 (摘要行, 缓存门槛字节)。门槛量无论缓存是否启用都报给
+/// linear 层做检查点空间判定 (优先保缓存的口径)。
+fn maybe_enable_cache(src: &mut DngSource, dir: &std::path::Path) -> (String, i64) {
+    maybe_enable_cache_tagged(src, dir, "")
+}
+fn maybe_enable_cache_tagged(src: &mut DngSource, dir: &std::path::Path, suffix: &str) -> (String, i64) {
+    if src.probes.is_empty() {
+        return (String::new(), 0);
+    }
+    let (w, h, n) = (src.probes[0].width, src.probes[0].height, src.paths.len());
+    let (tag, note) = cache_decision(w, h, n, dir);
+    if let Some(tag) = tag {
+        src.enable_cache(dir, &format!("{}{}", tag, suffix));
+    }
+    (note, cache_need_bytes(w, h, n))
+}
+
+#[cfg(feature = "camraw")]
+fn maybe_enable_cache_camraw(src: &mut crate::camraw::CameraRawSource, dir: &std::path::Path) -> (String, i64) {
+    maybe_enable_cache_camraw_tagged(src, dir, "")
+}
+#[cfg(feature = "camraw")]
+fn maybe_enable_cache_camraw_tagged(src: &mut crate::camraw::CameraRawSource, dir: &std::path::Path, suffix: &str) -> (String, i64) {
+    if src.probes.is_empty() {
+        return (String::new(), 0);
+    }
+    let (w, h, n) = (src.probes[0].width, src.probes[0].height, src.paths.len());
+    let (tag, note) = cache_decision(w, h, n, dir);
+    if let Some(tag) = tag {
+        src.enable_cache(dir, &format!("{}{}", tag, suffix));
+    }
+    (note, cache_need_bytes(w, h, n))
+}
+
+#[cfg(test)]
+mod cache_need_tests {
+    use super::cache_need_bytes;
+
+    #[test]
+    fn cache_need_matches_measured_thresholds() {
+        // NEF 6064x4040: 缓存 46.7 MiB/帧 + BandStore 估算 1495 MiB + 预留 256 MiB
+        assert_eq!(cache_need_bytes(6064, 4040, 10) >> 20, 2218);
+        assert_eq!(cache_need_bytes(6064, 4040, 90) >> 20, 5956);
+        // 手机 DNG 4096x3072 x90
+        assert_eq!(cache_need_bytes(4096, 3072, 90) >> 20, 3184);
+    }
+}
+
+fn calib_list(spec: &Spec, key: &str) -> Vec<PathBuf> {
+    spec.get(key)
+        .map(|v| v.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect())
+        .unwrap_or_default()
+}
+
+/// 读取校正帧: 暗场(或偏置) → 坏点表; 平场(可再扣偏置) → 除。
+fn strip_gain_maps(src: &mut DngSource) {
+    for p in src.probes.iter_mut() {
+        p.gain_maps = Default::default();
+        p.lens_note = p.lens_note.replace("已用于暗角校正", "暗角校正已关闭");
+    }
+}
+
+/// 校准帧分类: true = DNG 原生可读, false = 相机 RAW 直读。
+fn calib_is_dng(path: &Path) -> bool {
+    match std::fs::read(path) {
+        Ok(data) => dng::probe(&data).supported,
+        Err(_) => false,
+    }
+}
+
+/// 校准帧源: 与亮场同口径启用落盘解码缓存。master_robust_mean
+/// 按带逐帧调 begin_band_frame, 无缓存时相机 RAW 每带整帧重解
+/// LibRaw (4040 行高、128 行带 ≈ 32 次/帧), DNG 也每带重做熵
+/// 解码; 缓存后每帧只解一次。返回清理守卫, 调用方在主帧算完
+/// 后 drop (临时文件自动删除); 空间不足时回退无缓存并在摘要注明。
+fn calib_source(
+    paths: &[PathBuf],
+    vignette: bool,
+    temp_dir: &Path,
+    canvas: (i32, i32),
+) -> Result<(Box<dyn linear::LinearSource>, Vec<DngCacheCleanup>, String), String> {
+    if paths.is_empty() {
+        return Err("校准帧为空".into());
+    }
+    let dng_flags: Vec<bool> = paths.iter().map(|p| calib_is_dng(p)).collect();
+    // 校准帧横竖混组: 组内方向不一致 (转置/180°) 或与画布尺寸
+    // 不一致时走 MixedSource 逐帧旋转归一到首帧方向画布, 主帧
+    // 再由 master() 整体变换到亮场画布方向; 全一致时走原严格
+    // 帧源逐字节不变。DNG+相机 RAW 混合 (第二梯队 6) 同此路径。
+    let infos: Vec<Option<((i32, i32), i32)>> = paths.iter().zip(&dng_flags)
+        .map(|(path, &is_dng)| {
+            if is_dng {
+                std::fs::read(path).ok().map(|data| {
+                    let pr = dng::probe(&data);
+                    ((pr.display_width, pr.display_height), pr.orientation)
+                })
+            } else {
+                #[cfg(feature = "camraw")]
+                {
+                    crate::camraw::probe(path)
+                        .and_then(|m| crate::camraw::meta_to_probe(&m))
+                        .ok()
+                        .map(|pr| ((pr.display_width, pr.display_height), pr.orientation))
+                }
+                #[cfg(not(feature = "camraw"))]
+                {
+                    None
+                }
+            }
+        }).collect();
+    let first_ori = infos.first().copied().flatten().map(|v| v.1)
+        .unwrap_or_else(|| calib_orientation(&paths[0]));
+    let mixed_kinds = dng_flags.iter().any(|&f| f) && dng_flags.iter().any(|&f| !f);
+    let needs_mixed = mixed_kinds || infos.iter().any(|info| match info {
+        Some((dims, ori)) => *dims != canvas
+            || rotation_correction_deg(*ori, first_ori) != Ok(Some(0)),
+        None => false,
+    });
+    if needs_mixed {
+        #[cfg(not(feature = "camraw"))]
+        if dng_flags.iter().any(|&f| !f) {
+            return Err("校准帧为相机 RAW, 但此构建未启用直读 (主机 sfcli 需 --features camraw)".into());
+        }
+        let frames: Vec<FrameKind> = paths.iter().zip(&dng_flags).map(|(path, &is_dng)| {
+            if is_dng {
+                FrameKind::Dng(path.clone())
+            } else {
+                #[cfg(feature = "camraw")]
+                {
+                    FrameKind::Raw(path.clone())
+                }
+                #[cfg(not(feature = "camraw"))]
+                {
+                    FrameKind::Dng(path.clone())
+                }
+            }
+        }).collect();
+        let mut s = MixedSource::new(frames, false)?;
+        if !vignette {
+            if let Some(d) = s.dng_mut() { strip_gain_maps(d); }
+        }
+        // 参考方向 = 首帧方向 (master() 按首帧方向 reorient),
+        // 不能用多数方向, 否则 180° 多数帧会让主帧整体倒置。
+        s.set_canvas_with_orientation(canvas.0, canvas.1, first_ori)?;
+        let mut guards = Vec::new();
+        let mut note = format!(
+            "校准帧方向归一: 逐帧旋转角 (顺时针) {}\n",
+            s.frame_rotations().iter().enumerate()
+                .map(|(i, d)| format!("第{}帧 {}°", i + 1, d))
+                .collect::<Vec<_>>().join("; ")
+        );
+        if let Some(d) = s.dng_mut() {
+            let (n, _) = maybe_enable_cache_tagged(d, temp_dir, "cd");
+            note.push_str(&n);
+            if let Some((dir, tag)) = d.cache_tag() {
+                guards.push(DngCacheCleanup { dir, tag, frames: d.paths.len() });
+            }
+        }
+        #[cfg(feature = "camraw")]
+        if let Some(r) = s.raw_mut() {
+            let (n, _) = maybe_enable_cache_camraw_tagged(r, temp_dir, "cr");
+            note.push_str(&n);
+            if let Some((dir, tag)) = r.cache_tag() {
+                guards.push(DngCacheCleanup { dir, tag, frames: r.paths.len() });
+            }
+        }
+        return Ok((Box::new(s), guards, note));
+    }
+    if dng_flags.iter().all(|&f| f) {
+        let mut s = DngSource::new(paths.to_vec(), false)?;
+        if !vignette {
+            strip_gain_maps(&mut s);
+        }
+        let (note, _) = maybe_enable_cache(&mut s, temp_dir);
+        let guards = s.cache_tag().map(|(dir, tag)| vec![DngCacheCleanup {
+            dir, tag, frames: s.paths.len(),
+        }]).unwrap_or_default();
+        return Ok((Box::new(s), guards, note));
+    }
+    #[cfg(feature = "camraw")]
+    {
+        let mut s = crate::camraw::CameraRawSource::new(paths.to_vec(), false)?;
+        let (note, _) = maybe_enable_cache_camraw(&mut s, temp_dir);
+        let guards = s.cache_tag().map(|(dir, tag)| vec![DngCacheCleanup {
+            dir, tag, frames: s.paths.len(),
+        }]).unwrap_or_default();
+        Ok((Box::new(s), guards, note))
+    }
+    #[cfg(not(feature = "camraw"))]
+    {
+        let _ = temp_dir;
+        Err("校准帧为相机 RAW, 但此构建未启用直读 (主机 sfcli 需 --features camraw)".into())
+    }
+}
+
+/// 校准帧首帧 EXIF 方向 (DNG probe / 相机 RAW flip 映射), 读不到按 1。
+fn calib_orientation(path: &Path) -> i32 {
+    if calib_is_dng(path) {
+        if let Ok(data) = std::fs::read(path) {
+            return dng::probe(&data).orientation;
+        }
+        return 1;
+    }
+    #[cfg(feature = "camraw")]
+    {
+        if let Ok(meta) = crate::camraw::probe(path) {
+            if let Ok(p) = crate::camraw::meta_to_probe(&meta) {
+                return p.orientation;
+            }
+        }
+    }
+    1
+}
+
+fn find_calib_defects(
+    paths: &[PathBuf],
+    w: i32,
+    h: i32,
+) -> Result<calib::Defects, String> {
+    let dng_flags: Vec<bool> = paths.iter().map(|p| calib_is_dng(p)).collect();
+    if dng_flags.iter().all(|&f| f) {
+        return calib::find_defects(paths, w, h);
+    }
+    #[cfg(feature = "camraw")]
+    {
+        calib::find_defects_with(paths.len(), w, h, |i| {
+            if dng_flags[i] {
+                let data = std::fs::read(&paths[i])
+                    .map_err(|e| format!("读取第 {} 张失败: {}", i + 1, e))?;
+                let p = dng::probe(&data);
+                if !p.supported {
+                    return Err(format!("第 {} 张不是受支持的 RAW DNG", i + 1));
+                }
+                let bayer = dng::decode_bayer(&data, &p).map_err(|e| e.0)?;
+                return Ok((p, bayer));
+            }
+            let (meta, kind, bayer) = crate::camraw::decode(&paths[i])?;
+            if kind != 0 {
+                return Err(format!(
+                    "第 {} 张校准帧数据为 {} 通道而非 Bayer 单通道, 不支持",
+                    i + 1,
+                    crate::camraw::kind_name(kind)
+                ));
+            }
+            let p = crate::camraw::meta_to_probe(&meta)?;
+            Ok((p, bayer))
+        })
+    }
+    #[cfg(not(feature = "camraw"))]
+    {
+        Err("校准帧为相机 RAW, 但此构建未启用直读 (主机 sfcli 需 --features camraw)".into())
+    }
+}
+
+/// 校准阶段峰值内存估算 (字节)。口径 (每像素):
+/// - 坏点检测 find_defects: sum u32 4 + max u16 2 + mean f32 4
+///   + 当前帧 Bayer u16 2 = 12 B/px;
+/// - 主帧 master_robust_mean: 输出三平面 f32 = 12 B/px, 条带
+///   samples 封顶约 32 MiB, 另加 r/g/b 带缓冲, 合计按 64 MiB 计;
+/// - 偏置+平场同时存在时两份主帧并存 = 24 B/px (50MP 约 1.2 GB,
+///   此前无预检, 可能被系统低内存杀掉且无任何提示)。
+/// 各阶段顺序执行不叠加, 峰值取各阶段最大值。
+fn calib_peak_estimate(w: i32, h: i32, defects: bool, bias_master: bool, flat: bool, dark_master: bool) -> u64 {
+    let px = (w.max(0) as u64).saturating_mul(h.max(0) as u64);
+    let mut peak = 0u64;
+    if defects {
+        peak = peak.max(px.saturating_mul(12));
+    }
+    if bias_master || flat || dark_master {
+        // 并存主帧份数: 偏置(平场扣偏置时)+平场+暗场(全量相减时,
+        // f32 主帧转 f16 后释放, 转存瞬间 12+6=18 B/px 按一份计)
+        let masters = 12 * (bias_master as u64 + flat as u64 + dark_master as u64);
+        peak = peak.max(px.saturating_mul(masters).saturating_add(64 * 1024 * 1024));
+    }
+    peak
+}
+
+/// 校准内存预算: 环境变量 SF_CALIB_MEM_BUDGET_MB 可覆盖 (测试/主机);
+/// 否则按 /proc/meminfo MemAvailable 的一半、封顶 2 GiB、下限
+/// 1 GiB (下限太低会误拦正常校准: Siril 6248×4176 全开峰值
+/// 估算 661 MiB, 主机 MemAvailable 低时曾被 512 MiB 下限误拦)。
+/// 读不到时用 1 GiB 保守值。
+fn calib_mem_budget() -> u64 {
+    if let Ok(v) = std::env::var("SF_CALIB_MEM_BUDGET_MB") {
+        if let Ok(mb) = v.trim().parse::<u64>() {
+            return mb.saturating_mul(1024 * 1024);
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    return (kb * 1024 / 2).clamp(1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
+                }
+            }
+        }
+    }
+    1024 * 1024 * 1024
+}
+
+fn build_calib(
+    dark: &[PathBuf],
+    bias: &[PathBuf],
+    flat: &[PathBuf],
+    w: i32,
+    h: i32,
+    light_orientation: i32,
+    vignette: bool,
+    temp_dir: &Path,
+    dark_subtract: bool,
+    prog: &mut linear::Prog,
+) -> Result<(calib::Calib, String, Option<std::sync::Arc<Vec<u32>>>), String> {
+    // 内存预检: 主帧是全分辨率 f32 三平面, 大像素校准 (如 50MP
+    // 平场+偏置约 1.2 GB) 此前无任何判断, 可能被系统杀掉。
+    // 条带 samples 已封顶、校准本身单线程, 无并行可降; 超预算
+    // 直接明确报错并给出可行的降法, 不静默冒险。
+    let defects_stage = !dark.is_empty() || !bias.is_empty();
+    let bias_master = !bias.is_empty() && !flat.is_empty();
+    let peak = calib_peak_estimate(w, h, defects_stage, bias_master, !flat.is_empty(), dark_subtract);
+    let budget = calib_mem_budget();
+    if peak > budget {
+        return Err(format!(
+            "校准帧内存不足: {}×{} 校准峰值估算约 {} MiB, 超过预算 {} MiB。\
+             可行降法: 只选平场不选偏置 (省一份主帧约 {} MiB)、\
+             或只选暗场/偏置做坏点修补、不选平场; \
+             确认设备内存充足时可调高预算重试。",
+            w,
+            h,
+            peak / (1024 * 1024),
+            budget / (1024 * 1024),
+            (w.max(0) as u64 * h.max(0) as u64 * 12) / (1024 * 1024)
+        ));
+    }
+    let mut stage = |n: usize, what: &str| {
+        crate::progress::check();
+        crate::progress::new_stage();
+        prog(0, n as i32, &format!("正在处理{} ({} 张)…", what, n));
+    };
+    // 校准帧源工厂: 整组 DNG 走 DngSource, 整组相机 RAW 走 camraw
+    // 帧源 (同一 LinearSource 口径); 组内混合明确报错。
+    let master = |paths: &[PathBuf], what: &str| -> Result<([Vec<f32>; 3], String), String> {
+        // 校准帧拍摄方向与亮场不同时 display 尺寸互换或同尺寸旋转
+        // (M42 偏置竖拍 orientation=8、亮场横拍): 按校准帧 display
+        // 尺寸建主帧, 再变换到亮场显示方向逐像素对齐, 不再直接报错
+        // 或静默错位。期望尺寸由传感器尺寸 (亮场 display 反推) 与
+        // 校准方向唯一确定, 不符仍明确报错。混合校准组以此为画布
+        // 逐帧归一 (方向/尺寸不一的校准帧不再整组拒绝)。
+        let ori = calib_orientation(&paths[0]);
+        let (sensor_w, sensor_h) = if light_orientation >= 5 { (h, w) } else { (w, h) };
+        let (exp_w, exp_h) = if ori >= 5 { (sensor_h, sensor_w) } else { (sensor_w, sensor_h) };
+        let (mut s, guard, cache_note) = calib_source(paths, vignette, temp_dir, (exp_w, exp_h))
+            .map_err(|e| format!("{}: {}", what, e))?;
+        let (sw, sh) = (s.width(), s.height());
+        let m = if sw == exp_w && sh == exp_h {
+            calib::master_robust_mean(s.as_mut(), sw, sh)
+                .map(|m| calib::reorient_master(m, sw, sh, ori, light_orientation))
+        } else {
+            Err(format!("校正帧尺寸 {}×{} 与星空帧 {}×{} 不一致", sw, sh, w, h))
+        }
+        .map_err(|e| format!("{}: {}", what, e));
+        drop(s);
+        drop(guard);
+        let note = if cache_note.is_empty() {
+            String::new()
+        } else {
+            format!("校准帧{}", cache_note)
+        };
+        m.map(|m| (m, note))
+    };
+    let mut cal = calib::Calib::empty(w, h);
+    let mut note = format!(
+        "校准内存预检: 峰值估算约 {} MiB / 预算 {} MiB\n",
+        peak / (1024 * 1024),
+        budget / (1024 * 1024)
+    );
+    let mut defects = None;
+    let (src, what) = if !dark.is_empty() { (dark, "暗场") } else { (bias, "偏置") };
+    if !src.is_empty() {
+        stage(src.len(), &format!("{}帧", what));
+        let d = find_calib_defects(src, w, h).map_err(|e| format!("{}帧: {}", what, e))?;
+        let state = if d.rejected {
+            "超过 1% 的像素异常, 像是噪声而非固定坏点 (请检查是否盖好镜头盖), 未修补".to_string()
+        } else if d.list.is_empty() {
+            "未发现固定热像素, 画面不变".to_string()
+        } else {
+            format!("找到 {} 个固定热像素, 已在原始数据上用同色邻点修补", d.list.len())
+        };
+        note.push_str(&format!("{}校正: {} 张, {}\n", what, src.len(), state));
+        if !d.rejected && !d.list.is_empty() {
+            defects = Some(std::sync::Arc::new(d.list));
+        }
+    }
+    let bias_m = if bias.is_empty() || flat.is_empty() {
+        None
+    } else {
+        stage(bias.len(), "偏置帧");
+        let (m, cache_note) = master(bias, "偏置帧")?;
+        note.push_str(&cache_note);
+        Some(m)
+    };
+    if dark_subtract {
+        // 主暗场全量相减: 优先暗场主帧 (含偏置+暗电流+辉光), 无暗场
+        // 时用偏置主帧 (只扣偏置图样)。鲁棒主帧与平场同口径。
+        let (paths, what) = if !dark.is_empty() { (dark, "暗场") } else { (bias, "偏置") };
+        stage(paths.len(), &format!("{}主帧", what));
+        let (m, cache_note) = master(paths, &format!("{}帧", what))?;
+        note.push_str(&cache_note);
+        let scale = std::env::var("SF_DARK_SCALE").ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0);
+        let base = cal.set_dark_full(&m, scale);
+        note.push_str(&format!(
+            "主{}相减: 已启用 ({} 张鲁棒主帧全量扣除, scale={:.3}, 基底中位 R/G/B={:.5}/{:.5}/{:.5}; 坏点修补照常)\n",
+            what, paths.len(), scale, base[0], base[1], base[2]
+        ));
+    }
+    if !flat.is_empty() {
+        stage(flat.len(), "平场帧");
+        let (fm, cache_note) = master(flat, "平场帧")?;
+        note.push_str(&cache_note);
+        cal.set_flat(&fm, bias_m.as_ref());
+        note.push_str(&format!("平场校正: 已启用 ({} 张平场, 鲁棒主帧 + 16 px 粗网格增益)\n", flat.len()));
+    }
+    Ok((cal, note, defects))
+}
+
+fn finish_linear(
+    result: &mut JobResult,
+    mut r: linear::LinResult,
+    out_prefix: &str,
+) -> Result<(), String> {
+    let (w, h) = (r.w, r.h);
+    result.set_i64("w", w as i64);
+    result.set_i64("h", h as i64);
+    // v3.1.4-diag: 摘要在函数末尾组装 (诊断模式首行 + 引擎摘要 +
+    // 耗时末行), 需先完成平面物化以计入导出耗时, 故不在此处写。
+    result.set_i64("valid", r.valid_frames as i64);
+    if r.drizzle_scale > 0.0 {
+        result.set("drizzle_scale", &format!("{:.2}", r.drizzle_scale));
+        result.set("drizzle_pixfrac", &format!("{:.2}", r.drizzle_pixfrac));
+        result.set("drizzle_jitter_std_x", &format!("{:.3}", r.drizzle_jitter_std[0]));
+        result.set("drizzle_jitter_std_y", &format!("{:.3}", r.drizzle_jitter_std[1]));
+        result.set_i64("drizzle_phase_bins", r.drizzle_phase_bins as i64);
+    }
+    if r.spcc_requested {
+        result.set_i64("spcc_requested", 1);
+        let effective = r.spcc_label == "gaia-bprp-regression"
+            || r.spcc_label == "approx-starcolor-not-spcc";
+        result.set_i64("spcc_effective", if effective { 1 } else { 0 });
+        result.set("spcc_unavailable_reason", &r.spcc_unavailable_reason);
+    }
+    if !r.spcc_label.is_empty() {
+        result.set("spcc_label", &r.spcc_label);
+        result.set_i64("spcc_solved", if r.spcc_solved { 1 } else { 0 });
+        result.set("spcc_gain_r", &format!("{:.5}", r.spcc_gains[0]));
+        result.set("spcc_gain_b", &format!("{:.5}", r.spcc_gains[2]));
+        result.set_i64("spcc_n_stars", r.spcc_n_stars as i64);
+        result.set_i64("spcc_inliers", r.spcc_inliers as i64);
+        result.set("spcc_resid_med_px", &format!("{:.3}", r.spcc_resid_med_px));
+    }
+    result.set_i64("skipped", r.skipped_frames as i64);
+    // HDR diag (恒写, 关时 requested=0): 界面/对账据此区分
+    // 未开 / 开了未检出包围 / 已生效, 不靠摘要文案猜。
+    result.set_i64("hdr_requested", if r.hdr_requested { 1 } else { 0 });
+    result.set_i64("hdr_effective", if r.hdr_effective { 1 } else { 0 });
+    result.set("hdr_groups_b64", &b64_encode(r.hdr_groups.as_bytes()));
+    result.set("hdr_gain_min", &format!("{:.4}", r.hdr_gain_min));
+    result.set("hdr_gain_max", &format!("{:.4}", r.hdr_gain_max));
+    result.set_i64("hdr_gain_exif_frames", r.hdr_gain_exif as i64);
+    result.set_i64("hdr_gain_flux_frames", r.hdr_gain_flux as i64);
+    // 被跳过帧的人话原因: 每行一条 "<显示名>：<原因>", base64 传输 (含中文与换行)。
+    result.set(
+        "skipped_reasons_b64",
+        &b64_encode(
+            r.skipped_reasons
+                .iter()
+                .map(|(_, why)| why.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .as_bytes(),
+        ),
+    );
+    result.set(
+        "skipped_indices",
+        &r.skipped_indices
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    result.set("frame_sources", &r.frame_sources.join(","));
+    result.set_i64("meteor_changed", r.meteor_changed as i64);
+    result.set_i64("weak_changed", r.meteor_weak_changed as i64);
+    result.set_i64("weak_candidates", r.weak_candidates as i64);
+    result.set_i64("weak_kept", r.weak_kept_components as i64);
+    result.set_i64("weak_rejected", r.weak_rejected_components as i64);
+    result.set("clip_applied", if r.purity_clip_applied { "1" } else { "0" });
+    result.set_i64("clip_reconstructed", r.clip_reconstructed as i64);
+    result.set_i64("star_clip_reconstructed", r.star_clip_reconstructed as i64);
+    result.set_i64("star_clip_cores", r.star_clip_cores as i64);
+    result.set_i64("cascade_reconstructed", r.cascade_reconstructed as i64);
+    result.set_i64("cascade_cores", r.cascade_cores as i64);
+    result.set_i64("diffuse_lifted", r.diffuse_lifted as i64);
+    result.set_i64("diffuse_blobs", r.diffuse_blobs as i64);
+    result.set_i64("spike_cleaned", r.spike_cleaned as i64);
+    result.set_i64("fp_flagged", r.fp_flagged as i64);
+    result.set_i64("chroma_managed_px", r.chroma_managed_px);
+    result.set_i64("chroma_frames_normalized", r.chroma_frames as i64);
+    result.set_i64("store_peak_bytes", r.store_peak_bytes);
+    if !r.checkpoint_unavailable.is_empty() {
+        result.set("checkpoint_unavailable_b64", &b64_encode(r.checkpoint_unavailable.as_bytes()));
+    }
+    // 帧信息 (供测试口径核对): idx,stars,level,ok,residual,chained,poly,cubic,pairs,raw
+    let frames_str = r
+        .frames
+        .iter()
+        .map(|f| {
+            format!(
+                "{},{},{},{},{:.4},{},{},{},{},{}",
+                f.index,
+                f.star_count,
+                f.level,
+                if f.ok { 1 } else { 0 },
+                if f.median_residual.is_nan() {
+                    -1.0
+                } else {
+                    f.median_residual
+                },
+                if f.chained { 1 } else { 0 },
+                if f.poly { 1 } else { 0 },
+                if f.cubic { 1 } else { 0 },
+                f.pair_count,
+                if f.raw { 1 } else { 0 }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    result.set("frames", &frames_str);
+    // 对齐模型诊断: idx:三阶码:旧中位:三阶中位:场旧中位:场新中位:场码
+    let adbg = r
+        .frames
+        .iter()
+        .filter_map(|f| {
+            f.transform.as_ref().filter(|t| t.dbg[0].is_finite()).map(|t| {
+                format!(
+                    "{}:{}:{:.3}:{:.3}:{:.3}:{:.3}:{}",
+                    f.index, t.dbg[0] as i32, t.dbg[1], t.dbg[2], t.dbg[3], t.dbg[4], t.dbg[5] as i32
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    result.set("align_model_dbg", &adbg);
+    let edbg = r
+        .frames
+        .iter()
+        .filter_map(|f| {
+            f.transform.as_ref().filter(|t| t.edge_dbg[0].is_finite()).map(|t| {
+                format!("{}:{}:{:.3}:{:.3}:{}:{}:{:.3}", f.index, t.edge_dbg[0] as i32, t.edge_dbg[1], t.edge_dbg[2], t.edge_dbg[3] as i32, t.edge_dbg[4] as i32, t.edge_dbg[5])
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    result.set("edge_dbg", &edbg);
+    // 分区对齐残差 (诊断): idx:v1,...,v9 (3×3 行主序, 上→下; - = 样本不足)
+    let region_str = r
+        .frames
+        .iter()
+        .filter(|f| f.region_resid.len() == 9)
+        .map(|f| {
+            let v: Vec<String> = f
+                .region_resid
+                .iter()
+                .map(|x| if x.is_finite() { format!("{:.2}", x) } else { "-".to_string() })
+                .collect();
+            format!("{}:{}", f.index, v.join(","))
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    result.set("region_resid", &region_str);
+    // 物化产物文件 (计时入导出段)
+    let t_mat = std::time::Instant::now();
+    let store = r.store.as_mut().ok_or("结果缺少 store")?;
+    let argb_path = format!("{}.argb", out_prefix);
+    copy_plane_i(store, r.argb_plane, w, h, Path::new(&argb_path))?;
+    result.set("argb_file", &argb_path);
+    if !r.trails.is_empty() && !r.trail_patch.is_empty() {
+        let path = format!("{}.trails", out_prefix);
+        std::fs::write(&path, &r.trail_patch).map_err(|e| format!("写轨迹补丁失败: {}", e))?;
+        result.set("trail_patch", &path);
+        // 每行: 序号 \t 是否飞机卫星 \t 依据 \t 长度 \t 照片
+        let list: Vec<String> = r
+            .trails
+            .iter()
+            .enumerate()
+            .map(|(k, t)| format!("{}\t{}\t{}\t{:.0}\t{}", k, t.craft as i32, t.why, t.len, t.name))
+            .collect();
+        result.set("trails_b64", &b64_encode(list.join("\n").as_bytes()));
+    }
+    if r.lin16_planes[0] >= 0 {
+        let names = ["lin16r", "lin16g", "lin16b"];
+        for c in 0..3 {
+            let p = format!("{}.{}", out_prefix, names[c]);
+            copy_plane_h(store, r.lin16_planes[c], w, h, Path::new(&p))?;
+            result.set(names[c], &p);
+        }
+    }
+    if r.lin32_planes[0] >= 0 {
+        let names = ["lin32r", "lin32g", "lin32b"];
+        for c in 0..3 {
+            let p = format!("{}.{}", out_prefix, names[c]);
+            copy_plane_f(store, r.lin32_planes[c], w, h, Path::new(&p))?;
+            result.set(names[c], &p);
+        }
+    }
+    if r.disp16_planes[0] >= 0 {
+        let names = ["disp16r", "disp16g", "disp16b"];
+        for c in 0..3 {
+            let p = format!("{}.{}", out_prefix, names[c]);
+            copy_plane_h(store, r.disp16_planes[c], w, h, Path::new(&p))?;
+            result.set(names[c], &p);
+        }
+    }
+    if r.weak_mask_plane >= 0 {
+        let p = format!("{}.weakmask", out_prefix);
+        copy_plane_b(store, r.weak_mask_plane, w, h, Path::new(&p))?;
+        result.set("weakmask_file", &p);
+    }
+    // v3.1.4-diag: 摘要组装 (诊断模式首行自报, 纯文案前置, 不经任何
+    // 数值路径; 与 §25.7 的文案分支同性质, 数值中性由产物逐字节
+    // 一致证明) + 耗时末行。导出 = 引擎 16 位快照 + 本层平面物化;
+    // 总计 = stack 主体 + 物化。保存时的 PNG16/_view 编码在独立
+    // export 任务中另行计时 (其 result 的 phase_timing 键), 不在此行。
+    let mat_secs = t_mat.elapsed().as_secs_f64();
+    let export_secs = r.phase_export + mat_secs;
+    let total_secs = r.phase_total + mat_secs;
+    let mut timing_line = if r.phase_trails {
+        format!(
+            "耗时: 解码 {:.1}s｜导出 {:.1}s｜总计 {:.1}s (星轨模式不分阶段)",
+            r.phase_decode, export_secs, total_secs
+        )
+    } else {
+        format!(
+            "耗时: 解码 {:.1}s｜检测 {:.1}s｜对齐 {:.1}s｜累积 {:.1}s (叠加 {:.1}s / 融合前背景 {:.1}s / 主档流星 {:.1}s / 弱信号 {:.1}s)｜后期 {:.1}s (MW {:.1}s / 色度 {:.1}s / 重建 {:.1}s / 纯净 {:.1}s / 拉平 {:.1}s / 尖峰 {:.1}s / 调性 {:.1}s / 地面合成 {:.1}s)｜导出 {:.1}s｜总计 {:.1}s",
+            r.phase_decode, r.phase_detect, r.phase_align, r.phase_accum,
+            r.phase_accum_pass, r.phase_fuse_bg, r.phase_fuse_main, r.phase_fuse_weak,
+            r.phase_post, r.phase_mw, r.phase_chroma, r.phase_recon,
+            r.phase_purity, r.phase_flat, r.phase_spike, r.phase_tone, r.phase_ground,
+            export_secs, total_secs
+        )
+    };
+    // v3.1.7 小修④: 自检秒数在耗时行单独标注, 不计入总计
+    // (phase_timing 自 v3.1.7 起为纯引擎口径, SELFCHECK_SPEC §2.10)
+    if r.selfcheck_secs > 0.0 {
+        timing_line.push_str(&format!("（自检 {:.1}s 不计入总计）", r.selfcheck_secs));
+    }
+    let spcc_line = if r.spcc_label.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "SPCC: {} (requested=1 effective={} reason={} 解算={}, 测光星={}, 内点={}, 增益 R={:.3} B={:.3})\n",
+            r.spcc_label,
+            if r.spcc_label == "gaia-bprp-regression"
+                || r.spcc_label == "approx-starcolor-not-spcc" { 1 } else { 0 },
+            if r.spcc_unavailable_reason.is_empty() { "-" } else { &r.spcc_unavailable_reason },
+            if r.spcc_solved {
+                "是"
+            } else if r.spcc_label.starts_with("spcc-failed") {
+                "否, 未校准"
+            } else {
+                "否, 近似回退"
+            },
+            r.spcc_n_stars, r.spcc_inliers, r.spcc_gains[0], r.spcc_gains[2]
+        )
+    };
+    let summary = format!("{}{}{}{}\n", diag_summary_line(), spcc_line, r.summary, timing_line);
+    result.set("summary_b64", &b64_encode(summary.as_bytes()));
+    result.set("phase_timing", &timing_line);
+    // v3.1.6 线三: 自检 JSON 随结果带回 (Java 存储/对照/判定)。
+    // 线性模式由引擎在组装末端算好 (含 disabled); 星轨模式与
+    // 未产出时在此补 unsupported_mode。
+    let sc_json = if !r.selfcheck_json.is_empty() {
+        r.selfcheck_json.clone()
+    } else if r.phase_trails {
+        "{\"status\":\"unsupported_mode\"}".to_string()
+    } else {
+        "{\"status\":\"unsupported_mode\"}".to_string()
+    };
+    result.set("selfcheck_b64", &b64_encode(sc_json.as_bytes()));
+    Ok(())
+}
+
+// ---------- 窄带 SHO/HOO + 彗星双栈 (第三梯队 11, MVP) ----------
+//
+// 编排层: 每组/每栈复用既有 job_stack (纯天空档 + 线性主图口径),
+// 取其 lin16 线性快照 (值 = 线性*4096, 钳 [0,16)) 做通道主图,
+// 再经 nbcomet 做配准/映射/蒙版替换合成。默认关: 只有显式
+// job=sho / job=comet 才进入, 既有 job=stack 路径逐字节不变。
+// 检查点不进子栈 (多组/双栈的续算语义未设计, MVP 明说)。
+
+use crate::nbcomet::{self, Plane};
+
+/// 子栈 spec: 克隆父 spec 的通用键, 剥掉检查点/蒙版/排除区等
+/// 只对单组地景有意义的键, 强制线性主图口径。
+fn sub_stack_spec(
+    spec: &Spec,
+    frames: Vec<(String, String)>,
+    out_prefix: &str,
+    remove_gradient: bool,
+    frame_offsets: Option<&str>,
+) -> Spec {
+    let mut kv = spec.kv.clone();
+    for k in [
+        "job", "out_prefix", "checkpoint_task_id", "checkpoint_source_fingerprint",
+        "checkpoint_request_fingerprint", "checkpoint_dir", "mask_paint_file",
+        "mask_paint_w", "mask_paint_h", "mask_paint_format", "mask_paint_weight",
+        "semantic_mask_file", "excl_disc", "excl_aspect", "names_b64",
+        "horizon_offset", "frame_offsets",
+    ] {
+        kv.remove(k);
+    }
+    let forced: [(&str, &str); 13] = [
+        ("mode", "1"),               // 纯天空对齐
+        ("meteor", "0"),             // 流星融合不进通道/双栈主图
+        ("mw", "0"),                 // 银河增强会改通道结构
+        ("enhance", "0"),
+        ("export_float", "1"),       // 要 lin16 线性快照
+        ("sky_flatten", "0"),
+        ("chroma_manage", "0"),      // 色度治理会串通道
+        ("spike_clean", "0"),
+        ("clip_reconstruct", "0"),
+        ("ground_denoise", "0"),
+        ("selfcheck", "0"),
+        ("remove_gradient", if remove_gradient { "1" } else { "0" }),
+        ("out_prefix", out_prefix),
+    ];
+    for (k, v) in forced {
+        kv.insert(k.to_string(), v.to_string());
+    }
+    if let Some(off) = frame_offsets {
+        kv.insert("frame_offsets".to_string(), off.to_string());
+    }
+    Spec { kv, frames, group_frames: Vec::new() }
+}
+
+fn run_sub_stack(
+    spec: &Spec,
+    frames: Vec<(String, String)>,
+    out_prefix: &str,
+    remove_gradient: bool,
+    frame_offsets: Option<&str>,
+    label: &str,
+    prog: JobProg,
+) -> Result<JobResult, String> {
+    let sub = sub_stack_spec(spec, frames, out_prefix, remove_gradient, frame_offsets);
+    let mut result = JobResult::new();
+    let mut prog2 = |d: i32, t: i32, s: &str| prog(d, t, &format!("[{}] {}", label, s));
+    job_stack(&sub, &mut result, &mut prog2)
+        .map_err(|e| format!("{}子栈失败: {}", label, e))?;
+    Ok(result)
+}
+
+fn result_get<'a>(r: &'a JobResult, k: &str) -> Option<&'a str> {
+    r.kv.iter().rev().find(|(kk, _)| kk == k).map(|(_, v)| v.as_str())
+}
+
+fn read_u16_plane(path: &str, w: i32, h: i32) -> Result<Vec<u16>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("读平面 {} 失败: {}", path, e))?;
+    let n = (w as usize) * (h as usize);
+    if data.len() != n * 2 {
+        return Err(format!("平面 {} 长度 {} 与 {}x{} 不符", path, data.len(), w, h));
+    }
+    Ok(data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+}
+
+/// 从子栈结果取线性主图平面: sel = r/g/b/lum, 值 = lin16/4096。
+fn master_plane(r: &JobResult, sel: &str) -> Result<Plane, String> {
+    let w: i32 = result_get(r, "w").and_then(|v| v.parse().ok()).ok_or("子栈结果缺 w")?;
+    let h: i32 = result_get(r, "h").and_then(|v| v.parse().ok()).ok_or("子栈结果缺 h")?;
+    let read = |key: &str| -> Result<Vec<f32>, String> {
+        let path = result_get(r, key).ok_or_else(|| format!("子栈结果缺 {} (export_float 未生效?)", key))?;
+        Ok(read_u16_plane(path, w, h)?.iter().map(|&q| q as f32 / 4096.0).collect())
+    };
+    let v = match sel {
+        "r" => read("lin16r")?,
+        "g" => read("lin16g")?,
+        "b" => read("lin16b")?,
+        "lum" => {
+            let (r, g, b) = (read("lin16r")?, read("lin16g")?, read("lin16b")?);
+            r.iter().zip(&g).zip(&b).map(|((a, b), c)| (a + b + c) / 3.0).collect()
+        }
+        other => return Err(format!("平面选择无效: {} (r/g/b/lum)", other)),
+    };
+    Plane::new(w, h, v)
+}
+
+fn master_rgb(r: &JobResult) -> Result<[Plane; 3], String> {
+    Ok([master_plane(r, "r")?, master_plane(r, "g")?, master_plane(r, "b")?])
+}
+
+/// 合成产物写出: 与 job=stack 同键名 (argb_file/lin16*/disp16*),
+/// 壳的 Result 解析与导出通路可直接复用。export_float=1 时另写
+/// fr/fg/fb f32 平面 (SHO 扣背景后的负值只在 float 里保留)。
+fn write_compose_outputs(
+    result: &mut JobResult,
+    rgb: &[Plane; 3],
+    out_prefix: &str,
+    export_float: bool,
+) -> Result<(), String> {
+    let (w, h) = (rgb[0].w, rgb[0].h);
+    result.set_i64("w", w as i64);
+    result.set_i64("h", h as i64);
+    // 显示拉伸先扣每通道背景中位: 彗星合成保留线性背景台座,
+    // 不扣时 asinh 把背景抬成灰雾 (合成面板实测); SHO 已扣背景,
+    // 中位≈0 不受影响。lin16/float 仍写原始线性值。
+    let bg: [f32; 3] = [0, 1, 2].map(|c| nbcomet::bg_stats(&rgb[c]).0);
+    let disp_rgb: [Plane; 3] = [0, 1, 2].map(|c| {
+        let mut p = rgb[c].clone();
+        for v in p.v.iter_mut() {
+            *v -= bg[c];
+        }
+        p
+    });
+    let (white, soft) = nbcomet::auto_stretch(&disp_rgb);
+    result.set("stretch_white", &format!("{:.6}", white));
+    result.set("stretch_soft", &format!("{:.6}", soft));
+    let n = (w * h) as usize;
+    let mut argb = Vec::with_capacity(n * 4);
+    for j in 0..n {
+        let mut px: i32 = 0xFF << 24;
+        for c in 0..3 {
+            let t = nbcomet::stretch_value(disp_rgb[c].v[j], white, soft);
+            px |= (((t * 255.0).round() as i32) & 0xFF) << (16 - 8 * c);
+        }
+        argb.extend_from_slice(&px.to_le_bytes());
+    }
+    let argb_path = format!("{}.argb", out_prefix);
+    std::fs::write(&argb_path, &argb).map_err(|e| format!("写 argb 失败: {}", e))?;
+    result.set("argb_file", &argb_path);
+    let lin_names = ["lin16r", "lin16g", "lin16b"];
+    let disp_names = ["disp16r", "disp16g", "disp16b"];
+    let float_names = ["fr", "fg", "fb"];
+    for c in 0..3 {
+        let mut lin = Vec::with_capacity(n * 2);
+        let mut disp = Vec::with_capacity(n * 2);
+        for j in 0..n {
+            let q = (rgb[c].v[j] as f64 * 4096.0).round().clamp(0.0, 65535.0) as u16;
+            lin.extend_from_slice(&q.to_le_bytes());
+            let d = (nbcomet::stretch_value(disp_rgb[c].v[j], white, soft) * 65535.0).round() as u16;
+            disp.extend_from_slice(&d.to_le_bytes());
+        }
+        let lp = format!("{}.{}", out_prefix, lin_names[c]);
+        std::fs::write(&lp, &lin).map_err(|e| format!("写 lin16 失败: {}", e))?;
+        result.set(lin_names[c], &lp);
+        let dp = format!("{}.{}", out_prefix, disp_names[c]);
+        std::fs::write(&dp, &disp).map_err(|e| format!("写 disp16 失败: {}", e))?;
+        result.set(disp_names[c], &dp);
+        if export_float {
+            let fp = format!("{}.{}", out_prefix, float_names[c]);
+            let mut bytes = Vec::with_capacity(n * 4);
+            for &v in &rgb[c].v {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(&fp, &bytes).map_err(|e| format!("写 float 平面失败: {}", e))?;
+            result.set(float_names[c], &fp);
+        }
+    }
+    Ok(())
+}
+
+fn group_frames_of(spec: &Spec, group: &str) -> Vec<(String, String)> {
+    spec.group_frames.iter()
+        .filter(|(g, _, _)| g == group)
+        .map(|(_, k, p)| (k.clone(), p.clone()))
+        .collect()
+}
+
+/// job=sho: 多组窄带帧分别堆栈 → 通道配准 → (可选连续谱相减) →
+/// palette 通道映射合成。spec:
+///   frame_h=/frame_o= 必需, frame_s= (SHO) / frame_c= (连续谱) 可选
+///   sho_palette=sho|hoo|hso (缺省: 有 S 组 sho, 否则 hoo)
+///   sho_plane_s/h/o/c=r|g|b|lum (缺省 r/r/g/lum)
+///   sho_gain_s/h/o, sho_auto_gain=1, sho_register=1,
+///   sho_register_max=64, sho_continuum_k=0, sho_remove_gradient=0
+/// 限制 (MVP 明说): 无宽带星层回填, 星色由 palette/增益决定,
+/// 不是真实星色; 连续谱相减会一并减星。校准帧 calib_* 对所有
+/// 组共用同一套 (逐组校准未做)。
+fn job_sho(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), String> {
+    let out_prefix = spec.get("out_prefix").ok_or("缺 out_prefix")?.to_string();
+    let groups: [(&str, &str, &str); 4] = [
+        ("s", "SII", "r"),
+        ("h", "Ha", "r"),
+        ("o", "OIII", "g"),
+        ("c", "连续谱", "lum"),
+    ];
+    let has_s = !group_frames_of(spec, "s").is_empty();
+    let palette = spec.get("sho_palette")
+        .map(|v| v.to_lowercase())
+        .unwrap_or_else(|| if has_s { "sho".into() } else { "hoo".into() });
+    let remove_gradient = spec.get_bool("sho_remove_gradient", false);
+    let mut masters: [Option<Plane>; 4] = [None, None, None, None];
+    let (mut valid_sum, mut skipped_sum) = (0i64, 0i64);
+    let mut summary = String::new();
+    for (i, (g, label, plane_def)) in groups.iter().enumerate() {
+        let frames = group_frames_of(spec, g);
+        if frames.is_empty() {
+            if *g == "h" || *g == "o" {
+                return Err(format!("窄带合成缺 {} 组帧 (frame_{}=...)", label, g));
+            }
+            continue;
+        }
+        let sub_prefix = format!("{}_grp{}", out_prefix, g);
+        let r = run_sub_stack(spec, frames, &sub_prefix, remove_gradient, None, label, prog)?;
+        valid_sum += result_get(&r, "valid").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        skipped_sum += result_get(&r, "skipped").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        let sel = spec.get(&format!("sho_plane_{}", g)).unwrap_or(plane_def);
+        masters[i] = Some(master_plane(&r, sel)?);
+        summary.push_str(&format!("{} 组: {} 帧堆栈完成 (取 {} 平面)\n",
+            label, group_frames_of(spec, g).len(), sel));
+    }
+    let h_master = masters[1].take().ok_or("Ha 主图缺失")?;
+    // 通道间平移配准到 Ha (S/O/连续谱)。
+    let do_register = spec.get_bool("sho_register", true);
+    let reg_max = spec.get_f32("sho_register_max", 64.0);
+    for (i, (_, label, _)) in groups.iter().enumerate() {
+        if i == 1 {
+            continue;
+        }
+        if let Some(m) = &masters[i] {
+            if m.w != h_master.w || m.h != h_master.h {
+                return Err(format!("{} 主图尺寸 {}x{} 与 Ha {}x{} 不一致, 无法合成 (请统一裁切/画布)",
+                    label, m.w, m.h, h_master.w, h_master.h));
+            }
+            if do_register {
+                let est = nbcomet::register_translation(&h_master, m, reg_max)?;
+                let gname = groups[i].0;
+                result.set(&format!("sho_shift_{}", gname),
+                    &format!("{:.2},{:.2},{:.3}", est.dx, est.dy, est.corr));
+                if est.corr >= 0.25 {
+                    let (med, _) = nbcomet::bg_stats(m);
+                    masters[i] = Some(nbcomet::shift_plane(m, est.dx, est.dy, med));
+                    summary.push_str(&format!("{} 配准到 Ha: 平移 ({:.2},{:.2})px, 相关 {:.3}\n",
+                        label, est.dx, est.dy, est.corr));
+                } else {
+                    summary.push_str(&format!(
+                        "{} 配准相关仅 {:.3} (<0.25), 未平移 — 请检查组间指向/星点是否足够\n",
+                        label, est.corr));
+                }
+            }
+        }
+    }
+    let par = nbcomet::ShoParams {
+        palette: palette.clone(),
+        gains: [
+            spec.get_f32("sho_gain_s", 1.0),
+            spec.get_f32("sho_gain_h", 1.0),
+            spec.get_f32("sho_gain_o", 1.0),
+        ],
+        auto_gain: spec.get_bool("sho_auto_gain", true),
+        continuum_k: spec.get_f32("sho_continuum_k", 0.0),
+    };
+    let out = nbcomet::sho_compose(
+        masters[0].as_ref(), &h_master, masters[2].as_ref().ok_or("OIII 主图缺失")?,
+        masters[3].as_ref(), &par,
+    )?;
+    result.set("sho_palette", &palette);
+    for (i, g) in ["s", "h", "o"].iter().enumerate() {
+        result.set(&format!("sho_bg_{}", g), &format!("{:.6}", out.bg[i]));
+        result.set(&format!("sho_sigma_{}", g), &format!("{:.6}", out.sigma[i]));
+        result.set(&format!("sho_gain_applied_{}", g), &format!("{:.4}", out.applied_gain[i]));
+    }
+    summary.push_str(&format!(
+        "窄带合成 palette={} (R/G/B 来源通道), 自动归一={}, 连续谱相减 k={}\n",
+        palette, par.auto_gain, par.continuum_k));
+    summary.push_str(
+        "限制: 无宽带星层回填, 星色由 palette 与增益决定而非真实星色; \
+         连续谱相减会一并减掉星点。真实星色需另拍宽带 RGB 星层 (未含)。\n");
+    result.set_i64("valid", valid_sum);
+    result.set_i64("skipped", skipped_sum);
+    write_compose_outputs(result, &out.rgb, &out_prefix, spec.get_bool("export_float", false))?;
+    result.set("summary_b64", &b64_encode(summary.as_bytes()));
+    Ok(())
+}
+
+/// 单帧亮度平面 (彗核自动定位用): 返回 (平面, 到全分辨率的缩放比)。
+/// fits/argb/f16 直读; dng/raw 走既有渲染 (长边封顶 2048)。
+fn frame_luminance(spec: &Spec, kind: &str, path: &str) -> Result<(Plane, f32), String> {
+    let argb_to_lum = |img: &pano::Image| -> Plane {
+        let v: Vec<f32> = img.px.iter().map(|&px| {
+            let r = ((px >> 16) & 0xFF) as f32;
+            let g = ((px >> 8) & 0xFF) as f32;
+            let b = (px & 0xFF) as f32;
+            (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+        }).collect();
+        Plane { w: img.w, h: img.h, v }
+    };
+    match kind {
+        "fits" => {
+            let mut st = crate::fits::FitsStream::open(Path::new(path))?;
+            let (w, h) = (st.width as i32, st.height as i32);
+            let n = (w * h) as usize;
+            let (mut r, mut g, mut b, mut m) =
+                (vec![0f32; n], vec![0f32; n], vec![0f32; n], vec![0u8; n]);
+            st.read_band_planes(0, st.height, &mut r, &mut g, &mut b, &mut m)?;
+            let v: Vec<f32> = (0..n).map(|j| {
+                if m[j] == 1 { 0.299 * r[j] + 0.587 * g[j] + 0.114 * b[j] } else { 0.0 }
+            }).collect();
+            Ok((Plane::new(w, h, v)?, 1.0))
+        }
+        "argb" => {
+            let (w, h) = (spec.get_i32("width", 0), spec.get_i32("height", 0));
+            let n = checked_image_pixels(w, h)?;
+            let px = read_i32_plane_file(path, n)?;
+            Ok((argb_to_lum(&pano::Image { w, h, px }), 1.0))
+        }
+        "f16" => {
+            let (w, h) = (spec.get_i32("width", 0), spec.get_i32("height", 0));
+            let n = checked_image_pixels(w, h)?;
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            if data.len() != n * 6 {
+                return Err("f16 帧长度与 width/height 不符".into());
+            }
+            let v: Vec<f32> = (0..n).map(|j| {
+                let o = j * 6;
+                let ch = |k: usize| crate::half::to_float(
+                    ((data[o + k] as u16) << 8) | data[o + k + 1] as u16);
+                0.299 * ch(0) + 0.587 * ch(2) + 0.114 * ch(4)
+            }).collect();
+            Ok((Plane::new(w, h, v)?, 1.0))
+        }
+        "dng" => {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            let p = dng::probe(&data);
+            let img = render_dng_argb(Path::new(path), 2048)?;
+            let scale = if img.w > 0 { p.display_width as f32 / img.w as f32 } else { 1.0 };
+            Ok((argb_to_lum(&img), scale))
+        }
+        "raw" => {
+            #[cfg(feature = "camraw")]
+            {
+                let meta = crate::camraw::probe(Path::new(path))?;
+                let p = crate::camraw::meta_to_probe(&meta)?;
+                let img = render_raw_argb(Path::new(path), 2048)?;
+                let scale = if img.w > 0 { p.display_width as f32 / img.w as f32 } else { 1.0 };
+                Ok((argb_to_lum(&img), scale))
+            }
+            #[cfg(not(feature = "camraw"))]
+            {
+                Err("此构建未启用相机 RAW 直读, 彗核自动定位不可用; 请手动标记 comet_first/comet_last".into())
+            }
+        }
+        other => Err(format!("彗核自动定位不支持帧种类 {}", other)),
+    }
+}
+
+fn parse_xy(s: &str) -> Option<(f32, f32)> {
+    let (a, b) = s.split_once(',')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+/// job=comet: 星空对齐栈 + 彗星对齐栈双栈, 蒙版内替换合成。
+/// spec: frame=... 单组; comet_first=x,y comet_last=x,y (全分辨率
+/// 像素, 参考帧坐标近似) 或 comet_auto=1 [comet_hint=x,y,r];
+/// comet_ref=first|mid|last (缺省 mid), comet_radius (px, 缺省
+/// 短边 5%), comet_feather (缺省半径 60%), comet_adaptive=1 (缺省开, 亮度门压蒙版内星轨)。
+/// 彗核位置按帧序线性插值 (匀速假设); 彗星栈 = 星空变换复合
+/// 逐帧预平移后同一 σ 裁剪累积, 星点在彗星栈内被裁剪/拖尾,
+/// 蒙版外用星空栈。合成用替换不用相加 (相加过曝, 原型实测)。
+fn job_comet(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), String> {
+    let out_prefix = spec.get("out_prefix").ok_or("缺 out_prefix")?.to_string();
+    let frames = spec.frames.clone();
+    let n = frames.len();
+    if n < 3 {
+        return Err("彗星双栈至少需要 3 帧".into());
+    }
+    let mut summary = String::new();
+    // 彗核首末位置: 手动优先, 否则自动定位 (DoG 弥散峰)。
+    let (first, last) = if let (Some(f), Some(l)) = (spec.get("comet_first"), spec.get("comet_last")) {
+        (parse_xy(f).ok_or("comet_first 格式应为 x,y")?,
+         parse_xy(l).ok_or("comet_last 格式应为 x,y")?)
+    } else if spec.get_bool("comet_auto", false) {
+        let hint = spec.get("comet_hint").and_then(|s| {
+            let p: Vec<f32> = s.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+            if p.len() == 3 { Some((p[0], p[1], p[2])) } else { None }
+        });
+        let locate = |idx: usize, label: &str| -> Result<(f32, f32), String> {
+            let (kind, path) = &frames[idx];
+            let (lum, scale) = frame_luminance(spec, kind, path)?;
+            let hint_small = hint.map(|(x, y, r)| (x / scale, y / scale, r / scale));
+            let (x, y, conf) = nbcomet::locate_comet(&lum, hint_small);
+            if conf < 6.0 {
+                return Err(format!(
+                    "彗核自动定位置信度过低 ({}帧 conf={:.1} < 6), 请改手动标记 comet_first/comet_last, 或给 comet_hint 缩小搜索窗",
+                    label, conf));
+            }
+            Ok((x * scale, y * scale))
+        };
+        // 首选首末帧差分定位 (星点偶极子弱于彗发); 差分不可靠
+        // (彗星太慢/帧间漂移过大) 时回退单帧 DoG, 仍不过门报错。
+        let pair = (|| -> Option<((f32, f32), (f32, f32), f32)> {
+            let (lum_f, scale_f) = frame_luminance(spec, &frames[0].0, &frames[0].1).ok()?;
+            let (lum_l, scale_l) = frame_luminance(spec, &frames[n - 1].0, &frames[n - 1].1).ok()?;
+            if (scale_f - scale_l).abs() > 0.01 {
+                return None;
+            }
+            let hint_small = hint.map(|(x, y, r)| (x / scale_f, y / scale_f, r / scale_f));
+            let (f, l, conf) = nbcomet::locate_comet_pair(&lum_f, &lum_l, hint_small)?;
+            if conf < 6.0 {
+                return None;
+            }
+            Some(((f.0 * scale_f, f.1 * scale_f), (l.0 * scale_f, l.1 * scale_f), conf))
+        })();
+        if let Some((f, l, conf)) = pair {
+            summary.push_str(&format!(
+                "彗核自动定位 (首末帧差分, conf={:.1}): 首帧 ({:.1},{:.1}) 末帧 ({:.1},{:.1})\n",
+                conf, f.0, f.1, l.0, l.1));
+            (f, l)
+        } else {
+            let f = locate(0, "首")?;
+            let l = locate(n - 1, "末")?;
+            summary.push_str(&format!("彗核自动定位 (单帧 DoG): 首帧 ({:.1},{:.1}) 末帧 ({:.1},{:.1})\n",
+                f.0, f.1, l.0, l.1));
+            (f, l)
+        }
+    } else {
+        return Err("彗星双栈需要 comet_first/comet_last 手动标记, 或 comet_auto=1 自动定位".into());
+    };
+    let ref_frac = match spec.get("comet_ref").unwrap_or("mid") {
+        "first" => 0.0,
+        "last" => 1.0,
+        _ => 0.5,
+    };
+    let pos = |t: f32| (first.0 + (last.0 - first.0) * t, first.1 + (last.1 - first.1) * t);
+    let center = pos(ref_frac);
+    let vel = ((last.0 - first.0) / (n - 1) as f32, (last.1 - first.1) / (n - 1) as f32);
+    let offsets: Vec<String> = (0..n).map(|i| {
+        let p = pos(i as f32 / (n - 1) as f32);
+        format!("{:.3},{:.3}", p.0 - center.0, p.1 - center.1)
+    }).collect();
+    let remove_gradient = spec.get_bool("comet_remove_gradient", false);
+    let star_r = run_sub_stack(spec, frames.clone(), &format!("{}_star", out_prefix),
+        remove_gradient, None, "星空栈", prog)?;
+    let comet_r = run_sub_stack(spec, frames, &format!("{}_comet", out_prefix),
+        remove_gradient, Some(&offsets.join(";")), "彗星栈", prog)?;
+    let star = master_rgb(&star_r)?;
+    let comet = master_rgb(&comet_r)?;
+    let (w, h) = (star[0].w, star[0].h);
+    let radius = spec.get_f32("comet_radius", 0.0);
+    let radius = if radius > 0.0 { radius } else { (0.05 * w.min(h) as f32).clamp(24.0, 400.0) };
+    let feather = spec.get_f32("comet_feather", radius * 0.6);
+    let adaptive = spec.get_bool("comet_adaptive", true);
+    let combined = nbcomet::comet_combine(&star, &comet, center.0, center.1, radius, feather, adaptive)?;
+    // 量化: 彗核峰值 (中心半径/2 内亮度峰) 三栈对照。
+    let peak = |rgb: &[Plane; 3]| -> f32 {
+        let mut best = f32::MIN;
+        let r = (radius * 0.5).max(4.0);
+        for y in ((center.1 - r) as i32).max(0)..=((center.1 + r) as i32).min(h - 1) {
+            for x in ((center.0 - r) as i32).max(0)..=((center.0 + r) as i32).min(w - 1) {
+                let j = (y * w + x) as usize;
+                let lum = 0.299 * rgb[0].v[j] + 0.587 * rgb[1].v[j] + 0.114 * rgb[2].v[j];
+                if lum > best {
+                    best = lum;
+                }
+            }
+        }
+        best
+    };
+    result.set("comet_center", &format!("{:.2},{:.2}", center.0, center.1));
+    result.set("comet_velocity", &format!("{:.3},{:.3}", vel.0, vel.1));
+    result.set("comet_peak_star", &format!("{:.6}", peak(&star)));
+    result.set("comet_peak_comet", &format!("{:.6}", peak(&comet)));
+    result.set("comet_peak_combined", &format!("{:.6}", peak(&combined)));
+    result.set_i64("valid",
+        result_get(&star_r, "valid").and_then(|v| v.parse().ok()).unwrap_or(0));
+    result.set_i64("skipped",
+        result_get(&star_r, "skipped").and_then(|v| v.parse().ok()).unwrap_or(0));
+    summary.push_str(&format!(
+        "彗星双栈: {} 帧, 彗核速度 ({:.2},{:.2})px/帧, 参考历元中心 ({:.1},{:.1}), \
+         蒙版半径 {:.0}px 羽化 {:.0}px{}, 蒙版内替换合成 (非相加)\n",
+        n, vel.0, vel.1, center.0, center.1, radius, feather,
+        if adaptive { " + 亮度门" } else { "" }));
+    summary.push_str(&format!(
+        "彗核峰值亮度: 星空栈 {:.4} / 彗星栈 {:.4} / 合成 {:.4}\n",
+        peak(&star), peak(&comet), peak(&combined)));
+    summary.push_str(
+        "限制: 彗核匀速线性插值; 手动坐标为参考帧坐标近似 (帧间星空漂移由对齐变换吸收, \
+         标记坐标本身的漂移未校正); 大彗尾超出蒙版部分取星空栈 (会被 σ 裁剪削弱), \
+         请按彗尾范围调大 comet_radius。\n");
+    write_compose_outputs(result, &combined, &out_prefix, spec.get_bool("export_float", false))?;
+    result.set("summary_b64", &b64_encode(summary.as_bytes()));
+    Ok(())
+}
+
+/// 按补丁改写成品文件: `off` 列出的轨迹写 "去除" 值, 其余写 "保留" 值。
+/// 可反复调用, 随时勾回。
+fn job_trails(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom, Write};
+    let patch = std::fs::read(spec.get("patch").ok_or("缺 patch")?).map_err(|e| e.to_string())?;
+    let off: std::collections::HashSet<u32> = spec
+        .get("off")
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Result<&[u8], String> {
+        let s = patch.get(at..at + n).ok_or("轨迹补丁不完整")?;
+        at += n;
+        Ok(s)
+    };
+    let u32le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    if take(8)? != b"SFTR1\0\0\0" {
+        return Err("轨迹补丁格式不支持".into());
+    }
+    let w = u32le(take(4)?) as u64;
+    let h = u32le(take(4)?) as u64;
+    let count = u32le(take(4)?);
+    let has16 = u32le(take(4)?) != 0;
+    let open = |key: &str, elem: u64| -> Result<std::fs::File, String> {
+        let path = spec.get(key).ok_or_else(|| format!("缺 {}", key))?;
+        let f = std::fs::OpenOptions::new().write(true).open(path).map_err(|e| e.to_string())?;
+        if f.metadata().map_err(|e| e.to_string())?.len() < w * h * elem {
+            return Err(format!("{} 尺寸与补丁不符", key));
+        }
+        Ok(f)
+    };
+    let mut argb = open("argb", 4)?;
+    let mut planes = Vec::new();
+    if has16 {
+        for key in ["lin16r", "lin16g", "lin16b", "disp16r", "disp16g", "disp16b"] {
+            planes.push(open(key, 2)?);
+        }
+    }
+    let rec = if has16 { 36 } else { 12 };
+    let mut trails = Vec::new();
+    for _ in 0..count {
+        let n = u32le(take(4)?) as usize;
+        trails.push(take(n.checked_mul(rec).ok_or("轨迹补丁长度溢出")?)?);
+    }
+    // 先写所有保留项, 再写去除项: 交叉处以去除为准
+    for removed in [false, true] {
+        for (k, data) in trails.iter().enumerate() {
+            if off.contains(&(k as u32)) != removed {
+                continue;
+            }
+            let side = removed as usize;
+            for px in data.chunks_exact(rec) {
+                let i = u32le(&px[0..4]) as u64;
+                if i >= w * h {
+                    return Err("轨迹补丁像素越界".into());
+                }
+                let o = 4 + side * 4;
+                argb.seek(SeekFrom::Start(i * 4)).map_err(|e| e.to_string())?;
+                argb.write_all(&px[o..o + 4]).map_err(|e| e.to_string())?;
+                for (g, f) in planes.iter_mut().enumerate() {
+                    // 布局: lin 保留3 去除3, disp 保留3 去除3
+                    let o = 12 + ((g / 3) * 6 + side * 3 + g % 3) * 2;
+                    f.seek(SeekFrom::Start(i * 2)).map_err(|e| e.to_string())?;
+                    f.write_all(&px[o..o + 2]).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    result.set("ok", "1");
+    Ok(())
+}
+
+fn copy_plane_i(st: &mut crate::store::BandStore, plane: i32, w: i32, h: i32, path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+    const BAND: i32 = 256;
+    for y0 in (0..h).step_by(BAND as usize) {
+        let rows = BAND.min(h - y0);
+        let mut buf = vec![0i32; (rows * w) as usize];
+        st.read_band_i(plane, y0, &mut buf, rows)?;
+        let mut bytes = Vec::with_capacity(buf.len() * 4);
+        for v in &buf {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+    }
+    f.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn copy_plane_h(st: &mut crate::store::BandStore, plane: i32, w: i32, h: i32, path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+    const BAND: i32 = 256;
+    for y0 in (0..h).step_by(BAND as usize) {
+        let rows = BAND.min(h - y0);
+        let mut buf = vec![0u16; (rows * w) as usize];
+        st.read_band_h(plane, y0, &mut buf, rows)?;
+        let mut bytes = Vec::with_capacity(buf.len() * 2);
+        for v in &buf {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+    }
+    f.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn copy_plane_f(st: &mut crate::store::BandStore, plane: i32, w: i32, h: i32, path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+    const BAND: i32 = 256;
+    for y0 in (0..h).step_by(BAND as usize) {
+        let rows = BAND.min(h - y0);
+        let mut buf = vec![0f32; (rows * w) as usize];
+        st.read_band_f(plane, y0, &mut buf, rows)?;
+        let mut bytes = Vec::with_capacity(buf.len() * 4);
+        for v in &buf {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+    }
+    f.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn copy_plane_b(st: &mut crate::store::BandStore, plane: i32, w: i32, h: i32, path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+    const BAND: i32 = 256;
+    for y0 in (0..h).step_by(BAND as usize) {
+        let rows = BAND.min(h - y0);
+        let mut buf = vec![0u8; (rows * w) as usize];
+        st.read_band_b(plane, y0, &mut buf, rows)?;
+        f.write_all(&buf).map_err(|e| e.to_string())?;
+    }
+    f.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// 大图导出按小块编码，避免先创建与整张图等大的临时 Vec。
+// 16K 个像素对应 64 KiB 缓冲区，输出字节序与旧实现完全一致。
+#[cfg(test)]
+mod dng_cache_cleanup_guard_tests {
+    use super::*;
+
+    #[test]
+    fn cache_guard_removes_completed_and_partial_files_on_scope_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "starstack-cache-guard-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tag = "guard_test";
+        let complete = dir.join(format!("sfbayer_{}_0.u16", tag));
+        let partial = dir.join(format!("sfbayer_{}_0.part", tag));
+        std::fs::write(&complete, [1u8, 2]).unwrap();
+        std::fs::write(&partial, [3u8, 4]).unwrap();
+        {
+            let _guard = DngCacheCleanup { dir: dir.clone(), tag: tag.to_string(), frames: 1 };
+        }
+        assert!(!complete.exists());
+        assert!(!partial.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+
+#[cfg(test)]
+mod v37_mask_model_boundary_tests {
+    use super::*;
+
+    fn temp_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "starstack-mask-{}-{}-{}.sfm",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn model_round_trip_and_truncation_validation() {
+        let model = Model {
+            horizon: vec![3.0; 8],
+            all_sky: false,
+            w: 8,
+            h: 8,
+            median_horizon: 3.0,
+            cell_mask: Some(vec![0.0, 0.25, 0.5, 0.75]),
+            cell: 4,
+            gw: 2,
+            gh: 2,
+            boundary_fill: false,
+        };
+        let path = temp_path("roundtrip");
+        write_model(&path, &model).unwrap();
+        let loaded = read_model(&path).unwrap();
+        assert_eq!(loaded.w, model.w);
+        assert_eq!(loaded.h, model.h);
+        assert_eq!(loaded.horizon, model.horizon);
+        assert_eq!(loaded.cell_mask, model.cell_mask);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(read_model(&path).is_err());
+        let mut trailing = bytes;
+        trailing.push(0);
+        std::fs::write(&path, trailing).unwrap();
+        assert!(read_model(&path).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn mask_dimensions_reject_zero_and_overflow() {
+        assert!(checked_image_pixels(0, 10).is_err());
+        assert!(checked_image_pixels(10, -1).is_err());
+        assert!(checked_image_pixels(i32::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn plane_file_readers_validate_lengths_and_finite_values() {
+        let f32_path = temp_path("f32");
+        let mut f32_bytes = Vec::new();
+        f32_bytes.extend_from_slice(&1.25f32.to_le_bytes());
+        f32_bytes.extend_from_slice(&(-2.0f32).to_le_bytes());
+        std::fs::write(&f32_path, f32_bytes).unwrap();
+        assert_eq!(read_f32_plane_file(f32_path.to_str().unwrap(), 2).unwrap(), vec![1.25, -2.0]);
+        assert!(read_f32_plane_file(f32_path.to_str().unwrap(), 1).is_err());
+        std::fs::write(&f32_path, f32::NAN.to_le_bytes()).unwrap();
+        assert!(read_f32_plane_file(f32_path.to_str().unwrap(), 1).is_err());
+        let _ = std::fs::remove_file(f32_path);
+
+        let i32_path = temp_path("i32");
+        let mut i32_bytes = Vec::new();
+        i32_bytes.extend_from_slice(&7i32.to_le_bytes());
+        i32_bytes.extend_from_slice(&(-9i32).to_le_bytes());
+        std::fs::write(&i32_path, i32_bytes).unwrap();
+        assert_eq!(read_i32_plane_file(i32_path.to_str().unwrap(), 2).unwrap(), vec![7, -9]);
+        assert!(read_i32_plane_file(i32_path.to_str().unwrap(), 1).is_err());
+        let _ = std::fs::remove_file(i32_path);
+    }
+
+    #[test]
+    fn calib_peak_estimate_scales_with_masters() {
+        // 50MP (8280×6208): 偏置+平场两份 f32 主帧并存约 1.2 GB
+        let both = calib_peak_estimate(8280, 6208, true, true, true, false);
+        assert!(both > 1_200_000_000 && both < 1_350_000_000, "both={both}");
+        // 只平场: 一份主帧, 约减半
+        let flat_only = calib_peak_estimate(8280, 6208, false, false, true, false);
+        assert!(flat_only < both / 2 + 64 * 1024 * 1024, "flat={flat_only}");
+        // 只坏点检测: 12 B/px
+        let defects = calib_peak_estimate(8280, 6208, true, false, false, false);
+        assert_eq!(defects, 8280u64 * 6208 * 12);
+        // 手机 12.6MP 全开远低于 512 MiB 下限预算
+        assert!(calib_peak_estimate(4096, 3072, true, true, true, false) < 512 * 1024 * 1024);
+        assert_eq!(calib_peak_estimate(0, 0, true, true, true, false), 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn model_rejects_invalid_grid_and_non_finite_values() {
+        let model = Model {
+            horizon: vec![3.0; 8],
+            all_sky: false,
+            w: 8,
+            h: 8,
+            median_horizon: 3.0,
+            cell_mask: Some(vec![0.0, 0.25, 0.5, 0.75]),
+            cell: 4,
+            gw: 2,
+            gh: 2,
+            boundary_fill: false,
+        };
+        let path = temp_path("invalid");
+        write_model(&path, &model).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        // 网格宽度字段位于固定头部偏移 21。
+        bytes[21..25].copy_from_slice(&3i32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_model(&path).is_err());
+        write_model(&path, &model).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        // 固定头部为 30 字节，首个 horizon f32 从偏移 30 开始。
+        bytes[30..34].copy_from_slice(&f32::NAN.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_model(&path).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+// ---------- SPCC (opt-in, 默认关; job=spcc 才进入, stack 通路零触碰) ----------
+//
+// spec: width/height, lin_prefix (读 <prefix>.lin16r/g/b, u16 LE 线性平面),
+//   spcc_catalog=星表包路径 (缺省/解算失败 -> 近似回退并明确标注),
+//   spcc_hint_ra/spcc_hint_dec (度), spcc_radius (度, 默认 4.5),
+//   spcc_g_max (测光星等上限, 默认 13),
+//   spcc_apply=1 + out_prefix -> 写增益应用后的 lin16 三平面。
+// result: spcc_label / spcc_solved / spcc_gain_r|g|b / spcc_n_stars /
+//   wcs_ra|dec|arcsec_px|rot_deg|parity|inliers|resid_med_px。
+fn job_spcc(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
+    let w = spec.get_i32("width", 0);
+    let h = spec.get_i32("height", 0);
+    if w <= 0 || h <= 0 {
+        return Err("spcc 缺 width/height".into());
+    }
+    let prefix = spec.get("lin_prefix").ok_or("spcc 缺 lin_prefix")?;
+    let n = (w as usize) * (h as usize);
+    let mut planes: Vec<Vec<f32>> = Vec::new();
+    for c in ["r", "g", "b"] {
+        let path = format!("{}.lin16{}", prefix, c);
+        let data = std::fs::read(&path).map_err(|e| format!("读 {} 失败: {}", path, e))?;
+        if data.len() < n * 2 {
+            return Err(format!("{} 长度不足", path));
+        }
+        planes.push(
+            data[..n * 2]
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as f32)
+                .collect(),
+        );
+    }
+    let refs: [&[f32]; 3] = [&planes[0], &planes[1], &planes[2]];
+    // 检测星 (亮度平面), 按 peak 降序
+    let lum: Vec<f32> = (0..n).map(|i| planes[0][i] + planes[1][i] + planes[2][i]).collect();
+    let det_res = detect(&lum, w, h, DEFAULT_THRESHOLD_COEFF);
+    let mut stars = det_res.stars;
+    stars.sort_by(|a, b| b.peak.partial_cmp(&a.peak).unwrap_or(std::cmp::Ordering::Equal));
+    let det: Vec<(f64, f64)> = stars.iter().map(|s| (s.x as f64, s.y as f64)).collect();
+    result.set_i64("spcc_detected", det.len() as i64);
+
+    let mut solved = false;
+    let mut calib: Option<crate::spcc::SpccResult> = None;
+    if let Some(cat_path) = spec.get("spcc_catalog") {
+        let hint_ra = spec.get_f32("spcc_hint_ra", f32::NAN) as f64;
+        let hint_dec = spec.get_f32("spcc_hint_dec", f32::NAN) as f64;
+        if hint_ra.is_finite() && hint_dec.is_finite() {
+            let data = std::fs::read(cat_path)
+                .map_err(|e| format!("读星表包 {} 失败: {}", cat_path, e))?;
+            let radius = spec.get_f32("spcc_radius", 4.5) as f64;
+            let (cone, release, crc) =
+                crate::spcc::cone_from_pack(&data, hint_ra, hint_dec, radius, 25000)?;
+            result.set_i64("spcc_cone_stars", cone.len() as i64);
+            result.set_i64("spcc_pack_release", release as i64);
+            result.set("spcc_pack_crc32", &crc.map(|c| format!("{:08x}", c)).unwrap_or_default());
+            if let Some(wcs) = crate::spcc::solve_hinted(&det, &cone, hint_ra, hint_dec, w, h) {
+                solved = true;
+                result.set("wcs_ra", &format!("{:.6}", wcs.ra));
+                result.set("wcs_dec", &format!("{:.6}", wcs.dec));
+                result.set("wcs_arcsec_px", &format!("{:.4}", wcs.arcsec_px));
+                result.set("wcs_rot_deg", &format!("{:.3}", wcs.rot_deg));
+                result.set_i64("wcs_parity", wcs.parity as i64);
+                result.set_i64("wcs_inliers", wcs.inliers as i64);
+                result.set("wcs_resid_med_px", &format!("{:.3}", wcs.resid_med_px));
+                let g_max = spec.get_f32("spcc_g_max", 13.0);
+                calib = crate::spcc::calibrate(&refs, w, h, &wcs, &cone, 65535.0, g_max);
+            }
+        }
+    }
+    if calib.is_none() {
+        // 无解回退: 近似星色中性化, 标签明确标注非 SPCC
+        calib = crate::spcc::approx_starcolor(&refs, w, h, &det, 65535.0);
+    }
+    let calib = calib.ok_or("SPCC 标定失败: 检测星不足")?;
+    result.set("spcc_label", calib.label);
+    // WCS 解出但测光回归不足转近似时 solved 必须为 0, 不冒充已校准。
+    let _ = solved;
+    result.set_i64("spcc_solved", if calib.label == "gaia-bprp-regression" { 1 } else { 0 });
+    result.set("spcc_gain_r", &format!("{:.5}", calib.gains[0]));
+    result.set("spcc_gain_g", &format!("{:.5}", calib.gains[1]));
+    result.set("spcc_gain_b", &format!("{:.5}", calib.gains[2]));
+    result.set_i64("spcc_n_stars", calib.n_stars as i64);
+    result.set("spcc_sigma_r", &format!("{:.4}", calib.sigma_r));
+    result.set("spcc_sigma_b", &format!("{:.4}", calib.sigma_b));
+    if spec.get_bool("spcc_apply", false) {
+        let out_prefix = spec.get("out_prefix").ok_or("spcc_apply 缺 out_prefix")?;
+        for (c, gain) in ["r", "g", "b"].iter().zip(calib.gains.iter()) {
+            let plane = &planes[["r", "g", "b"].iter().position(|x| x == c).unwrap()];
+            let mut buf = Vec::with_capacity(n * 2);
+            for &v in plane {
+                let o = (v as f64 * gain).round().clamp(0.0, 65535.0) as u16;
+                buf.extend_from_slice(&o.to_le_bytes());
+            }
+            std::fs::write(format!("{}.lin16{}", out_prefix, c), buf)
+                .map_err(|e| format!("写增益平面失败: {}", e))?;
+        }
+    }
+    Ok(())
+}

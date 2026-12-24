@@ -1,0 +1,1983 @@
+package com.muse.starfieldstacker
+
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
+import android.view.View
+import android.widget.TextView
+import android.widget.Toast
+
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.ViewModelProvider
+import com.muse.starfieldstacker.ui.PanoDialog
+import com.muse.starfieldstacker.ui.StarStackComposeScreen
+import com.muse.starfieldstacker.ui.StarStackComposeUiState
+
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.ArrayList
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 星野堆栈 — Sequator 式星野地景堆栈: 天空星点对齐堆栈降噪 + 地面冻结,
+ * 地平线羽化融合。星点检测/对齐算法移植自 OpenSkyStacker (MIT)。
+ */
+// V6.1: ComponentActivity 实现 ViewModelStoreOwner，配合 ViewModelProvider
+// 跨配置变更保留 StackViewModel（替代 V6 手写的 onRetainNonConfigurationInstance）
+class MainActivity : ComponentActivity() {
+
+    private companion object {
+        /** 进程级: 上次会话是否异常结束只判断一次。 */
+        var sessionChecked = false
+
+        const val REQ_PICK = 1001
+        const val REQ_PERM_SAVE = 1002
+        // v3.0.1 保活: 堆栈期间前台服务 (StackService) + 部分唤醒锁,
+        // 防息屏后进程被 Doze / 厂商省电冻结导致任务停滞。
+        const val REQ_PERM_NOTIF = 1003
+        const val REQ_CALIB_DARK = 1004
+        const val REQ_CALIB_BIAS = 1005
+        const val REQ_CALIB_FLAT = 1006
+        const val REQ_PANO = 1007
+        const val REQ_PERM_PANO = 1008
+
+        // v1.4 输出格式: 与结果绑定的保存状态 (格式在堆栈时确定, TIFF
+        // 需要堆栈期导出浮点数据; 保存时按 resultFormat 写出并回报大小)
+
+        const val PREVIEW_DIM = 1024  // 蒙版预览图单边上限
+        // v68.28: AI semantic 约束权重 (全链统一 0.35; v2 全域置信约束下 0.35=全强度标定, 见 skymask::semantic_strength)
+        const val SEMANTIC_WEIGHT = 0.35f
+    }
+
+    private val selected = ArrayList<Uri>()
+    // 校正帧 (可选): 暗场 / 偏置 / 平场
+    private val calibDark = ArrayList<Uri>()
+    private val calibBias = ArrayList<Uri>()
+    private val calibFlat = ArrayList<Uri>()
+    private val ui = Handler(Looper.getMainLooper())
+    private val excludeCircles = ArrayList<FloatArray>()
+    private var excludeAspect = 0f
+    private val composeUiState = mutableStateOf(StarStackComposeUiState())
+    // Compose/Kotlin 参数模型是唯一参数来源；Activity 只保留系统 API 与任务协调。
+    private var parameterState = StarStackParameterState()
+    private var pendingRecoveryRequest: TaskRequestStore.Request? = null
+    private var recoveryCheckRunning = false
+    private var recoveryCheckDialog: android.app.ProgressDialog? = null
+    private var composeUiReady = false
+    private var nativeStatusText = "原生库检测中…"
+    private var preflightSummary = ""
+    private var currentStatusText = ""
+    private var currentShareStatus = ""
+    private var canSaveResult = false
+    private var canShareRun = false
+
+    private var resultBitmap: Bitmap? = null
+    private lateinit var stackVm: StackViewModel // V6: 任务状态/进度/取消的单一状态源（原 volatile boolean stacking）
+    // (V6.2: 保活 begin/endKeepAlive 已迁入 StackViewModel——由管线 finally 收尾)
+
+    private var resultFormat = FMT_JPG
+    private var editingTrails = false
+    private var lastResult: NativeEngine.Result? = null   // 产物文件 (argb/lin16/float) 在缓存目录, 保存时按格式导出
+    private var lastSummary = ""
+    // v3.1.6 线三: 自检段与本趟 run_id (打包分享用)
+    private var lastSelfCheckSection = ""
+    private var lastRunId = ""
+    // v3.1.7 小修②: 打包落盘结果的常驻状态行 (不靠瞬态 Toast)
+
+    // 蒙版预览状态 (预览分辨率下估计)
+    private var maskBaseBitmap: Bitmap? = null      // 预览用底图 (已缩放)
+    private var maskModelFile: File? = null    // 预览分辨率的蒙版模型 (Rust 引擎模型文件)
+    @Volatile private var maskBusy = false
+    private val maskPaint = MaskPaintStore()
+    private var viewerBusy = false
+    private lateinit var panoVm: PanoViewModel
+    private val exporter by lazy { ResultExporter(this) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        stackVm = ViewModelProvider(this).get(StackViewModel::class.java) // V6.1: 正式 ViewModelProvider（取代手动 onRetain）
+        // V6 检测修复: 补上监听注册——回放经主线程队列投递，onCreate 结束后视图已建好
+        stackVm.setListener(object : StackViewModel.Listener { override fun onStateChanged(state: StackViewModel.TaskState) = applyStackState(state) })
+
+        // v3.0.3 诊断: 全局未捕获异常进日志 + 会话/里程碑打点。原生段错误
+        // 不会走 Java 异常通道, 诊断靠里程碑停在哪一步。
+        CrashLog.init(applicationContext)
+        pendingRecoveryRequest = stackVm.interruptedRequest
+        stackVm.consumeInterruptedTask()?.let { interrupted ->
+            val hasRequest = pendingRecoveryRequest?.taskId == interrupted.taskId
+            CrashLog.mark(
+                "检测到上次堆栈任务异常中断：阶段=${interrupted.phase}，进度=${interrupted.done}/${interrupted.total}，任务=${interrupted.taskId}；" +
+                    if (hasRequest) "已保存输入与参数，可选择从头重新处理" else "未找到可用的输入请求快照"
+            )
+        }
+        DiagDump.init(applicationContext)
+        panoVm = ViewModelProvider(this).get(PanoViewModel::class.java)
+        CrashLog.installHandler()
+        var verName = "3.2.0-kotlin-full"
+        try {
+            verName = packageManager.getPackageInfo(packageName, 0).versionName ?: verName
+        } catch (ignored: Exception) {
+        }
+        val verNameF = verName
+        // 必须在写本次“会话开始”之前判断上次会话, 否则看到的永远是刚开始、还没结束的本次会话。
+        // 只在进程内首次创建页面时判断: 页面重建不是“上次运行异常结束”。
+        var crashTail: String? = null
+        if (!sessionChecked) {
+            sessionChecked = true
+            if (CrashLog.lastSessionIncomplete()) crashTail = CrashLog.tailLines(40)
+        } else {
+            CrashLog.mark("页面重建（同一进程，任务运行中=${stackVm.isBusy}）")
+        }
+        CrashLog.sessionStart(verNameF)
+        CrashLog.mark("启动")
+        // 冷启动清理上次被杀/崩溃遗留的大体积临时文件（无任务在跑时才做）
+        if (savedInstanceState == null && !stackVm.isBusy && !StackService.isRunning()) {
+            val cd = cacheDir
+            Thread {
+                val freed = FrameIo.purgeStaleWork(cd)
+                if (freed > 0) CrashLog.mark("冷启动清理遗留临时文件：" + (freed shr 20) + " MB")
+            }.start()
+        }
+
+        // 主界面完全由 Compose 构建。Activity 不再创建或持有旧 View 控件树。
+        nativeStatusText = "版本 $verNameF · 原生库检测中…"
+        Thread({
+            val err = NativeEngine.ensureLoaded()
+            CrashLog.mark(if (err == null) "原生库加载：成功" else "原生库加载：失败 $err")
+            ui.post {
+                nativeStatusText = "版本 $verNameF" +
+                    (if (err == null) " · 原生库已加载" else " · 原生库加载失败")
+                refreshComposeUi()
+            }
+        }, "lib-check").start()
+
+        // v36.59: Compose 参数模型为唯一状态源。
+        parameterState = StarStackParameterState()
+        // Compose 正式接管 Activity 内容视图；Rust/JNI 与 NativeEngine 参数映射保持不变。
+        composeUiReady = true
+        setContent {
+            StarStackComposeScreen(
+                state = composeUiState.value,
+                onPickPhotos = { pickImages() },
+                onModeChange = { mode ->
+                    val selectedMode = PhotographyMode.fromWorkflowId(mode)
+                    if (selectedMode.available) {
+                        parameterState = parameterState.copy(
+                            mode = selectedMode.workflowId,
+                            options = if (selectedMode.requiresMeteorFusion)
+                                parameterState.options + ("meteor" to true) else parameterState.options
+                        )
+                        updateModeVisibility()
+                        refreshComposeUi()
+                    }
+                },
+                onHorizonChange = { value ->
+                    parameterState = parameterState.copy(horizon = value.coerceIn(0f, 1f))
+                    renderMaskPreview()
+                    refreshComposeUi()
+                },
+                onBooleanOption = { key, value ->
+                    if (key in StarStackParameterState.booleanKeys &&
+                        !(key == "meteor" && PhotographyMode.fromWorkflowId(parameterState.mode).requiresMeteorFusion && !value)) {
+                        parameterState = parameterState.withBoolean(key, value)
+                        if (key == "spcc" && value) {
+                            // 首次启用后台解包随附星表 (校验后落 filesDir)
+                            Thread { SpccPack.ensureCatalog(this) }.start()
+                        }
+                    }
+                    refreshComposeUi()
+                },
+                onSpccHintChange = { ra, dec ->
+                    parameterState = parameterState.withSpccHint(ra, dec)
+                    refreshComposeUi()
+                },
+                onChoiceOption = { key, value ->
+                    if (key in StarStackParameterState.choiceKeys) {
+                        parameterState = parameterState.withChoice(key, value)
+                    }
+                    refreshComposeUi()
+                },
+                onAdvancedExpanded = { expanded -> composeUiState.value = composeUiState.value.copy(advancedExpanded = expanded) },
+                onPickCalibration = { key ->
+                    pickCalib(when (key) { "dark" -> REQ_CALIB_DARK; "bias" -> REQ_CALIB_BIAS; else -> REQ_CALIB_FLAT })
+                },
+                onClearCalibration = {
+                    calibDark.clear(); calibBias.clear(); calibFlat.clear(); updateCalibText(); refreshComposeUi()
+                },
+                onEditExclusions = { showExcludeDialog() },
+                onExcludeEditorDone = { circles ->
+                    val bitmap = composeUiState.value.excludeEditorBitmap
+                    excludeCircles.clear()
+                    circles.forEach { c -> if (c.size >= 3) excludeCircles.add(floatArrayOf(c[0], c[1], c[2])) }
+                    if (bitmap != null) excludeAspect = bitmap.width.toFloat() / bitmap.height.toFloat()
+                    composeUiState.value = composeUiState.value.copy(excludeEditorBitmap = null, excludeEditorCircles = emptyList())
+                    updateExcludeText()
+                    CrashLog.mark("排除区：${excludeCircles.size} 个，预览宽高比 $excludeAspect")
+                },
+                onExcludeEditorCancel = {
+                    composeUiState.value = composeUiState.value.copy(excludeEditorBitmap = null, excludeEditorCircles = emptyList())
+                },
+                onStartOrCancel = { onStackButtonClick(); refreshComposeUi() },
+                onSave = { saveResult() },
+                onTrails = { showTrailDialog() },
+                onShare = { shareRun() },
+                onRecommended = { applyRecommended(); refreshComposeUi() },
+                onPano = { pickPanoImages() },
+                onOpenViewer = { openViewer() },
+                onCloseViewer = {
+                    composeUiState.value = composeUiState.value.copy(viewerAfter = null, viewerBefore = null)
+                },
+                onEditMask = { openMaskPaint() },
+                onMaskPaintDone = { cells, weight -> finishMaskPaint(cells, weight) },
+                onMaskPaintCancel = {
+                    composeUiState.value = composeUiState.value.copy(paintBase = null, paintCells = null)
+                },
+                onMaskPaintClear = {
+                    maskPaint.clear()
+                    renderMaskPreview()
+                    refreshComposeUi()
+                },
+                onPreset = { p -> applyPreset(p); refreshComposeUi() },
+                onAbout = { showAbout() },
+                onDiagnostics = {
+                    val diagnostic = DiagDump.readLastDiagFromDisk()
+                    if (diagnostic.isNullOrEmpty()) Toast.makeText(this, "暂无诊断记录：完成一次堆栈后会自动生成", Toast.LENGTH_LONG).show()
+                    else showDiagDialog(diagnostic)
+                }
+            )
+            PanoDialog(panoVm)
+        }
+        updateModeVisibility()
+        // 旋转/进程重建：恢复选图、完整参数、校正帧与排除区。
+        try {
+            val saved = savedInstanceState?.getStringArrayList("sel_uris")
+            if (saved != null && selected.isEmpty()) {
+                for (u in saved) selected.add(Uri.parse(u))
+            }
+            if (savedInstanceState != null) {
+                val b = savedInstanceState
+                val restoredOptions = StarStackParameterState.defaultOptions.mapValues { (key, default) ->
+                    b.getBoolean("option_$key", default)
+                }
+                val restoredChoices = StarStackParameterState.defaultChoices.mapValues { (key, default) ->
+                    b.getInt("choice_$key", default)
+                }
+                parameterState = StarStackParameterState(
+                    mode = PhotographyMode.fromWorkflowId(b.getInt("mode_idx", 0)).workflowId,
+                    horizon = b.getFloat("horizon", 0.5f).coerceIn(0f, 1f),
+                    options = restoredOptions,
+                    choices = restoredChoices
+                )
+                b.getStringArrayList("calib_dark")?.forEach { calibDark.add(Uri.parse(it)) }
+                b.getStringArrayList("calib_bias")?.forEach { calibBias.add(Uri.parse(it)) }
+                b.getStringArrayList("calib_flat")?.forEach { calibFlat.add(Uri.parse(it)) }
+                val circles = b.getFloatArray("exclude_circles")
+                if (circles != null) {
+                    var i = 0
+                    while (i + 2 < circles.size) {
+                        excludeCircles.add(floatArrayOf(circles[i], circles[i + 1], circles[i + 2]))
+                        i += 3
+                    }
+                }
+                excludeAspect = b.getFloat("exclude_aspect", 0f)
+                maskPaint.load(b.getString("paint_file") ?: "", b.getInt("paint_w"), b.getInt("paint_h"),
+                    b.getInt("paint_format", 1), b.getFloat("paint_weight", 1f))
+                // v68.22: 中断恢复快照含 semantic 缓存 (文件在 cacheDir,
+                // 进程重建后仍可复用; lastSemanticBase 置空表示底图未知,
+                // 进预览页时会按新底图重新生成, 直接堆栈则复用此缓存)
+                val semPath = b.getString("semantic_file") ?: ""
+                val semW = b.getInt("semantic_w")
+                val semH = b.getInt("semantic_h")
+                if (semPath.isNotEmpty() && semW > 0 && semH > 0 && File(semPath).isFile) {
+                    lastSemanticFile = File(semPath)
+                    lastSemanticW = semW
+                    lastSemanticH = semH
+                }
+                composeUiState.value = composeUiState.value.copy(
+                    advancedExpanded = b.getBoolean("advanced_expanded", false))
+            }
+            if (selected.isNotEmpty()) {
+                updateCount()
+                updatePreflight()
+                updateModeVisibility()
+            }
+        } catch (_: Throwable) {
+        }
+        refreshComposeUi()
+
+        // v3.0.3: 上次会话没正常结束 (如无声闪退), 直接展示日志尾巴供截图
+        if (crashTail != null) {
+            CrashLog.mark("展示上次未正常结束的日志")
+            showCrashLogDialog(crashTail)
+        } else if (!stackVm.isBusy) {
+            showPendingTaskRecovery()
+        }
+    }
+
+    /** v3.0.3: 展示诊断日志 (上次未正常结束时自动弹出, 也可截图发给开发者)。 */
+    private fun showCrashLogDialog(logText: String) {
+        val tv = TextView(this)
+        tv.text = "上次运行没有正常结束（可能是无声闪退），最后停在这里：\n\n" +
+            logText +
+            "\n完整日志在 Pictures/StarField/crash-log.txt"
+        tv.setTextSize(12f)
+        tv.typeface = android.graphics.Typeface.MONOSPACE
+        tv.setPadding(dp(16), dp(12), dp(16), dp(12))
+        val sv = android.widget.ScrollView(this)
+        sv.addView(tv)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("诊断日志")
+            .setView(sv)
+            .setPositiveButton("复制日志") { _, _ ->
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("crash-log", logText))
+                        Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (ignored: Throwable) {
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+        dialog.setOnDismissListener { showPendingTaskRecovery() }
+    }
+
+    /** 显示可重启的中断任务。先在后台核对源内容，操作仍从原始照片重新计算。 */
+    private fun showPendingTaskRecovery() {
+        if (recoveryCheckRunning) return
+        val request = pendingRecoveryRequest ?: return
+        pendingRecoveryRequest = null
+        if (isFinishing || isDestroyed) return
+        val allUris = request.sourceUris + request.darkUris + request.biasUris + request.flatUris
+        val granted = try {
+            contentResolver.persistedUriPermissions
+                .filter { it.isReadPermission }
+                .map { it.uri.toString() }
+                .toSet()
+        } catch (_: Throwable) { emptySet<String>() }
+        val missing = allUris.distinct().filter { it !in granted }
+        if (missing.isNotEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("上次任务已中断")
+                .setMessage("已保存任务参数，但有 ${missing.size} 个输入文件的长期访问权限不可用。请重新选择原始照片后再处理。原任务不会自动续算。")
+                .setPositiveButton("知道了", null)
+                .show()
+            return
+        }
+
+        val manifestFile = File(filesDir, "starstack_checkpoints/task_${request.taskId}.source")
+        if (!manifestFile.isFile) {
+            showRecoveryChoice(request, TaskSourceManifest.Verification.UNAVAILABLE)
+            return
+        }
+
+        recoveryCheckRunning = true
+        val progress = android.app.ProgressDialog(this).apply {
+            setMessage("正在核对中断任务的原始照片内容，RAW 文件较大时可能需要一些时间…")
+            setCancelable(false)
+            show()
+        }
+        recoveryCheckDialog = progress
+        Thread({
+            val verification = try {
+                stackVm.verifyInterruptedSourceManifest(request)
+            } catch (_: Throwable) {
+                TaskSourceManifest.Verification.UNAVAILABLE
+            }
+            runOnUiThread {
+                recoveryCheckRunning = false
+                if (recoveryCheckDialog === progress) {
+                    try { if (progress.isShowing) progress.dismiss() } catch (_: Throwable) { }
+                    recoveryCheckDialog = null
+                }
+                if (!isFinishing && !isDestroyed) showRecoveryChoice(request, verification)
+            }
+        }, "source-manifest-verification").start()
+    }
+
+    private fun showRecoveryChoice(
+        request: TaskRequestStore.Request,
+        verification: TaskSourceManifest.Verification
+    ) {
+        if (isFinishing || isDestroyed) return
+        val title: String
+        val detail: String
+        when (verification) {
+            TaskSourceManifest.Verification.MATCH -> {
+                title = "发现上次中断的任务"
+                detail = "已核对 ${request.sourceUris.size} 张照片及校准输入，内容与中断时一致。可以从头重新执行这项任务，但不会接续上次已完成的计算进度。"
+            }
+            TaskSourceManifest.Verification.MISMATCH -> {
+                title = "原始照片内容有变化"
+                detail = "至少一个输入文件与中断时记录的内容不一致，或当前无法读取。若仍继续，将按当前 URI 指向的文件从头处理，结果可能与原任务不同。"
+            }
+            TaskSourceManifest.Verification.UNAVAILABLE -> {
+                title = "发现上次中断的任务"
+                detail = "已保存 ${request.sourceUris.size} 张照片及处理参数，但没有可用的内容核验结果。可以从当前输入文件从头重新处理，不会接续上次进度。"
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(detail)
+            .setPositiveButton(if (verification == TaskSourceManifest.Verification.MISMATCH) "仍从头处理" else "从头重新处理") { _, _ ->
+                restartInterruptedRequest(request)
+            }
+            .setNegativeButton("暂不", null)
+            .show()
+    }
+
+    private fun restartInterruptedRequest(request: TaskRequestStore.Request) {
+        if (stackVm.isBusy) return
+        try {
+            val source = request.sourceUris.map { Uri.parse(it) }
+            selected.clear(); selected.addAll(source)
+            calibDark.clear(); calibDark.addAll(request.darkUris.map { Uri.parse(it) })
+            calibBias.clear(); calibBias.addAll(request.biasUris.map { Uri.parse(it) })
+            calibFlat.clear(); calibFlat.addAll(request.flatUris.map { Uri.parse(it) })
+            excludeCircles.clear()
+            request.excludeCircles.forEach { c -> excludeCircles.add(floatArrayOf(c[0], c[1], c[2])) }
+            excludeAspect = request.excludeAspect
+
+            val v = request.options
+            maskPaint.load(v["maskPaintFile"] ?: "", v["maskPaintW"]?.toIntOrNull() ?: 0, v["maskPaintH"]?.toIntOrNull() ?: 0,
+                v["maskPaintFormat"]?.toIntOrNull() ?: 1, v["maskPaintWeight"]?.toFloatOrNull() ?: 1f)
+            fun bool(key: String, default: Boolean = false) = v[key]?.toBooleanStrictOrNull() ?: default
+            fun int(key: String, default: Int = 0) = v[key]?.toIntOrNull() ?: default
+            val mode = PhotographyMode.fromPersisted(
+                v["workflowMode"]?.toIntOrNull(), int("mode")
+            ).workflowId
+            val savedHorizonOffset = (v["horizonOffsetFrac"]?.toFloatOrNull() ?: 0f)
+                .takeIf { it.isFinite() }?.coerceIn(-0.12f, 0.12f) ?: 0f
+            val tone = when (int("enhanceMode", NativeEngine.ENHANCE_NATURAL)) {
+                NativeEngine.ENHANCE_NATURAL -> 0
+                NativeEngine.ENHANCE_STRONG -> 1
+                else -> 2
+            }
+            val milkyWay = when (int("mwEnhance", NativeEngine.MW_STANDARD)) {
+                NativeEngine.MW_STANDARD -> 0
+                NativeEngine.MW_STRONG -> 1
+                else -> 2
+            }
+            parameterState = StarStackParameterState(
+                mode = mode,
+                horizon = ((savedHorizonOffset / 0.12f * 150f + 150f) / 300f).coerceIn(0f, 1f),
+                options = StarStackParameterState.defaultOptions + mapOf(
+                    "ground_denoise" to bool("groundDenoise"),
+                    "gradient" to bool("removeGradient", true),
+                    "meteor" to (mode == PhotographyMode.METEOR.workflowId || bool("meteor", true)),
+                    "purity" to bool("purity", true),
+                    "cubic" to bool("interpCubic"),
+                    "quality_reject" to bool("qualityReject"),
+                    "quality_weight" to bool("qualityWeight"),
+                    "normalize_bg" to bool("normalizeBg"),
+                    "exposure_match" to bool("exposureMatch"),
+                    "hdr_bracket" to bool("hdrBracket"),
+                    "dark_subtract" to bool("darkSubtract"),
+                    // 旧任务快照无此键 = 当时深空档未启用, 恢复时保持关, 不套用新默认开
+                    "tone_deepsky" to bool("toneDeepsky"),
+                    "fast" to bool("fastMode")
+                ),
+                choices = StarStackParameterState.defaultChoices + mapOf(
+                    "milky_way" to milkyWay,
+                    "format" to request.format,
+                    "tone" to tone,
+                    "trail_fade" to int("trailFade").coerceIn(0, 3),
+                    "trail_gap_fill" to int("trailGapFill").coerceIn(0, 3),
+                    "chroma_nr" to if (int("chromaNr") > 0) 1 else 0,
+                    "gradient_level" to int("gradientLevel", 1).coerceIn(0, 2),
+                    "denoise_level" to int("denoiseLevel", 0).coerceIn(0, 2),
+                    "partial_mode" to int("partialMode").coerceIn(0, 2),
+                    // 旧快照无键 = drizzle 当时不存在, 保持关
+                    "drizzle" to when {
+                        (v["drizzleScale"]?.toFloatOrNull() ?: 0f) >= 1.75f -> 2
+                        (v["drizzleScale"]?.toFloatOrNull() ?: 0f) > 1f -> 1
+                        else -> 0
+                    },
+                    "drizzle_pixfrac" to (listOf(0.6f, 0.7f, 0.8f, 0.9f, 1.0f)
+                        .indexOfFirst { kotlin.math.abs(it - (v["drizzlePixfrac"]?.toFloatOrNull() ?: 0.7f)) < 0.01f }
+                        .takeIf { it >= 0 } ?: 1)
+                )
+            )
+            updateCount()
+            updatePreflight()
+            updateModeVisibility()
+            refreshComposeUi()
+            if (v["workflowMode"]?.toIntOrNull() == PhotographyMode.NARROWBAND.workflowId) {
+                Toast.makeText(this,
+                    "窄带入口已移除，该旧任务已回退为地景堆栈重新处理",
+                    Toast.LENGTH_LONG).show()
+            }
+            val taskId = stackVm.beginTask()
+            if (taskId == 0L) {
+                Toast.makeText(this, "当前已有任务运行，暂时无法重新处理", Toast.LENGTH_LONG).show()
+                return
+            }
+            DiagDump.clearLastDiag()
+            stackVm.startPipeline(taskId, stackVm.optionsFrom(request), request.format, source)
+            Toast.makeText(this, "已重新开始处理，计算从头进行", Toast.LENGTH_SHORT).show()
+        } catch (t: Throwable) {
+            Toast.makeText(this, "恢复任务信息失败：${t.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+
+    /**
+     * v3.0.6-diag2: stack 完成回调里调用 —— 本趟若产生了诊断记录
+     * (DiagDump 在 NativeEngine.stack 内落盘), 弹窗展示全文。
+     * 开始堆栈时已 clearLastDiag, 故失败在 stack 之前不会误弹旧记录。
+     */
+    private fun maybeShowDiag() {
+        val t = DiagDump.lastDiagText()
+        if (t != null && !t.isEmpty()) showDiagDialog(t)
+    }
+
+    /** 诊断记录全文弹窗: 可滚动等宽文本, 带复制与分享 (发回聊天)。 */
+    private fun showDiagDialog(text: String) {
+        val tv = TextView(this)
+        tv.text = "这是本次堆栈的完整诊断记录（参数、输入文件校验值、引擎逐帧结果）。\n" +
+            "点下方「分享」把它发回聊天给开发者；弹窗关掉后，主界面" +
+            "「查看上次诊断记录」可随时重开。\n\n" + text
+        tv.setTextSize(11f)
+        tv.typeface = android.graphics.Typeface.MONOSPACE
+        tv.setTextIsSelectable(true)
+        tv.setPadding(dp(16), dp(12), dp(16), dp(12))
+        val sv = android.widget.ScrollView(this)
+        sv.addView(tv)
+        AlertDialog.Builder(this)
+            .setTitle("诊断记录")
+            .setView(sv)
+            .setPositiveButton("分享") { _, _ -> shareDiag() }
+            .setNeutralButton("复制全文") { _, _ ->
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("诊断记录", text))
+                        Toast.makeText(
+                            this, "已复制，可粘贴到聊天发送",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } catch (ignored: Throwable) {
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    /** 把 cache/diag/last-diag.txt 以文件流分享出去 (DiagFileProvider 暴露)。 */
+    private fun shareDiag() {
+        try {
+            val share = Intent(Intent.ACTION_SEND)
+            share.type = "text/plain"
+            val f = DiagDump.diagCacheFile()
+            if (f != null && f.exists()) {
+                val uri = DiagFileProvider.uriFor(f.name)
+                share.putExtra(Intent.EXTRA_STREAM, uri)
+                share.clipData = ClipData.newRawUri("诊断记录", uri)
+                share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } else {
+                // 缓存文件不在 (极少数情况): 退回纯文本分享
+                var t = DiagDump.lastDiagText()
+                if (t == null) t = DiagDump.readLastDiagFromDisk()
+                share.putExtra(Intent.EXTRA_TEXT, t ?: "")
+            }
+            startActivity(Intent.createChooser(share, "分享诊断记录"))
+        } catch (t: Throwable) {
+            Toast.makeText(
+                this, "分享失败：" + t.message +
+                    "（可用弹窗里的「复制全文」粘贴发送）", Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+
+    /**
+     * v3.1.7 小修①: 屏显文本的单一拼接口径 —— 引擎摘要 + 自检段
+     * (+ 可选尾行)。完成时的展示与保存后的重拼共用此函数, 杜绝
+     * 保存动作把自检段从屏显冲掉 (RUN15 §7(c) 定案的 UX 缺陷);
+     * summary.txt 本就由 lastSummary + lastSelfCheckSection 写成,
+     * 三处口径自此一致。
+     */
+    private fun composeDisplay(tailLine: String?): String {
+        var s = lastSummary + lastSelfCheckSection
+        if (tailLine != null && !tailLine.isEmpty()) s += "\n" + tailLine
+        return s
+    }
+
+    /**
+     * v3.1.6 线三 (§4): 一键打包分享本趟。后台线程: 产物 (PNG16 +
+     * _view.jpg, 未导出时先走既有 export 路径写到 cache/share/)
+     * + summary.txt (引擎摘要+自检段) + selfcheck.json + diag.txt
+     * 打成 STORED zip; 先试 MediaStore 落 Download/, 分享通道走
+     * DiagFileProvider (share_ 前缀, MIUI 上可靠)。
+     */
+    private fun shareRun() {
+        val res = lastResult
+        val runId = lastRunId
+        if (res == null || runId.isEmpty()) {
+            Toast.makeText(this, "暂无可打包的本趟结果", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "正在打包本趟产物…", Toast.LENGTH_SHORT).show()
+        Thread(null, Runnable {
+            try {
+                val shareDir = File(File(cacheDir, "share"), runId)
+                //noinspection ResultOfMethodCallIgnored
+                shareDir.mkdirs()
+                val files = ArrayList<File>()
+                val names = ArrayList<String>()
+                val workDir = File(cacheDir, "starfield-v3")
+                // 产物: PNG16 (线性趟) + _view.jpg
+                if (res.lin16R != null) {
+                    val png = File(shareDir, "starfield_$runId.png")
+                    if (!png.exists()) {
+                        NativeEngine.export16(workDir, true, res, png)
+                    }
+                    if (png.exists()) {
+                        files.add(png)
+                        names.add(png.name)
+                    }
+                }
+                val argb = res.argbFile
+                if (argb != null && File(argb).exists()) {
+                    val view = File(shareDir, "starfield_${runId}_view.jpg")
+                    if (!view.exists()) {
+                        java.io.FileOutputStream(view).use { os ->
+                            exporter.writeToneJpg(os, res)
+                        }
+                    }
+                    if (view.exists()) {
+                        files.add(view)
+                        names.add(view.name)
+                    }
+                }
+                val sumFile = File(shareDir, "summary.txt")
+                java.nio.file.Files.write(
+                    sumFile.toPath(),
+                    (lastSummary + lastSelfCheckSection)
+                        .toByteArray(java.nio.charset.StandardCharsets.UTF_8)
+                )
+                files.add(sumFile)
+                names.add("summary.txt")
+                val scJson = SelfCheck.lastFile(applicationContext)
+                if (scJson.exists()) {
+                    files.add(scJson)
+                    names.add("selfcheck.json")
+                }
+                val diag = DiagDump.diagCacheFile()
+                if (diag != null && diag.exists()) {
+                    files.add(diag)
+                    names.add("diag.txt")
+                }
+                val zipDir = File(cacheDir, "selfcheck")
+                //noinspection ResultOfMethodCallIgnored
+                zipDir.mkdirs()
+                val zip = File(zipDir, "share_$runId.zip")
+
+                SelfCheck.zipStored(files, names, zip)
+                // MediaStore 落盘尝试 (Download/); 失败不阻塞分享
+                var mediaUri: Uri? = null
+                try {
+                    if (android.os.Build.VERSION.SDK_INT >= 29) {
+                        val cv = android.content.ContentValues()
+                        cv.put(
+                            android.provider.MediaStore.Files.FileColumns.DISPLAY_NAME,
+                            zip.name
+                        )
+                        cv.put(
+                            android.provider.MediaStore.Files.FileColumns.MIME_TYPE,
+                            "application/zip"
+                        )
+                        cv.put(
+                            android.provider.MediaStore.Files.FileColumns.RELATIVE_PATH,
+                            android.os.Environment.DIRECTORY_DOWNLOADS
+                        )
+                        mediaUri = contentResolver.insert(
+                            android.provider.MediaStore.Files.getContentUri("external"), cv
+                        )
+                        val mu = mediaUri
+                        if (mu != null) {
+                            contentResolver.openOutputStream(mu, "w")!!.use { os ->
+                                java.io.FileInputStream(zip).use { ins ->
+                                    val buf = ByteArray(1 shl 16)
+                                    var n = ins.read(buf)
+                                    while (n > 0) {
+                                        os.write(buf, 0, n)
+                                        n = ins.read(buf)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (ignored: Throwable) {
+                    mediaUri = null
+                }
+                val shareUri: Uri = mediaUri ?: DiagFileProvider.uriFor(zip.name)
+                val savedToDownloads = mediaUri != null
+                // v3.1.7 小修②: 落盘结果写常驻状态行 (含文件名与时刻),
+                // 在分享框弹出前就位, 用户返回界面即可见; 不再用与
+                // 分享框时序冲突的瞬态 Toast 回报成功 (run15 实测未见)。
+                val shareStatus = if (savedToDownloads)
+                    "打包已保存到 Download/" + zip.name + "（" +
+                        SimpleDateFormat("HH:mm", Locale.US).format(Date()) + "）"
+                else
+                    "打包已生成 " + zip.name +
+                        "（未能落盘 Download/，仅经分享发送）"
+                ui.post {
+                    currentShareStatus = shareStatus
+                    refreshComposeUi()
+                    try {
+                        val share = Intent(Intent.ACTION_SEND)
+                        share.type = "application/zip"
+                        share.putExtra(Intent.EXTRA_STREAM, shareUri)
+                        share.clipData = ClipData.newRawUri("本趟打包", shareUri)
+                        share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        startActivity(Intent.createChooser(share, "分享本趟打包"))
+                    } catch (t: Throwable) {
+                        currentShareStatus = "打包已生成，但分享打开失败：" + t.message
+                        refreshComposeUi()
+                        Toast.makeText(this, "分享失败：" + t.message, Toast.LENGTH_LONG)
+                            .show()
+                    }
+                }
+            } catch (t: Throwable) {
+                CrashLog.mark("打包分享失败：$t")
+                val failMsg = "打包失败：" + t.message
+                ui.post {
+                    // v3.1.7 小修②: 失败同样落常驻状态行
+                    currentShareStatus = failMsg
+                    refreshComposeUi()
+                    Toast.makeText(this, failMsg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "starfield-share", 32L * 1024 * 1024).start()
+    }
+
+    /** 轨迹清单: 勾选 = 保留; 取消勾选的轨迹从成片里去掉 (可再次打开恢复)。 */
+    private fun showTrailDialog() {
+        val res = lastResult ?: return
+        if (editingTrails || stackVm.isBusy || res.trails.isEmpty()) return
+        val trails = res.trails
+        val labels = trails.map { t ->
+            val kind = if (t.craft) "疑似飞机/卫星（${t.why}）" else "流星"
+            "${t.index + 1}. $kind · ${t.photo} · 长 ${t.length} px" as CharSequence
+        }.toTypedArray()
+        val keep = BooleanArray(trails.size) { trails[it].index !in res.trailsOff }
+        AlertDialog.Builder(this)
+            .setTitle("勾选要保留的轨迹")
+            .setMultiChoiceItems(labels, keep) { _, which, checked -> keep[which] = checked }
+            .setPositiveButton("应用") { _, _ ->
+                applyTrails(res, trails.indices.filter { !keep[it] }.map { trails[it].index }.toSet())
+            }
+            .setNeutralButton("去掉飞机/卫星") { _, _ ->
+                applyTrails(res, trails.indices.filter { !keep[it] || trails[it].craft }.map { trails[it].index }.toSet())
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun applyTrails(res: NativeEngine.Result, off: Set<Int>) {
+        if (editingTrails || off == res.trailsOff || stackVm.isBusy) return
+        editingTrails = true
+        currentStatusText = "正在处理轨迹…"
+        refreshComposeUi()
+        val workDir = File(cacheDir, "starfield-v3")
+        Thread({
+            var preview: Bitmap? = null
+            var error: String? = null
+            try {
+                NativeEngine.toggleTrails(workDir, res, off)
+                preview = FrameIo.previewFromArgbFile(File(res.argbFile!!), res.w, res.h, 2048)
+            } catch (t: Throwable) {
+                error = t.message ?: t.toString()
+            }
+            runOnUiThread {
+                editingTrails = false
+                if (lastResult === res) {
+                    val p = preview
+                    if (p != null) {
+                        resultBitmap = p
+                        stackVm.updatePreview(p)
+                        currentStatusText = if (off.isEmpty()) "轨迹已全部保留" else "已去掉 ${off.size} 条轨迹，保存到相册即为当前画面"
+                    } else {
+                        currentStatusText = "轨迹处理失败：$error"
+                    }
+                }
+                refreshComposeUi()
+            }
+        }, "starfield-trails").start()
+    }
+
+    // ---------- 查看成片 / 手动涂抹蒙版 ----------
+
+    private fun openViewer() {
+        val res = lastResult ?: return
+        if (viewerBusy || editingTrails) return
+        viewerBusy = true
+        Toast.makeText(this, "正在载入大图…", Toast.LENGTH_SHORT).show()
+        val snap = ArrayList(selected)
+        Thread({
+            val after: Bitmap? = try {
+                // 长边不超过 4096，避免超大成片占满内存
+                val maxW = if (res.w >= res.h) 4096 else maxOf(1, 4096 * res.w / res.h)
+                FrameIo.previewFromArgbFile(File(res.argbFile!!), res.w, res.h, maxW)
+            } catch (t: Throwable) {
+                CrashLog.mark("查看大图：读取成片失败 $t")
+                null
+            }
+            val before: Bitmap? = try {
+                if (snap.isEmpty()) null
+                else decodeBaseBitmap(FrameIo.sortByCaptureTime(contentResolver, snap, null)[0], 4096)
+            } catch (t: Throwable) {
+                CrashLog.mark("查看大图：读取原图失败 $t")
+                null
+            }
+            runOnUiThread {
+                viewerBusy = false
+                val shown = after ?: resultBitmap
+                if (lastResult === res && shown != null) {
+                    composeUiState.value = composeUiState.value.copy(viewerAfter = shown, viewerBefore = before)
+                }
+            }
+        }, "starfield-viewer").start()
+    }
+
+    private fun openMaskPaint() {
+        val base = maskBaseBitmap ?: return
+        if (stackVm.isBusy) return
+        // 像素级平面 = 底图分辨率；旧网格涂抹迁移放大（满 alpha）。
+        val plane = MaskPaintStore.planeFor(base.width, base.height)
+        composeUiState.value = composeUiState.value.copy(
+            paintBase = composeUiState.value.maskPreviewBitmap ?: base,
+            paintCells = maskPaint.migrateToPlane(plane.first, plane.second)
+                ?: ByteArray(plane.first * plane.second),
+            paintW = plane.first,
+            paintH = plane.second,
+            paintWeight = maskPaint.weight
+        )
+    }
+
+    private fun finishMaskPaint(cells: ByteArray, weight: Float) {
+        val w = composeUiState.value.paintW
+        val h = composeUiState.value.paintH
+        composeUiState.value = composeUiState.value.copy(paintBase = null, paintCells = null)
+        try {
+            maskPaint.set(filesDir, w, h, cells, weight)
+        } catch (e: IOException) {
+            Toast.makeText(this, "保存涂抹失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+        renderMaskPreview()
+        refreshComposeUi()
+    }
+
+    private fun showAbout() {
+        val tv = TextView(this)
+        // 关于文案中的网址（源码与发布页、OpenSkyStacker 仓库）显式绑定
+        // ClickableSpan 精确 URL，点击经系统浏览器打开（Intent ACTION_VIEW）。
+        // 不用 Linkify 自动识别：真机实测其生成的 span URL 被编码/截断
+        // （地址栏 github.com/scookeer%…，GitHub 返回 404），且会把
+        // CHANGELOG.md 误识别成链接。显式绑定只认下面两个精确网址。
+        val spanned = SpannableStringBuilder(ABOUT_TEXT)
+        for (url in listOf(
+            "https://github.com/scookeer/mop-",
+            "https://github.com/BenJuan26/OpenSkyStacker",
+        )) {
+            val start = ABOUT_TEXT.indexOf(url)
+            if (start < 0) continue
+            spanned.setSpan(
+                object : ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    }
+                },
+                start,
+                start + url.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        tv.text = spanned
+        tv.movementMethod = LinkMovementMethod.getInstance()
+        tv.setTextSize(13f)
+        tv.setPadding(dp(20), dp(12), dp(20), dp(12))
+        val sv = android.widget.ScrollView(this)
+
+        sv.addView(tv)
+        AlertDialog.Builder(this)
+            .setTitle("关于")
+            .setView(sv)
+            .setPositiveButton("关闭", null)
+            .show()
+    }
+
+    /** 把现有业务参数与任务状态投影到 Compose；NativeEngine 参数仍沿用原映射。 */
+    private fun refreshComposeUi() {
+        if (!composeUiReady) return
+        val task = if (::stackVm.isInitialized) stackVm.state else null
+        val selectedText = if (selected.isEmpty()) "尚未选择照片" else
+            "已选择 ${selected.size} 张照片（处理时按拍摄时间排序，最早一张为底图）"
+        val phase = task?.phase
+        val progress = if (task != null && task.total > 0) task.done.toFloat() / task.total.toFloat() else 0f
+        val calib = if (calibDark.isEmpty() && calibBias.isEmpty() && calibFlat.isEmpty())
+            "校正帧（仅 RAW）：未添加" else
+            "暗场 ${calibDark.size} · 偏置 ${calibBias.size} · 平场 ${calibFlat.size}"
+        val p = parameterState
+        composeUiState.value = composeUiState.value.copy(
+            versionText = nativeStatusText,
+            selectedCount = selected.size,
+            thumbnailUris = selected.take(5).toList(),
+            selectedSummary = selectedText + if (preflightSummary.isNotBlank()) "\n$preflightSummary" else "",
+            mode = p.mode,
+            horizon = p.horizon,
+            options = p.options,
+            choices = p.choices,
+            spccHintRaText = p.spccHintRaText,
+            spccHintDecText = p.spccHintDecText,
+            calibrationSummary = calib,
+            excludeSummary = if (excludeCircles.isEmpty()) "排除区：未设置（默认全图参与流星融合）" else "排除区：${excludeCircles.size} 个圆形区域不做流星融合",
+            isBusy = task?.isBusy == true,
+            isCancelling = phase == StackViewModel.Phase.CANCELLING,
+            progress = progress,
+            statusText = if (phase == StackViewModel.Phase.RUNNING || phase == StackViewModel.Phase.CANCELLING) task?.progressText.orEmpty() else currentStatusText,
+            resultSummary = lastSummary,
+            historyItems = if (::stackVm.isInitialized) stackVm.recentHistoryLabels() else emptyList(),
+            shareStatus = currentShareStatus,
+            resultBitmap = resultBitmap,
+            canSave = canSaveResult && !editingTrails,
+            canShare = canShareRun,
+            trailCount = if (canSaveResult) lastResult?.trails?.size ?: 0 else 0,
+            trailsBusy = editingTrails,
+            hasPaint = maskPaint.file != null
+        )
+    }
+
+    /** 堆栈参数只由 Compose/Kotlin 状态模型持有，不再与旧控件双向同步。 */
+
+    private fun dp(v: Int): Int {
+        return (v * resources.displayMetrics.density + 0.5f).toInt()
+    }
+
+    private fun currentMode(): Int =
+        PhotographyMode.fromWorkflowId(parameterState.mode).engineMode ?: NativeEngine.MODE_LANDSCAPE
+
+    private fun updateModeVisibility() {
+        if (currentMode() == NativeEngine.MODE_LANDSCAPE) ensureMaskPreview()
+        refreshComposeUi()
+    }
+
+    /** 滑杆值 -> 地平线偏移 (画高比例): progress 150 居中, ±150 对应 ∓/± 12% 画高。 */
+    private fun horizonOffsetFrac(): Float {
+        return (parameterState.horizon.coerceIn(0f, 1f) * 300f - 150f) / 150f * 0.12f
+    }
+
+    // ---------- 选图 ----------
+
+    private fun pickImages() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+                intent.type = "*/*"
+        intent.putExtra(
+            Intent.EXTRA_MIME_TYPES,
+            arrayOf(
+                "image/*", "image/x-adobe-dng", "image/x-sony-arw",
+                "image/x-nikon-nef", "image/x-canon-cr2", "image/x-canon-cr3",
+                "image/x-fuji-raf", "image/x-olympus-orf",
+                "image/x-panasonic-rw2", "image/x-pentax-pef",
+                "image/fits", "application/fits", "application/x-fits"
+            )
+        )
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        )
+        startActivityForResult(intent, REQ_PICK)
+    }
+
+    private fun pickPanoImages() {
+        if (stackVm.isBusy || panoVm.isBusy) {
+            Toast.makeText(this, "有任务正在运行，请等它结束", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // Android 9 及以下保存到相册需要存储权限，先要到手再选图（授权后再点一次按钮）
+        if (Build.VERSION.SDK_INT < 29 &&
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_PERM_PANO)
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+                intent.type = "image/*"
+        intent.putExtra(
+            Intent.EXTRA_MIME_TYPES,
+            arrayOf(
+                "image/*", "image/x-adobe-dng", "image/x-sony-arw",
+                "image/x-nikon-nef", "image/x-canon-cr2", "image/x-canon-cr3",
+                "image/x-fuji-raf", "image/x-olympus-orf",
+                "image/x-panasonic-rw2", "image/x-pentax-pef"
+            )
+        )
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        startActivityForResult(intent, REQ_PANO)
+    }
+
+    private fun applyRecommended() = applyPreset(QuickPreset.STANDARD, "已恢复推荐设置")
+
+    private fun applyPreset(preset: QuickPreset, toast: String = "已应用预设：${preset.label}（${preset.hint}）") {
+        parameterState = parameterState.withPreset(preset)
+        refreshComposeUi()
+        Toast.makeText(this, toast, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updateExcludeText() {
+        refreshComposeUi()
+    }
+
+    private fun showExcludeDialog() {
+        if (selected.isEmpty()) {
+            Toast.makeText(this, "请先选择照片", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val snap = ArrayList(selected)
+        Toast.makeText(this, "正在读取底图…", Toast.LENGTH_SHORT).show()
+        Thread(null, Runnable {
+            val bmp: Bitmap? = try {
+                val baseUri = FrameIo.sortByCaptureTime(contentResolver, snap, null)[0]
+                decodeBaseBitmap(baseUri, PREVIEW_DIM)
+            } catch (t: Throwable) {
+                CrashLog.mark("排除区预览：失败 $t")
+                null
+            }
+            ui.post {
+                if (bmp == null) {
+                    Toast.makeText(this, "无法读取底图", Toast.LENGTH_SHORT).show()
+                } else {
+                    openExcludeDialog(bmp)
+                }
+            }
+        }, "exclude-preview", 32L * 1024 * 1024).start()
+    }
+
+    private fun openExcludeDialog(base: Bitmap) {
+        val initial = excludeCircles.map { c -> listOf(c[0], c[1], c[2]) }
+        composeUiState.value = composeUiState.value.copy(
+            excludeEditorBitmap = base,
+            excludeEditorCircles = initial
+        )
+    }
+
+    private fun pickCalib(req: Int) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+                intent.type = "image/*"
+        intent.putExtra(
+            Intent.EXTRA_MIME_TYPES,
+            arrayOf(
+                "image/*", "image/x-adobe-dng", "image/x-sony-arw",
+                "image/x-nikon-nef", "image/x-canon-cr2", "image/x-canon-cr3",
+                "image/x-fuji-raf", "image/x-olympus-orf",
+                "image/x-panasonic-rw2", "image/x-pentax-pef"
+            )
+        )
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        )
+        startActivityForResult(intent, req)
+    }
+
+    private fun updateCalibText() {
+        refreshComposeUi()
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PANO) {
+            if (resultCode != RESULT_OK || data == null) return
+            val picked = ArrayList<Uri>()
+            val clip = data.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) picked.add(clip.getItemAt(i).uri)
+            } else {
+                data.data?.let { picked.add(it) }
+            }
+            panoVm.start(picked)
+            return
+        }
+        if (requestCode == REQ_CALIB_DARK || requestCode == REQ_CALIB_BIAS || requestCode == REQ_CALIB_FLAT) {
+            if (resultCode != RESULT_OK || data == null) return
+            val target = when (requestCode) {
+                REQ_CALIB_DARK -> calibDark
+                REQ_CALIB_BIAS -> calibBias
+                else -> calibFlat
+            }
+            target.clear()
+            val cd = data.clipData
+            if (cd != null) {
+                for (i in 0 until cd.itemCount) addCalibUri(target, cd.getItemAt(i).uri)
+            } else {
+                val u = data.data
+                if (u != null) addCalibUri(target, u)
+            }
+            updateCalibText()
+            CrashLog.mark("校正帧选择返回：暗场 ${calibDark.size} / 偏置 ${calibBias.size} / 平场 ${calibFlat.size}")
+            return
+        }
+        if (requestCode != REQ_PICK || resultCode != RESULT_OK || data == null) return
+        maskPaint.clear()
+
+        // v3.0.7-diag3: 重新选图即让上一趟结果失效并禁用保存, 防把
+        // 上一趟产物当成本次结果存出 (REPORT §14 导出旧数据事故)。
+        val lr = lastResult
+        if (lr != null) {
+            lr.deleteTempFiles()
+            lastResult = null
+        }
+        canSaveResult = false
+        canShareRun = false
+        selected.clear()
+        preflightSummary = ""
+        if (::stackVm.isInitialized) stackVm.clearResult()
+        resultBitmap = null
+        lastSummary = ""
+        currentStatusText = ""
+        currentShareStatus = ""
+        val cd = data.clipData
+        if (cd != null) {
+            val n = cd.itemCount
+            for (i in 0 until n) {
+                addUri(cd.getItemAt(i).uri)
+            }
+        } else {
+            val u = data.data
+            if (u != null) addUri(u)
+        }
+
+        warnIfCameraRaw()
+
+        // 底图变了: 蒙版预览作废, 重新估计
+        val mbPrev = maskBaseBitmap
+        if (mbPrev != null) {
+            mbPrev.recycle()
+            maskBaseBitmap = null
+        }
+        // v68.22: 底图变了, AI semantic 缓存一并作废 (防旧先验堆新图)
+        lastSemanticBase = null
+        lastSemanticFile = null
+        lastSemanticW = 0
+        lastSemanticH = 0
+        maskModelFile = null
+        composeUiState.value = composeUiState.value.copy(
+            maskPreviewBitmap = null,
+            maskInfoText = "正在估计天空范围…"
+        )
+        updateCount()
+        updatePreflight()
+        CrashLog.mark("选图返回：${selected.size} 张")
+        updateModeVisibility()
+    }
+
+    // ---------- 体检 (阶段 1 第一步: 只读, 不影响处理) ----------
+
+    private var preflightToken = 0
+
+    private fun querySizeBytes(uri: Uri): Long {
+        try {
+            val cur = contentResolver.query(
+                uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null
+            )
+            if (cur != null) {
+                try {
+                    if (cur.moveToFirst()) {
+                        val i = cur.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                        if (i >= 0 && !cur.isNull(i)) return cur.getLong(i)
+                    }
+                } finally {
+                    cur.close()
+                }
+            }
+        } catch (ignored: Throwable) {
+        }
+        return -1L
+    }
+
+    private fun fmtBytes(b: Long): String {
+        return if (b >= 1024L * 1024L * 1024L) {
+            String.format(java.util.Locale.US, "%.1f GB", b / (1024.0 * 1024.0 * 1024.0))
+        } else {
+            String.format(java.util.Locale.US, "%d MB", b / (1024L * 1024L))
+        }
+    }
+
+    /** 选图后在后台读各文件大小, 给出体积 / 空间 / 耗时的粗估, 追加显示在计数文字下方。 */
+    private fun updatePreflight() {
+        if (selected.size < 2) return
+        val snap = ArrayList(selected)
+        val token = ++preflightToken
+        Thread(Runnable {
+            try {
+                var total = 0L
+                var known = 0
+                for (u in snap) {
+                    val sz = querySizeBytes(u)
+                    if (sz > 0) {
+                        total += sz
+                        known++
+                    }
+                }
+                if (known == 0) return@Runnable
+                val n = snap.size
+                val avg = total.toDouble() / known
+                val estTotal = (avg * n).toLong()
+                // 参考: 66 张 × 约 9.1 MB 的 RAW (3072×4096), 处理临时约 600 MB, 约 5 秒/帧
+                val scale = (avg / 9.1e6).coerceIn(0.3, 8.0)
+                val estTemp = (6.0e8 * scale).toLong()
+                val estMin = 5.0 * n * scale / 60.0
+                val free = cacheDir.freeSpace
+                val need = estTotal + estTemp
+                val sb = StringBuilder()
+                sb.append("体检: 共约 ").append(fmtBytes(estTotal))
+                sb.append(" · 预计占用缓存约 ").append(fmtBytes(need))
+                sb.append(" · 当前可用 ").append(fmtBytes(free))
+                sb.append(String.format(java.util.Locale.US, " · 预计耗时约 %.0f 分钟（粗估，因机型而异）", Math.max(1.0, estMin)))
+                if (free < need + need / 5) {
+                    sb.append("\n⚠ 可用空间可能不够，建议先清理手机存储再开始")
+                }
+                // 拍摄节奏: 跨度 / 典型间隔 / 间隔明显偏长的位置 (可能漏拍或中断)
+                try {
+                    val ts = ArrayList<Long>()
+                    for (u in snap) {
+                        val t = FrameIo.captureTimeOf(contentResolver, u)
+                        if (t > 0) ts.add(t)
+                    }
+                    if (ts.size >= 3) {
+                        ts.sort()
+                        val gaps = ArrayList<Double>()
+                        for (i in 1 until ts.size) gaps.add((ts[i] - ts[i - 1]) / 1000.0)
+                        val sortedGaps = ArrayList(gaps)
+                        sortedGaps.sort()
+                        val med = sortedGaps[sortedGaps.size / 2]
+                        val spanMin = (ts[ts.size - 1] - ts[0]) / 60000.0
+                        sb.append(String.format(java.util.Locale.US,
+                            "\n拍摄: 跨度约 %.1f 分钟 · 典型间隔约 %.0f 秒", spanMin, med))
+                        var bad = 0
+                        for (g in gaps) if (med > 0.0 && g > med * 1.5 + 2.0) bad++
+                        if (bad > 0) {
+                            sb.append("\n⚠ 有 ").append(bad)
+                                .append(" 处间隔明显偏长（可能漏拍或中断），星点位置会跳变，对齐会更吃力")
+                        }
+                        if (ts.size < snap.size) {
+                            sb.append("\n（有 ").append(snap.size - ts.size).append(" 张读不到拍摄时间）")
+                        }
+                    }
+                } catch (ignored: Throwable) {
+                }
+                if (n < 4) {
+                    sb.append("\n⚠ 照片少于 4 张，纯净降噪的截断平均无法执行")
+                }
+                val line = sb.toString()
+                runOnUiThread {
+                    if (token == preflightToken && selected.size >= 2) {
+                        preflightSummary = line
+                        refreshComposeUi()
+                    }
+                }
+            } catch (ignored: Throwable) {
+            }
+        }).start()
+    }
+
+    private fun addCalibUri(target: ArrayList<Uri>, uri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (ignored: Exception) {
+        }
+        target.add(uri)
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = try {
+        contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** 相机原生 RAW (CR3/NEF/ARW…) 直读线性管线: 选图后提示口径, 不阻止继续。 */
+    private fun warnIfCameraRaw() {
+        val bad = selected.mapNotNull { queryDisplayName(it) }.filter { RawFormatHint.isCameraRawNotDng(it) }
+        if (bad.isNotEmpty()) {
+            Toast.makeText(this, RawFormatHint.message(bad), Toast.LENGTH_LONG).show()
+            CrashLog.mark("选图含相机 RAW（直读）：${bad.size} 张")
+        }
+    }
+
+    /**
+     * 底图预览: 系统解码器优先; DNG / 相机 RAW 系统解不了时复制到缓存,
+     * 由引擎直读渲染 (render_preview)。失败返回 null。
+     */
+    private fun decodeBaseBitmap(uri: Uri, maxDim: Int): android.graphics.Bitmap? {
+        FrameIo.decodeUpright(contentResolver, uri, maxDim)?.let { return it }
+        return try {
+            val dir = File(cacheDir, "starfield-v3")
+            if (!dir.exists()) dir.mkdirs()
+            val src = File(dir, "base-preview.src")
+            val input = contentResolver.openInputStream(uri) ?: return null
+            input.use { inp -> src.outputStream().use { out -> inp.copyTo(out) } }
+            val outFile = File(dir, "base-preview.argb")
+            val (w, h) = NativeEngine.renderPreview(dir, src, maxDim, outFile)
+            FrameIo.bitmapFromArgbFile(outFile, w, h)
+        } catch (t: Throwable) {
+            CrashLog.mark("底图引擎渲染失败：$t")
+            null
+        }
+    }
+
+    private fun addUri(uri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (ignored: Exception) {
+        }
+        selected.add(uri)
+    }
+
+    private fun updateCount() {
+        if (selected.isEmpty()) preflightSummary = ""
+        refreshComposeUi()
+    }
+
+    // ---------- 蒙版预览 ----------
+
+    private fun ensureMaskPreview() {
+        if (selected.isEmpty() || maskModelFile != null || maskBusy) return
+        maskBusy = true
+        composeUiState.value = composeUiState.value.copy(maskInfoText = "正在估计天空范围…")
+        val selSnap = ArrayList(selected)
+        // v3.0.3: 大栈线程 (32MB) 跑原生调用, 规避小栈溢出段错误
+        Thread(null, Runnable {
+            CrashLog.mark("蒙版预览：开始（排序/解码底图）")
+            try {
+                // 与正式处理同一口径: 按拍摄时间排序后的第一张 (最早) 作底图
+                // V6.2: 排序 helper 已迁 FrameIo（页面侧原实现已删除）
+                val baseUri = FrameIo.sortByCaptureTime(contentResolver, selSnap, null)[0]
+                val b = decodeBaseBitmap(baseUri, PREVIEW_DIM)
+                    ?: throw IOException("无法读取底图")
+                val w = b.width
+                val h = b.height
+                val px = IntArray(w * h)
+                b.getPixels(px, 0, w, 0, 0, w, h)
+                // v3.0: 星点检测 + 天空估计在 Rust 引擎中完成 (灰度走临时文件)
+                val workDir = File(cacheDir, "starfield-v3")
+                // v3.0.6-diag2: 预览可能先于任何堆栈发生, 工作目录尚不存在;
+                // 不建目录直接写 mask-gray.f32 会 ENOENT (真机已复现)
+                if (!workDir.exists()) workDir.mkdirs()
+                val grayFile = File(workDir, "mask-gray.f32")
+                MaskFiles.writeGray(grayFile, px)
+                val modelFile = File(workDir, "mask-model.bin")
+                CrashLog.mark("蒙版预览：调用 native maskModel 前")
+                val kv = NativeEngine.maskModel(workDir, grayFile, w, h, modelFile)
+                CrashLog.mark("蒙版预览：maskModel 返回")
+                val allSky = "1" == kv["all_sky"]
+                val medHorizon =
+                    java.lang.Float.parseFloat(kv["median_horizon"] ?: "0")
+                ui.post {
+                    maskBusy = false
+                    val mb = maskBaseBitmap
+                    if (mb != null && mb !== b) mb.recycle()
+                    maskBaseBitmap = b
+                    maskModelFile = modelFile
+                    val info = if (allSky)
+                        "未检测到地平线：将按纯天空处理（全图对齐堆栈）。"
+                    else String.format(Locale.US,
+                        "已估计地平线：约在画面高度 %.0f%% 处（处理时按全分辨率重新估计，此为预览）。",
+                        100.0 * medHorizon / h)
+                    composeUiState.value = composeUiState.value.copy(maskInfoText = info)
+                    renderMaskPreview()
+                    refreshComposeUi()
+                }
+            } catch (t: Throwable) {
+
+                CrashLog.mark("蒙版预览：失败 $t")
+                ui.post {
+                    maskBusy = false
+                    composeUiState.value = composeUiState.value.copy(
+                        maskInfoText = "蒙版估计失败：" + t.message + "（处理时将重新估计）")
+                    refreshComposeUi()
+                }
+            }
+        }, "mask-preview", 32L * 1024 * 1024).start()
+    }
+
+    // R55: 端侧 skyseg-ncnn 语义分割器与单帧缓存（拖滑块时直接复用，不重复推理）
+    private val skySemanticSegmenter by lazy { NcnnSkySemanticSegmenter(applicationContext, useVulkan = false) }
+    private var lastSemanticBase: Bitmap? = null
+    private var lastSemanticFile: File? = null
+    private var lastSemanticW: Int = 0
+    private var lastSemanticH: Int = 0
+
+    /**
+     * v68.22: 生成/复用 AI semantic 先验缓存。预览页与堆栈入口共用:
+     * 不进蒙版页直接堆栈时, startStacking 也会调用本函数生成, AI 不再
+     * 依赖预览页。失败/未加载时清空缓存, 调用方回退 DP 山脊线。
+     * 须在后台线程调用 (推理 + 写文件)。
+     */
+    private fun ensureSemanticPrior(base: Bitmap): Boolean {
+        if (lastSemanticBase === base && lastSemanticFile != null &&
+            lastSemanticW > 0 && lastSemanticH > 0) return true
+        val workDir = File(cacheDir, "starfield-v3")
+        if (!workDir.exists()) workDir.mkdirs()
+        val semFile = File(workDir, "mask-semantic.f32")
+        lastSemanticBase = base
+        lastSemanticFile = null
+        lastSemanticW = 0
+        lastSemanticH = 0
+        return try {
+            val prior = skySemanticSegmenter.segmentSky(base)
+            if (prior != null) {
+                prior.writeLittleEndianTo(semFile)
+                lastSemanticFile = semFile
+                lastSemanticW = prior.width
+                lastSemanticH = prior.height
+                CrashLog.mark("AI 语义分割完成 ${prior.width}x${prior.height}")
+                true
+            } else {
+                CrashLog.mark("AI 未启用，使用 DP 山脊线")
+                false
+            }
+        } catch (e: Throwable) {
+            CrashLog.mark("AI 推理异常，回退 DP: $e")
+            false
+        }
+    }
+
+    /** 把蒙版以蓝色半透明染色叠加到底图预览上。 */
+    private fun renderMaskPreview() {
+        val base = maskBaseBitmap ?: return
+        val model = maskModelFile ?: return
+        val w = base.width
+        val h = base.height
+        val offsetPx = Math.round(horizonOffsetFrac() * h)
+        val px = IntArray(w * h)
+        base.getPixels(px, 0, w, 0, 0, w, h)
+        var aiActive = false
+        // v3.0 + R55: DP 山脊线 + 可选 AI 语义分割 (skyseg-ncnn) + Guided Filter 在 Rust 中完成融合
+        val mask: FloatArray = try {
+            val workDir = File(cacheDir, "starfield-v3")
+            if (!workDir.exists()) workDir.mkdirs()
+            val argbFile = File(workDir, "mask-base.argb")
+            FrameIo.writeArgbFile(argbFile, px)
+            ensureSemanticPrior(base)
+            aiActive = lastSemanticFile != null && lastSemanticW > 0 && lastSemanticH > 0
+            val maskFile = File(workDir, "mask-preview.f32")
+            CrashLog.mark("蒙版渲染：调用 native maskRender 前 (ai=$aiActive)")
+            NativeEngine.maskRender(
+                workDir, model, argbFile, w, h, offsetPx, maskFile,
+                maskPaint.file, maskPaint.width, maskPaint.height,
+                maskPaint.format, maskPaint.weight,
+                lastSemanticFile, lastSemanticW, lastSemanticH, SEMANTIC_WEIGHT
+            )
+            CrashLog.mark("蒙版渲染：maskRender 返回")
+            MaskFiles.readFloats(maskFile, w * h)
+        } catch (e: Exception) {
+            CrashLog.mark("蒙版渲染：失败 $e")
+            return
+        }
+        for (j in px.indices) {
+            val mk = mask[j] * 0.45f
+            if (mk <= 0) continue
+            val p = px[j]
+            val r = Math.round(((p shr 16) and 0xFF) * (1 - mk) + 70 * mk)
+            val g = Math.round(((p shr 8) and 0xFF) * (1 - mk) + 140 * mk)
+            val b = Math.round((p and 0xFF) * (1 - mk) + 255 * mk)
+            px[j] = 0xFF000000.toInt() or (r shl 16) or (g shl 8) or b
+        }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(px, 0, w, 0, 0, w, h)
+        val statusTag = if (aiActive) "AI+DP 混合识别已启用" else "DP 山脊识别（AI 未加载）"
+        composeUiState.value = composeUiState.value.copy(
+            maskPreviewBitmap = out,
+            maskInfoText = statusTag
+        )
+    }
+
+    // ---------- 堆栈 ----------
+
+    /** V6.1: 把 ViewModel 中的成功产物绑到当前页面（正常完成与旋转恢复共用）。 */
+    private fun bindResultUi() {
+        val rd = stackVm.resultData ?: return
+        // 旧产物文件只在被新结果顶替时清；旋转恢复时两边是同一 Result 引用
+        val lr = lastResult
+        if (lr != null && lr !== rd.encoded) lr.deleteTempFiles()
+        resultBitmap = rd.preview
+        resultFormat = rd.format
+        lastResult = rd.encoded
+        lastSummary = if (rd.skipNote.isBlank()) rd.summary else rd.summary + "\n\n" + rd.skipNote
+        lastRunId = rd.runId
+        lastSelfCheckSection = rd.selfCheckSection
+        canSaveResult = true
+        canShareRun = true
+        currentShareStatus = ""
+        currentStatusText = composeDisplay(null)
+        refreshComposeUi()
+        if (stackVm.markDiagShown(rd.runId)) maybeShowDiag() // 每趟成功只弹一次
+    }
+
+    /** V6: 运行中按钮为“取消堆栈”，点击转取消请求；空闲时开始堆栈。 */
+    private fun onStackButtonClick() {
+        if (editingTrails) return
+        if (stackVm.isBusy) { CrashLog.mark("用户点了“取消堆栈”"); stackVm.requestCancel() } else { startStacking() }
+
+    }
+
+    /** StackViewModel 状态 -> Compose 页面状态（主线程回调）。 */
+    private fun applyStackState(s: StackViewModel.TaskState) {
+        when (s.phase) {
+            StackViewModel.Phase.RUNNING -> {
+                canSaveResult = false
+                canShareRun = false
+                currentShareStatus = ""
+                currentStatusText = s.progressText
+            }
+            StackViewModel.Phase.CANCELLING -> currentStatusText = s.progressText
+            StackViewModel.Phase.SUCCEEDED -> {
+                currentStatusText = s.message
+                bindResultUi()
+            }
+            StackViewModel.Phase.FAILED -> {
+                currentStatusText = "处理失败：" + s.message
+                val lr = lastResult
+                if (lr != null) { lr.deleteTempFiles(); lastResult = null }
+                canSaveResult = false
+                canShareRun = false
+                currentShareStatus = ""
+                if (stackVm.markFailureShown(s.taskId)) {
+                    Toast.makeText(this, "处理失败：" + s.message, Toast.LENGTH_LONG).show()
+                    maybeShowDiag()
+                }
+            }
+            StackViewModel.Phase.CANCELLED -> {
+                currentStatusText = s.progressText
+                val lr = lastResult
+                if (lr != null) { lr.deleteTempFiles(); lastResult = null }
+                canSaveResult = false
+                canShareRun = false
+                currentShareStatus = ""
+            }
+            StackViewModel.Phase.IDLE -> Unit
+        }
+        refreshComposeUi()
+    }
+
+    private fun startStacking() {
+        if (stackVm.isBusy) return
+        if (panoVm.isBusy) {
+            Toast.makeText(this, "全景拼接正在进行，请等它结束", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (selected.size < 2) {
+            Toast.makeText(this, "请至少选择 2 张照片", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // 窄带入口已移除: parameterState.mode 经 fromWorkflowId 归一化,
+        // 旧快照 workflowId=5 在此已回退 LANDSCAPE, 不会按窄带 (job=sho) 跑。
+        val opt = NativeEngine.Options()
+        val workflow = PhotographyMode.fromWorkflowId(parameterState.mode)
+        if (workflow == PhotographyMode.COMET) {
+            opt.jobKind = "comet"
+            opt.cometAuto = true
+        }
+        opt.workflowMode = workflow.workflowId
+        opt.mode = workflow.engineMode ?: NativeEngine.MODE_LANDSCAPE
+        val effective = PhotographyWorkflowPolicy.resolve(parameterState)
+        opt.groundDenoise = effective.groundDenoise
+        opt.removeGradient = parameterState.options["gradient"] ?: false
+        opt.meteor = effective.meteor
+        opt.purity = parameterState.options["purity"] ?: false
+        opt.interpCubic = parameterState.options["cubic"] ?: false
+        opt.chromaNr = if ((parameterState.choices["chroma_nr"] ?: 0) > 0) 2 else 0
+        opt.gradientLevel = (parameterState.choices["gradient_level"] ?: 1).coerceIn(0, 2)
+        opt.denoiseLevel = (parameterState.choices["denoise_level"] ?: 0).coerceIn(0, 2)
+        opt.qualityReject = effective.qualityReject
+        opt.qualityWeight = effective.qualityWeight
+        opt.normalizeBg = effective.normalizeBg
+        opt.exposureMatch = effective.exposureMatch
+        opt.hdrBracket = effective.hdrBracket
+        opt.darkSubtract = effective.darkSubtract
+        opt.toneDeepsky = effective.toneDeepsky
+        opt.drizzleScale = effective.drizzleScale
+        opt.drizzlePixfrac = effective.drizzlePixfrac
+        if (effective.spcc) {
+            // SPCC 已开启: hint/星表包任一不可用都在启动前拦截,
+            // 不静默降级成未校准堆栈 (真机证据: 开关开但 RA/Dec
+            // 空时旧版仅 CrashLog, diag/summary 无 SPCC, 无法判断
+            // 解包是否成功)。原因码与引擎 summary/diag 口径一致:
+            // missing_hint / invalid_hint / catalog_unavailable。
+            opt.spccRequested = true
+            val raText = parameterState.spccHintRaText.trim()
+            val decText = parameterState.spccHintDecText.trim()
+            val ra = SpccPack.parseRaDeg(raText)
+            val dec = SpccPack.parseDecDeg(decText)
+            val reason = when {
+                raText.isEmpty() || decText.isEmpty() -> "missing_hint"
+                ra == null || dec == null -> "invalid_hint"
+                else -> null
+            }
+            if (reason != null) {
+                CrashLog.mark("SPCC 拦截启动: requested=1 effective=0 reason=$reason")
+                Toast.makeText(this,
+                    if (reason == "missing_hint")
+                        "SPCC 已开启但目标中心 RA/Dec 为空：请填写中心坐标，或关闭 SPCC 后再堆栈"
+                    else
+                        "SPCC 目标中心 RA/Dec 格式无效：请按度（如 83.82 / -5.39）或时分秒填写，或关闭 SPCC",
+                    Toast.LENGTH_LONG).show()
+                return
+            }
+            val catalog = SpccPack.readyFile(this) ?: SpccPack.ensureCatalog(this)
+            if (catalog == null) {
+                CrashLog.mark("SPCC 拦截启动: requested=1 effective=0 reason=catalog_unavailable")
+                Toast.makeText(this,
+                    "SPCC 星表包解包/校验失败：请重试，或关闭 SPCC 后再堆栈",
+                    Toast.LENGTH_LONG).show()
+                return
+            }
+            opt.spcc = true
+            opt.spccCatalogFile = catalog.absolutePath
+            opt.spccHintRaDeg = ra!!
+            opt.spccHintDecDeg = dec!!
+        }
+        opt.partialMode = effective.partialMode
+        opt.fastMode = parameterState.options["fast"] ?: false
+        opt.trailFade = effective.trailFade
+        opt.trailGapFill = effective.trailGapFill
+        opt.clipChromaGuard = effective.clipChromaGuard
+        opt.excludeCircles = ArrayList(excludeCircles)
+        opt.excludeAspect = excludeAspect
+        opt.enhanceMode = if ((parameterState.choices["tone"] ?: 0) == 0)
+            NativeEngine.ENHANCE_NATURAL
+        else if ((parameterState.choices["tone"] ?: 0) == 1)
+            NativeEngine.ENHANCE_STRONG
+        else NativeEngine.ENHANCE_OFF
+        opt.mwEnhance = if ((parameterState.choices["milky_way"] ?: 0) == 0)
+            NativeEngine.MW_STANDARD
+        else if ((parameterState.choices["milky_way"] ?: 0) == 1)
+            NativeEngine.MW_STRONG
+        else NativeEngine.MW_OFF
+        val fmt = (parameterState.choices["format"] ?: 0).coerceIn(0, 4)
+        opt.exportFloat = fmt == FMT_TIFF || fmt == FMT_PNG16 || fmt == FMT_FITS
+        opt.exportFits32 = fmt == FMT_FITS
+        opt.horizonOffsetFrac = if (workflow.usesHorizonMask) horizonOffsetFrac() else 0f
+        val paintFile = maskPaint.file
+        if (opt.partialMode > 0 && paintFile != null) {
+            // 部分冻结开启时涂抹区即选区, 不再兼作天空/地景覆盖层。
+            opt.partialMaskFile = paintFile.absolutePath
+            opt.partialMaskW = maskPaint.width
+            opt.partialMaskH = maskPaint.height
+            opt.partialMaskFormat = maskPaint.format
+            opt.partialMaskWeight = maskPaint.weight
+        } else if (workflow.usesHorizonMask && paintFile != null) {
+            opt.maskPaintFile = paintFile.absolutePath
+            opt.maskPaintW = maskPaint.width
+            opt.maskPaintH = maskPaint.height
+            opt.maskPaintFormat = maskPaint.format
+            opt.maskPaintWeight = maskPaint.weight
+        }
+        opt.calibDarkUris = ArrayList(calibDark)
+        opt.calibBiasUris = ArrayList(calibBias)
+        opt.calibFlatUris = ArrayList(calibFlat)
+        val semFile = lastSemanticFile
+        if (workflow.usesHorizonMask && semFile != null && lastSemanticW > 0 && lastSemanticH > 0) {
+            opt.semanticMaskFile = semFile.absolutePath
+            opt.semanticMaskW = lastSemanticW
+            opt.semanticMaskH = lastSemanticH
+            opt.semanticWeight = SEMANTIC_WEIGHT
+        } else if (workflow.usesHorizonMask) {
+            // v68.22: 没进过蒙版预览页时 lastSemanticFile 为空, 此前 AI
+            // 静默不进堆栈。改为堆栈前后台解底图 (与预览同一口径:
+            // 按拍摄时间排序第一张) 生成 semantic, 再继续启动管线;
+            // 生成失败回退 DP, 不阻塞堆栈。
+            val selSnap = ArrayList(selected)
+            CrashLog.mark("堆栈前生成 AI semantic (未进预览页)")
+            Thread(null, Runnable {
+                try {
+                    val baseUri = FrameIo.sortByCaptureTime(contentResolver, selSnap, null)[0]
+                    val base = decodeBaseBitmap(baseUri, PREVIEW_DIM)
+                    if (base != null && ensureSemanticPrior(base)) {
+                        opt.semanticMaskFile = lastSemanticFile!!.absolutePath
+                        opt.semanticMaskW = lastSemanticW
+                        opt.semanticMaskH = lastSemanticH
+                        opt.semanticWeight = SEMANTIC_WEIGHT
+                    }
+                } catch (t: Throwable) {
+                    CrashLog.mark("堆栈前 AI semantic 生成失败，回退 DP: $t")
+                }
+                ui.post { launchStacking(opt, fmt) }
+            }, "semantic-prep", 32L * 1024 * 1024).start()
+            return
+        }
+        launchStacking(opt, fmt)
+    }
+
+    /** v68.22: startStacking 后半段 (semantic 备好后调用)。 */
+    private fun launchStacking(opt: NativeEngine.Options, fmt: Int) {
+        val selCopy = ArrayList(selected)
+        CrashLog.mark("点开始堆栈：${selCopy.size} 张")
+        DiagDump.clearLastDiag() // v3.0.6-diag2: 防完成回调误弹上一趟记录
+        val taskId = stackVm.beginTask() // V6: 状态/进度/取消统一进 ViewModel
+        if (taskId == 0L) {
+            android.widget.Toast.makeText(this, "已有堆栈任务在运行，请等它结束或先取消", android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        // v3.0.1: 前台服务的进度通知需要通知权限 (API 33+); 不授予
+        // 也不阻塞堆栈, 只是通知栏不显示进度。
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                requestPermissions(
+                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_PERM_NOTIF
+                )
+            } catch (ignored: Throwable) {
+            }
+        }
+        // V6.2: 执行管线整体迁入 ViewModel（排序/复制/probe/组帧/stack/预览/
+        // 自检/保活/清帧全在 VM 内 32MB 大栈线程跑，完成/失败/取消经
+        // applyStackState 状态分发回当前页面）
+        stackVm.startPipeline(taskId, opt, fmt, selCopy)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        try {
+            if (selected.isNotEmpty()) {
+                outState.putStringArrayList("sel_uris", ArrayList(selected.map { it.toString() }))
+            }
+            outState.putInt("mode_idx", parameterState.mode)
+            outState.putFloat("horizon", parameterState.horizon)
+            parameterState.options.forEach { (key, value) -> outState.putBoolean("option_$key", value) }
+            parameterState.choices.forEach { (key, value) -> outState.putInt("choice_$key", value) }
+            outState.putStringArrayList("calib_dark", ArrayList(calibDark.map { it.toString() }))
+            outState.putStringArrayList("calib_bias", ArrayList(calibBias.map { it.toString() }))
+            outState.putStringArrayList("calib_flat", ArrayList(calibFlat.map { it.toString() }))
+            val flattenedCircles = ArrayList<Float>()
+            excludeCircles.forEach { c -> if (c.size >= 3) { flattenedCircles.add(c[0]); flattenedCircles.add(c[1]); flattenedCircles.add(c[2]) } }
+            outState.putFloatArray("exclude_circles", flattenedCircles.toFloatArray())
+            outState.putFloat("exclude_aspect", excludeAspect)
+            outState.putString("paint_file", maskPaint.file?.absolutePath ?: "")
+            outState.putString("semantic_file", lastSemanticFile?.absolutePath ?: "")
+            outState.putInt("semantic_w", lastSemanticW)
+            outState.putInt("semantic_h", lastSemanticH)
+            outState.putInt("paint_w", maskPaint.width)
+            outState.putInt("paint_h", maskPaint.height)
+            outState.putInt("paint_format", maskPaint.format)
+            outState.putFloat("paint_weight", maskPaint.weight)
+            outState.putBoolean("advanced_expanded", composeUiState.value.advancedExpanded)
+        } catch (_: Throwable) {
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        // 堆栈运行中返回键只切到后台, 不销毁页面 (避免产生第二个页面/任务)
+        if (stackVm.isBusy) moveTaskToBack(true) else @Suppress("DEPRECATION") super.onBackPressed()
+    }
+
+    override fun onDestroy() {
+        // v3.0.3: 正常退出才记得到这一行; 原生段错误/被杀时记不到,
+        // 下次启动据此判断上次是否无声结束。
+        // 任务还在跑时不记“正常结束”, 否则随后进程被杀就查不出来了。
+        if (stackVm.isBusy) {
+            CrashLog.mark("页面销毁（任务仍在运行，isFinishing=$isFinishing，配置变更=$isChangingConfigurations）")
+        } else {
+            CrashLog.sessionEnd()
+        }
+        stackVm.setListener(null) // V6: 解绑，避免监听持有已销毁 Activity
+        try { recoveryCheckDialog?.dismiss() } catch (_: Throwable) { }
+        recoveryCheckDialog = null
+        // V6.1: 仅真正退出才清产物；配置变更（旋转）保留文件供恢复
+        val lr = lastResult
+        if (lr != null && !isChangingConfigurations) lr.deleteTempFiles()
+        super.onDestroy()
+    }
+
+    // ---------- 保存 ----------
+
+    private fun saveResult() {
+        if (resultBitmap == null) return
+        if (Build.VERSION.SDK_INT < 29 &&
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                REQ_PERM_SAVE
+            )
+            return
+        }
+        doSave()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_PERM_SAVE) {
+            if (grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            ) {
+                doSave()
+            } else {
+                Toast.makeText(this, "没有存储权限，无法保存", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun doSave() {
+        val bmp = resultBitmap
+        val res = lastResult
+        // FITS 只在 RAW 线性管线有 16 位平面；否则降级为 PNG 8 位（与 PNG16 的降级一致）
+        val fmt = if (resultFormat == FMT_FITS && res?.lin16R == null) FMT_PNG else resultFormat
+        // v3.0.7-diag3: 保存前先验产物归属 (REPORT §14: 旧版曾把上一趟
+        // lin16 平面写成新 PNG)。校验不过明确报错、不写任何文件, 并把
+        // 原因记进诊断记录, 方便随记录一并发回。
+        if (res != null) {
+            val bad = exporter.validateResultFiles(res)
+            if (bad != null) {
+                DiagDump.appendNote("保存前归属校验失败，已拦截保存：" + bad)
+                Toast.makeText(this, "保存已拦截：" + bad, Toast.LENGTH_LONG).show()
+                currentStatusText = "保存已拦截：" + bad
+                refreshComposeUi()
+                return
+            }
+        }
+        // v3.0.3: 大栈线程 (32MB), 保存时 16 位导出也会调原生
+        Thread(null, Runnable {
+            val ext = if (fmt == FMT_TIFF) ".tif" else if (fmt == FMT_JPG) ".jpg"
+            else if (fmt == FMT_FITS) ".fits" else ".png"
+            val mime = if (fmt == FMT_TIFF) "image/tiff"
+            else if (fmt == FMT_JPG) "image/jpeg"
+            else if (fmt == FMT_FITS) "image/fits" else "image/png"
+            val fmtName = when {
+                fmt == FMT_PNG -> "PNG（无损）"
+                fmt == FMT_TIFF -> "TIFF 16 位（线性）"
+                fmt == FMT_FITS -> "FITS 32 位浮点（线性）"
+                fmt == FMT_PNG16 ->
+                    if (res != null && res.linearPipeline) "PNG 16 位（成品）"
+                    else "PNG（无损，16 位已降级）"
+                else -> "JPG"
+            }
+            val name = "starfield_" +
+                SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ext
+            var bytes = -1L
+            var oomSave = false
+            var companionName: String? = null
+            var companionBytes = -1L
+            try {
+                bytes = exporter.saveOneFile(
+                    name, if (fmt == FMT_FITS) "application/octet-stream" else mime,
+                    fmt == FMT_FITS
+                ) { os -> exporter.writeByFormat(os, fmt, bmp, res) }
+                // v2.0.2: 16 位线性导出附带一份调性 JPG 成品。16 位文件
+                // 是调性前的线性数据, 相册直接打开必然近黑 (v2.0.1 真机
+                // "死黑"反馈即此); 附带成品并写明分工, 避免误解。
+                if ((fmt == FMT_TIFF || fmt == FMT_FITS)
+                    && res != null && res.linearPipeline && res.argbFile != null
+                ) {
+                    val cn = name.substring(0, name.length - ext.length) + "_view.jpg"
+                    try {
+                        companionBytes = exporter.saveOneFile(cn, "image/jpeg") { os ->
+                            exporter.writeToneJpg(os, res)
+                        }
+                        companionName = cn
+                    } catch (th2: Throwable) {
+                        companionName = null
+                    }
+                }
+
+            } catch (th: Throwable) {
+                oomSave = th is OutOfMemoryError
+                bytes = -1L
+                try {
+                    DiagDump.appendNote("保存失败（" + fmtName + "）：" + th)
+                    CrashLog.mark("保存失败：$th")
+                } catch (ignored: Throwable) {
+                }
+            }
+            val success = bytes >= 0
+            val saveOom = oomSave
+            val sizeStr =
+                String.format(Locale.US, "%.1f", Math.max(0L, bytes) / 1048576.0)
+            val fname = name
+            val compName = companionName
+            val compSizeStr = String.format(
+                Locale.US, "%.1f", Math.max(0L, companionBytes) / 1048576.0
+            )
+            ui.post {
+                if (success && compName != null) {
+                    val text = "已保存：" + fname + "（" + fmtName + "，供电脑后期，" +
+                        sizeStr + " MB）+ " + compName +
+                        "（调性成品，可直接查看，" + compSizeStr +
+                        (if (fmt == FMT_FITS)
+                            " MB）。FITS 在 Download/StarField，调性成品在 Pictures/StarField"
+                        else " MB）到 Pictures/StarField")
+                    Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+                    // v3.1.7 小修①: 重拼走 composeDisplay, 自检段保留
+                    currentStatusText = composeDisplay(text)
+                    refreshComposeUi()
+                } else if (success) {
+                    val text = "已保存：" + fname + "（" + fmtName + "，" +
+                        sizeStr + " MB）到 Pictures/StarField"
+                    Toast.makeText(
+                        this,
+                        "已保存到相册 Pictures/StarField：" + fname +
+                            "（" + fmtName + "，" + sizeStr + " MB）",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    currentStatusText = composeDisplay(text)
+                    refreshComposeUi()
+                } else if (saveOom) {
+                    Toast.makeText(
+                        this, "保存失败：内存不足，请关闭其他应用后重试",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(this, "保存失败", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }, "starfield-save", 32L * 1024 * 1024).start()
+    }
+}

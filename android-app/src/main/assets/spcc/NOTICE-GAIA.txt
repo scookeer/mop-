@@ -1,0 +1,29 @@
+SPCC 基础星表包 (gaia_dr3_g11.spccpack) — 数据署名与授权
+================================================================
+
+本包为 Gaia DR3 星表的抽取子集: 全天 phot_g_mean_mag <= 11 的
+1,247,240 颗星的 (ra, dec, phot_g_mean_mag, bp_rp), 经 Gaia Archive
+TAP 分格查询 (gaiadr3.gaia_source, dec 5 度带 x36) 后打包为本应用
+SFSPCC02 格网格式 (8B/星, CRC32 校验)。抽取日期 2026-12-21。
+
+Credit: ESA/Gaia/DPAC
+
+This work has made use of data from the European Space Agency (ESA)
+mission Gaia (https://www.cosmos.esa.int/gaia), processed by the Gaia
+Data Processing and Analysis Consortium (DPAC). Funding for the DPAC
+has been provided by national institutions, in particular the
+institutions participating in the Gaia Multilateral Agreement.
+
+Gaia 数据许可证: Creative Commons Attribution-NonCommercial 3.0 IGO
+(CC BY-NC 3.0 IGO)
+  https://creativecommons.org/licenses/by-nc/3.0/igo/
+  https://www.cosmos.esa.int/web/gaia-users/license
+
+重要: 非商业限制 (NonCommercial)。本应用当前为非商业公开项目,
+在此前提下随附本包并署名。任何商业使用 (包括直接或间接获利)
+必须事先向 ESA 申请授权 (data.licences@esa.int) —— 商用授权
+尚未确认/未申请; 若应用转为收费或商用, 必须先取得授权或移除
+本星表包, 不得直接商用分发。
+
+本包的星色校准为 Gaia BP-RP 色指数回归 (plate solving + 孔径测光
++ 鲁棒线性回归), 不是 PixInsight/Siril 的光谱积分 SPCC。

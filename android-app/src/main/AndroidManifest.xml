@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+
+    <!-- 仅旧设备（API 26-28）保存相册时需要；API 29+ 走 MediaStore 无需权限 -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
+    <!-- v3.0.1 保活: 堆栈期间前台服务 + CPU 唤醒锁, 防息屏冻结 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:label="星野堆栈"
+        android:largeHeap="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@style/StarTheme"
+        android:resizeableActivity="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- v3.0.1: 堆栈保活前台服务 (仅常驻进度通知, 计算仍在工作线程) -->
+        <service
+            android:name=".StackService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- v3.0.6-diag2: 分享诊断记录时只读暴露 cache/diag 下的文本文件 -->
+        <provider
+            android:name=".DiagFileProvider"
+            android:authorities="com.muse.starfieldstacker.diagfile"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

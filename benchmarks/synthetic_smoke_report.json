@@ -1,0 +1,146 @@
+{
+  "type": "synthetic-only smoke benchmark; not external RAW/JPG and not StarStack engine output",
+  "seed": 20261219,
+  "frame_count": 8,
+  "dimensions": [
+    320,
+    256
+  ],
+  "ground_truth_frame_offsets_px": [
+    [
+      -1.2696324962660865,
+      0.7584955142953735
+    ],
+    [
+      -1.573580213550147,
+      -1.1894458987634202
+    ],
+    [
+      -0.797282774949301,
+      -0.4258047483705454
+    ],
+    [
+      2.0729662230391597,
+      0.4995176777905692
+    ],
+    [
+      0.605934334809695,
+      1.0532647022431176
+    ],
+    [
+      -0.1733469594121142,
+      1.2562049080777766
+    ],
+    [
+      -1.6520477351004108,
+      -1.6744509932889096
+    ],
+    [
+      -0.29956734794596196,
+      0.2071559103660443
+    ]
+  ],
+  "estimated_alignment_shifts_px": [
+    [
+      -0.0,
+      -0.0
+    ],
+    [
+      0.35705276669045816,
+      1.938593617223205
+    ],
+    [
+      -0.4995852183070042,
+      1.25557852887556
+    ],
+    [
+      46.729344506372456,
+      29.753056814924065
+    ],
+    [
+      -1.8177334287671556,
+      -0.3424253398106174
+    ],
+    [
+      -1.073344974222607,
+      -0.5333458059366478
+    ],
+    [
+      0.42836002032012743,
+      2.4043959708838543
+    ],
+    [
+      -0.9902031486759881,
+      0.5035897733663148
+    ]
+  ],
+  "phase_correlation_response": [
+    1.0,
+    1.0750942243263126,
+    1.085144217684865,
+    0.11794673018157482,
+    1.049265274591744,
+    0.99411436682567,
+    1.050359708815813,
+    1.0680189496837555
+  ],
+  "star_free_patch_std": {
+    "mean": 0.7278462052345276,
+    "sigma_clip": 0.7467136383056641,
+    "max": 1.4009844064712524
+  },
+  "image_metrics": {
+    "mean": {
+      "file": "/tmp/tmpmkb5ydph/mean.tif",
+      "width": 320,
+      "height": 256,
+      "background_median": 120.00581359863281,
+      "noise_mad_sigma": 0.7364530563354492,
+      "p95": 121.26224784851074,
+      "p99": 122.06358390808106,
+      "p99_9": 164.57099378967843,
+      "peak": 274.938232421875,
+      "global_peak_pixel_fraction": 1.220703125e-05,
+      "star_candidates": 30,
+      "star_fwhm_median_px": 3.876000300520515,
+      "bright_star_snr_proxy_median": 14.390670100890024,
+      "background_tile_std": 0.0723159354047636,
+      "notes": "Relative indicators only. Compare same source frames, crop, scale and linear output; inspect images visually."
+    },
+    "sigma_clip": {
+      "file": "/tmp/tmpmkb5ydph/sigma_clip.tif",
+      "width": 320,
+      "height": 256,
+      "background_median": 120.00348663330078,
+      "noise_mad_sigma": 0.7632779479026794,
+      "p95": 121.2902702331543,
+      "p99": 121.96487159729004,
+      "p99_9": 170.534317352295,
+      "peak": 275.2776794433594,
+      "global_peak_pixel_fraction": 1.220703125e-05,
+      "star_candidates": 8,
+      "star_fwhm_median_px": 3.2551869310589527,
+      "bright_star_snr_proxy_median": 148.63525471784823,
+      "background_tile_std": 0.07142932741695453,
+      "notes": "Relative indicators only. Compare same source frames, crop, scale and linear output; inspect images visually."
+    },
+    "max": {
+      "file": "/tmp/tmpmkb5ydph/max.tif",
+      "width": 320,
+      "height": 256,
+      "background_median": 122.8134536743164,
+      "noise_mad_sigma": 1.3050798177719116,
+      "p95": 125.67520942687989,
+      "p99": 128.4086259460449,
+      "p99_9": 199.87707695007904,
+      "peak": 603.4194946289062,
+      "global_peak_pixel_fraction": 1.220703125e-05,
+      "star_candidates": 101,
+      "star_fwhm_median_px": 5.30048217639809,
+      "bright_star_snr_proxy_median": 5.702573931956941,
+      "background_tile_std": 0.10863996388712545,
+      "notes": "Relative indicators only. Compare same source frames, crop, scale and linear output; inspect images visually."
+    }
+  },
+  "interpretation": "This validates harness wiring and reference methods only. It does not establish real-world quality or competitor superiority."
+}
