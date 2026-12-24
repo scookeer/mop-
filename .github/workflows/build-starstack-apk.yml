@@ -6,9 +6,9 @@
 #      若想先观察一阵、不阻断出包，把下面 build-apk 里的 "needs: engine-tests" 一行删掉即可，
 #      两个 job 改为并行，测试失败只亮红灯，APK 照常发布。
 #   3. build-apk 在 assembleDebug 后加 Kotlin 单元测试，过了才改名/上传/发 Release。
-# 其余行为与现行版一致：push 到 main/master 触发、自动挑仓库里最新 starfield-v*-source.zip、
+# 其余行为：push 到 main/master 触发，只从源码树编译，不读 zip；zip 上传由 import-source.yml 解压更新源码树。
 # NDK 27.0.12077973、Gradle 8.9、JDK 17、artifact + prerelease 发布。
-# 注意：提交本文件本身也会触发一次构建，编的是仓库里现有的最新 zip（与现行版同理）。
+# 注意：提交本文件本身也会触发一次构建，编的是当前源码树。仅 zip/README 变更不触发（paths-ignore）。
 # debug 模式 cargo test（含整数溢出检查）不在此文件里：本机实测 debug 全量约 48 分钟（4 核），
 # 不适合每次 push 跑。方案见同目录 REPORT.md（夜间定时单独 workflow / 或改 test profile）。
 
@@ -17,6 +17,7 @@ name: Build StarStack APK
 on:
   push:
     branches: [ main, master ]
+    paths-ignore: [ '**.zip', 'README.md' ]
   workflow_dispatch:
 
 permissions:
