@@ -94,8 +94,11 @@ class TaskRequestStoreTest {
             val file = dir.resolve("request.bin")
             val store = TaskRequestStore(file)
             val base = request()
+            // content: and file: are both legitimate source schemes (see
+            // TaskRequestStore.validUris / TaskSourceManifest); schemes
+            // outside that allowlist must be rejected.
             try {
-                store.write(base.copy(sourceUris = listOf("file:///etc/passwd", "content://provider/2")))
+                store.write(base.copy(sourceUris = listOf("https://example.com/passwd", "content://provider/2")))
                 fail("expected invalid URI to be rejected")
             } catch (_: IllegalArgumentException) { }
             try {
