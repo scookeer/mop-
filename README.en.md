@@ -1,0 +1,221 @@
+# StarStack （星野堆栈）
+
+English | [中文](README.md)
+
+**Stack night-sky photos on your Android phone: align on the stars,
+freeze the foreground.**
+
+Current version: **v71.0.0** (versionCode 447 / crate 6.13.0)
+
+Download (GitHub Release, APK + source zip):
+
+https://github.com/scookeer/mop-/releases/tag/build-169-v71.0.0
+
+> Status, stated plainly: v71.0.0 passed the host validation matrix
+> and a fully green GitHub Actions build (#169); **on-device
+> verification is still in progress**. Device reports are welcome
+> (template at the end).
+
+## Why
+
+Single night-sky frames are noisy; stacking suppresses the noise floor
+and brings out the Milky Way and faint stars. The traditional workflow
+waits until you are home at a computer — convert formats, then align
+and stack in desktop software such as Sequator. StarStack moves that
+chain onto the phone: shoot, pick frames, stack, done — no format
+conversion first.
+
+Acceptance standard: stacked detail and noise must measurably beat a
+single frame. Every release is checked four ways on the same crop at
+100% — single frame / Siril 1.4.3 / Sequator / StarStack. Metrics are
+auxiliary; the finished image decides.
+
+## Modes
+
+- **Landscape**: sky aligned on the stars, foreground (mountains,
+  trees, buildings) frozen, feathered at the horizon. AI semantic
+  sky mask keeps fine branches; manual paint correction supported,
+  with an explicit warning when the manual weight is too low to act.
+- **Pure sky / deep sky**: full-frame alignment, light-pollution
+  removal and deep-sky tone; Lanczos-3 resampling; star-colour
+  calibration (SPCC route, see limits).
+- **Star trails**: maximum stacking with frame-join handling.
+- **Meteors**: noise-reduced stack that keeps meteor trails, with a
+  per-trail keep/drop list.
+- **Comet**: alignment entry following the comet's motion.
+- **Panorama**: same-camera, same-focal-length frames stitched after
+  star-based focal/orientation estimation; background keepalive.
+- **Timelapse** (new in v70): star-aligned stabilisation, frozen
+  foreground, deflicker, video export. v71 fixes a same-process
+  second-run crash.
+
+UI (fully redesigned in v70): home cards per mode group, three-step
+wizard (pick frames → parameters → result), explained and grouped
+parameters, cancellable runs, long-press compare against a single frame.
+
+## Input and output
+
+- **Input**: DNG and direct camera RAW from seven brands (Canon,
+  Nikon incl. HE/HE*, Sony, Fujifilm, OM System, Panasonic, Pentax;
+  Bayer sensors). Non-Bayer data such as Fujifilm X-Trans is rejected
+  explicitly, never silently downgraded to the preview image.
+  JPEG/PNG supported; mixed portrait/landscape groups auto-rotated.
+- **Calibration frames**: dark / bias / flat, full chain. Since v71
+  the CFA-domain path is the default when calibration frames are
+  provided (skipped automatically when none are): detection/alignment
+  separated from accumulation, bad-pixel detection including the
+  master-frame noise term, explicit warnings on mis-selected
+  calibration frames, switchable bias subtraction. Shoot flats in the
+  same session, lens and focal length — borrowing flats across
+  sessions overcorrects; the app warns but does not hard-clamp gain.
+- **Output**: 16-bit PNG/TIFF, 32-bit FITS, JPEG.
+  Fully offline, no account, nothing uploaded.
+
+## Landscape auto-mask (AI + physical consistency)
+
+Landscape sky/ground separation fuses three routes, no manual
+painting needed: brightness-cliff fitting (pixel-level fit to the
+real ridge line, passing through overhanging branches), multi-frame
+moving/still consistency (what is still in original coordinates is
+ground; what aligns under the star transform is sky), and AI
+semantic segmentation (U2NetP + ncnn native library, automatic
+fallback to the first two routes). A false-star gate keeps village
+lights and near-black noise from dragging the horizon into the ground.
+
+## Processing details
+
+- Star detection and triangle-matching alignment with polynomial
+  refinement and chained-alignment rescue; per-frame quality
+  assessment drops or down-weights bad frames; typical median
+  residual about 0.5px.
+- Robust sigma accumulation and multi-tier clean denoise
+  (light / faint-star-safe / strong) that does not fatten faint stars.
+- Background gradient flattening, Milky Way enhancement (fading near
+  the horizon), near-black foreground de-purple.
+- Camera RAW decode cache on disk, each frame decoded once; the
+  checkpoint is disabled and disclosed when HDR / drizzle / partial
+  freeze is on.
+- Multi-core parallel, cancellation effective in about a second;
+  checkpointed tasks resume after interruption with pixel-identical
+  results.
+
+## What changed in v71.0.0
+
+Two major versions since the last public release, v68.35.1:
+
+- **v70**: full UI redesign; advanced timelapse; five audit lines
+  merged (posts split, Winsorized rejection off by default, linear
+  high-score star detection on by default, CFA calibration, deep-sky
+  Lanczos-3 resampling); deep-sky tone switch that could not turn
+  off, fixed; panorama/timelapse background keepalive.
+- **v71 timelapse crash fix**: the AI matting model is cleared and
+  reloaded per run with capped inference threads; host peak memory
+  1011→673MB; same-sequence reruns reuse the prior without a second
+  inference.
+- **v71 calibration CFA fix round** (P1–P8 plus edges): M31 valid
+  frames 22→27, no more frame loss; M42 edge bright spots 2859→9,
+  magenta pixels 666→0; mis-selection guards; diag
+  requested/effective disclosure; summary wording fixes.
+- **Validation**: 39-arm matrix (key / cross-group / anchors /
+  guards) completed; cargo default and camraw tiers green
+  (lib 341 + synthetic 11); Kotlin type check 0 errors; JUnit 108;
+  GitHub Actions #169 fully green. No-calibration anchors judged by
+  magnitude (linear-domain mean abs diff ≤0.06/65535, edge effect);
+  one note kept: anchor-m45 edge spots 54→241.
+- **On-device verification in progress**: consecutive same-process
+  timelapse/landscape/pure-sky runs, calibration chain, SPCC on/off
+  difference and other checklist items are not yet closed.
+
+## Known limits, stated plainly
+
+- Fujifilm X-Trans is not supported yet (explicit error, no silent
+  downgrade).
+- SPCC colour calibration needs target coordinates and its gain is
+  conservative; empty/invalid coordinates or an unavailable catalogue
+  are intercepted before start or disclosed in the summary, never
+  silently skipped.
+- HDR still needs real bracketed sequences for final validation
+  (current validation is semi-synthetic).
+- Drizzle is experimental and off by default; net gain unproven.
+- Verified on device (Xiaomi 17, previous public release): Canon
+  EOS 60D 40 CR2 pure sky valid 40/40, median residual 0.49px;
+  Nikon 10 NEF landscape valid 9/10, median residual 0.65px;
+  small-foreground auto-freeze closed on 66 DNG frames.
+- Known gaps: M42 nebula texture about 71% of Siril; NGC 7000 grain
+  about 6% above Siril; SPCC colour shift about 1/5 of the gain;
+  panorama near foreground may ghost from parallax. Not yet
+  implemented: JPEG-XL compressed DNG, standalone lens-distortion
+  correction.
+- Dangerous parameter values persist without a startup re-check;
+  same-process consecutive-run regression coverage is still being
+  filled in.
+
+## Tech
+
+- Engine: Rust, talking to the UI over JNI; runs and tests standalone
+  on the host (`sfcli`). Camera RAW decoded via LibRaw FFI.
+- UI: Kotlin + Jetpack Compose.
+- Building needs JDK 17, Android SDK, NDK, Gradle and Rust; see
+  `BUILD_README.md` in the source tree, history in `CHANGELOG.md`.
+- CI is blocking: engine tests and Kotlin unit tests must pass
+  before packaging.
+
+## Feedback and test data wanted
+
+There is a feedback group linked from the author's profile. Reports
+help most with: phone model + photo format (DNG/CR2/NEF/ARW/JPG) +
+frame count + mode; for problems, attach the result screenshot and
+the in-app diag/summary export. Especially wanted: RAW from more
+brands, deep-sky sets with dark/bias/flat frames, real HDR brackets,
+hard-to-matte landscapes (fine branches, water, snow).
+
+## Gaia star catalogue and non-commercial use
+
+This app is currently **non-commercial** (including its GitHub
+release). The bundled catalogue
+`android-app/src/main/assets/spcc/gaia_dr3_g11.spccpack` is a Gaia DR3
+subset (all-sky phot_g_mean_mag <= 11, 1,247,240 stars with
+ra/dec/phot_g_mean_mag/bp_rp, queried via the Gaia Archive TAP and
+packed in SFSPCC02 grid format with CRC32). Source: ESA/Gaia/DPAC.
+
+Credit: ESA/Gaia/DPAC. This work has made use of data from the
+European Space Agency (ESA) mission Gaia
+(https://www.cosmos.esa.int/gaia), processed by the Gaia Data
+Processing and Analysis Consortium (DPAC).
+
+Gaia data is licensed under **CC BY-NC 3.0 IGO** (Creative Commons
+Attribution-NonCommercial 3.0 IGO):
+https://creativecommons.org/licenses/by-nc/3.0/igo/ .
+Any commercial use requires prior ESA authorisation
+(data.licences@esa.int); commercial authorisation is not confirmed.
+If this app ever becomes paid or commercial, the catalogue must be
+licensed or removed first. Full notice:
+`android-app/src/main/assets/spcc/NOTICE-GAIA.txt`.
+
+Note: the star-colour calibration here is a Gaia BP-RP colour-index
+regression (plate solving + aperture photometry + robust linear
+regression), not spectral-integration SPCC; on failure it falls back
+and is labelled `approx-starcolor-not-spcc`.
+
+The project licence has not been chosen yet.
+
+## Credits
+
+- The "align the sky, freeze the ground" idea follows the freeze
+  ground feature of the Windows app Sequator — functional inspiration
+  only; no Sequator code, name or assets are used. This is an
+  independent implementation.
+- Star detection and alignment are ported from
+  [OpenSkyStacker](https://github.com/BenJuan26/OpenSkyStacker)
+  (Benjamin Schubert, MIT License): StarDetector, FOCAS triangle
+  matching and post-alignment averaging, extended here with robust
+  multi-tier detection, polynomial refinement, chained-alignment
+  rescue, sky mask with frozen-ground compositing, background
+  gradient flattening and meteor maximum fusion. The MIT licence text
+  is in the in-app NOTICE and the OpenSkyStacker repository.
+
+Keywords: android astrophotography, star stacking, landscape
+astrophotography, milky way stacking, sequator alternative, siril
+alternative mobile, RAW stacking, DNG stacking, star alignment,
+foreground freeze, deep sky stacking, timelapse deflicker,
+星野堆栈 手机堆栈 银河堆栈 星空堆栈 安卓天文摄影 RAW堆栈 地景冻结
