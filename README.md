@@ -121,7 +121,8 @@ https://github.com/scookeer/mop-/releases/tag/build-169-v71.0.0
 
 ## 反馈与征集测试数据
 
-主页有「星野堆栈交流反馈群」。回报问题请附：手机型号 +
+抖音主页有「星野堆栈交流反馈群」（抖音 App 搜作者主页进群）；
+GitHub 反馈请开 Issue。回报问题请附：手机型号 +
 照片格式（DNG/CR2/NEF/ARW/JPG）+ 张数 + 模式；出问题附成片
 截图和应用内导出的 diag/summary。特别缺：不同品牌 RAW、
 带暗/偏/平校准帧的深空组、真实 HDR 包围、难抠地景
