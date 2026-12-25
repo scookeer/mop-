@@ -162,7 +162,9 @@ Two major versions since the last public release, v68.35.1:
 
 ## Feedback and test data wanted
 
-There is a feedback group linked from the author's profile. Reports
+There is a feedback group on the author's Douyin profile (search
+the profile in the Douyin app to join); on GitHub, please open an
+Issue. Reports
 help most with: phone model + photo format (DNG/CR2/NEF/ARW/JPG) +
 frame count + mode; for problems, attach the result screenshot and
 the in-app diag/summary export. Especially wanted: RAW from more
