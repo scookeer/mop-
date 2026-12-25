@@ -1,7 +1,7 @@
 package com.muse.starfieldstacker
 
 internal val ABOUT_TEXT: String =
-        "星野堆栈 v70.0.0\n\n" +
+        "星野堆栈 v71.0.0\n\n" +
         "源码与发布页: https://github.com/scookeer/mop-\n\n" +
         "手机端星空 RAW 堆栈：同机位星野照片按星点自动对齐后多帧平均降噪，" +
         "地面保持底图不糊，天空与地面在地平线处羽化融合。v70 界面改为任务向导式：" +

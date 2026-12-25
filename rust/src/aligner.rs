@@ -2135,6 +2135,24 @@ pub fn set_accept_relaxed(v: bool) {
     ACCEPT_RELAXED.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 放宽验收档 RAII 守卫 (残留审计第2项): 构造置 true, Drop
+/// 恢复 false; panic/取消 unwind 时也恢复, 不残留放宽档串到
+/// 同进程下一趟。
+pub struct AcceptRelaxedGuard;
+
+impl AcceptRelaxedGuard {
+    pub fn new() -> Self {
+        set_accept_relaxed(true);
+        AcceptRelaxedGuard
+    }
+}
+
+impl Drop for AcceptRelaxedGuard {
+    fn drop(&mut self) {
+        set_accept_relaxed(false);
+    }
+}
+
 pub fn accept_relaxed() -> bool {
     ACCEPT_RELAXED.load(std::sync::atomic::Ordering::Relaxed)
 }

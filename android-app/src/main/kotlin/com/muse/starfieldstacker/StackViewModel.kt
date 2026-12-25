@@ -563,7 +563,8 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             "drizzlePixfrac" to opt.drizzlePixfrac.toString(),
             // v70 Winsorized 拒绝进快照 (fingerprint 全量哈希纳入)
             "rejectWinsor" to opt.rejectWinsor.toString(),
-            "calibCfa" to opt.calibCfa.toString()
+            "calibCfa" to opt.calibCfa.toString(),
+            "biasSubtract" to opt.biasSubtract.toString()
         )
         return TaskRequestStore.Request(
             taskId = id,
@@ -679,6 +680,8 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             drizzlePixfrac = float("drizzlePixfrac", 0.7f).coerceIn(0.3f, 1f)
             rejectWinsor = bool("rejectWinsor")
             calibCfa = bool("calibCfa")
+            // 旧快照无键 = 当时 CFA 恒减偏置, 恢复保持开
+            biasSubtract = if (request.options.containsKey("biasSubtract")) bool("biasSubtract") else true
             excludeCircles = request.excludeCircles.map { c -> floatArrayOf(c[0], c[1], c[2]) }
             excludeAspect = request.excludeAspect
             calibDarkUris = request.darkUris.map { Uri.parse(it) }

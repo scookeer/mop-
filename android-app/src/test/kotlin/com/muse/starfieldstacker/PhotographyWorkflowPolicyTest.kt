@@ -119,6 +119,22 @@ class PhotographyWorkflowPolicyTest {
         assertEquals(true, StarStackParameterState.defaultOptions["clip_chroma_guard"])
     }
 
+    @Test fun calibCfaDefaultsOnAlignedModesOnly() {
+        // v71 用户拍板: CFA 有校准帧时默认开 (无帧门控在 MainActivity);
+        // Policy 层对齐模式默认开, 用户关后保留, 非对齐模式一律关。
+        assertEquals(true, StarStackParameterState.defaultOptions["calib_cfa"])
+        val landscape = PhotographyWorkflowPolicy.resolve(
+            StarStackParameterState(mode = PhotographyMode.LANDSCAPE.workflowId))
+        assertTrue(landscape.calibCfa)
+        val off = PhotographyWorkflowPolicy.resolve(StarStackParameterState(
+            mode = PhotographyMode.LANDSCAPE.workflowId,
+            options = StarStackParameterState.defaultOptions + ("calib_cfa" to false)))
+        assertFalse(off.calibCfa)
+        val trails = PhotographyWorkflowPolicy.resolve(
+            StarStackParameterState(mode = PhotographyMode.TRAILS.workflowId))
+        assertFalse(trails.calibCfa)
+    }
+
     @Test fun drizzleDefaultsOffAndOnlySkyModeScales() {
         val sky = PhotographyWorkflowPolicy.resolve(
             StarStackParameterState(mode = PhotographyMode.SKY.workflowId))

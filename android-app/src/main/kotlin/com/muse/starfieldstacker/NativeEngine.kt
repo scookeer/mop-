@@ -267,7 +267,10 @@ class NativeEngine {
             sb.append("sky_flatten=").append(if (o.skyFlatten) 1 else 0).append('\n')
             sb.append("export_float=").append(if (o.exportFloat) 1 else 0).append('\n')
             if (o.exportFits32) sb.append("export_fits32=1\n")
-            if (o.darkSubtract) sb.append("dark_subtract=1\n")
+            // dark_subtract 恒写 0/1 (残留审计第1项): 与 tone_deepsky/
+            // reject_winsor/calib_cfa/bias_subtract 同族, 关时写 0 钉死,
+            // 防同进程上一趟 env/默认值残留串扰。
+            sb.append("dark_subtract=").append(if (o.darkSubtract) 1 else 0).append('\n')
             // tone_deepsky 在 Rust 侧经环境变量 SF_TONE_DEEPSKY 生效
             // (进程内残留): 关时也必须显式写 0 钉死, 只写 1 会让
             // 上一趟纯天空的深空调性串到后续地景/关开关的趟次,
@@ -276,8 +279,11 @@ class NativeEngine {
             // reject_winsor 同理恒写 0/1: Rust 侧经 SF_REJECT_MODE
             // 环境变量生效, 关时写 0 钉死防同进程上一趟残留。
             sb.append("reject_winsor=").append(if (o.rejectWinsor) 1 else 0).append('\n')
-            // calib_cfa 恒写 0/1 (引擎默认 legacy, 1=实验 opt-in)
+            // calib_cfa 恒写 0/1 (默认开有帧触发; 0=legacy/无帧跳过)
             sb.append("calib_cfa=").append(if (o.calibCfa) 1 else 0).append('\n')
+            // bias_subtract 恒写 0/1 (引擎默认开; 关时写 0 钉死,
+            // 防同进程上一趟残留口径混淆)
+            sb.append("bias_subtract=").append(if (o.biasSubtract) 1 else 0).append('\n')
             if (o.drizzleScale > 1f) {
                 sb.append("drizzle_scale=").append(o.drizzleScale).append('\n')
                 sb.append("drizzle_pixfrac=").append(o.drizzlePixfrac.coerceIn(0.3f, 1f)).append('\n')
@@ -665,8 +671,10 @@ class NativeEngine {
         @JvmField var toneDeepsky: Boolean = false
         /** Winsorized 离群拒绝 (高级选项, 默认关=legacy 保锚)。 */
         @JvmField var rejectWinsor: Boolean = false
-        /** CFA 拜耳域校准 (实验 opt-in, 默认关=legacy RGB 路径)。 */
+        /** CFA 拜耳域校准 (界面默认开, MainActivity 有帧才置 true)。 */
         @JvmField var calibCfa: Boolean = false
+        /** 主偏置相减 (默认开; 关=偏置只扣平场/坏点不减亮场)。 */
+        @JvmField var biasSubtract: Boolean = true
         /** 深空 drizzle 倍数 (0=关, 1.5/2.0) 与 pixfrac; 仅纯天空模式由 Policy 放行。 */
         @JvmField var drizzleScale: Float = 0f
         @JvmField var drizzlePixfrac: Float = 0.7f

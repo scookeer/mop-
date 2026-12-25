@@ -1640,6 +1640,17 @@ fn tone_phase(
     // ~12MP (超限整数倍降采样, 增益是全局量不受影响; 解算尺度
     // 随之缩放由 solver 自洽)。失败/无解回退近似星色并标注。
     r.spcc_requested = opt.spcc_requested || opt.spcc.is_some() || opt.spcc_unavailable.is_some();
+    // SPCC 增益 env RAII (残留审计第2项): 解算成功 set_var 后由
+    // 守卫在函数退出 (含 tone 取消/panic unwind) 时 remove,
+    // 不残留增益串到同进程下一趟。
+    struct SpccGainEnvGuard;
+    impl Drop for SpccGainEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("SF_SPCC_GAIN_R");
+            std::env::remove_var("SF_SPCC_GAIN_B");
+        }
+    }
+    let mut _spcc_gain_guard: Option<SpccGainEnvGuard> = None;
     if let Some(why) = &opt.spcc_unavailable {
         r.spcc_label = format!("spcc-failed: {}", why);
         r.spcc_unavailable_reason = opt.spcc_unavailable_reason.clone();
@@ -1661,6 +1672,7 @@ fn tone_phase(
                     }
                     std::env::set_var("SF_SPCC_GAIN_R", format!("{:.6}", gains[0]));
                     std::env::set_var("SF_SPCC_GAIN_B", format!("{:.6}", gains[2]));
+                    _spcc_gain_guard = Some(SpccGainEnvGuard);
                 }
                 Err(e) => {
                     r.spcc_unavailable_reason = if e.contains("星表包") {
@@ -1692,10 +1704,7 @@ fn tone_phase(
     } else {
         let p_fg_tone = p_fg_sky;
         posts::tone_map16_k(store, p_img, p_argb, w, h, opt.enhance_mode, par_threads(opt), disp16, r.sky_keep, p_fg_tone, p_silhouette, r.hdr_effective)?;
-        if opt.spcc.is_some() {
-            std::env::remove_var("SF_SPCC_GAIN_R");
-            std::env::remove_var("SF_SPCC_GAIN_B");
-        }
+        // 增益 env 由 _spcc_gain_guard 在函数退出时 remove (含取消/panic)。
         if std::env::var("SF_NO_CHROMA_SMOOTH").is_err() {
             posts::chroma_smooth_s(store, p_argb, w, h)?;
         }
@@ -1861,6 +1870,10 @@ fn stack_aligned_inner(
     // v3.1.5: 逐帧并行检测的启用条件 (地面降噪累加与检测同带
     // 交织, 该模式保持串行; 帧源须可 fork)。
     let use_par_det = det_threads > 1 && src.fork().is_some(); // v68.33 地面时序通路不再与检测交织
+    // calib P1: 检测/对齐相位不减 subtract (只除平场), 主帧图样
+    // 噪声不注入星表; 累积相位切回全校准。fork 共享同一校准
+    // 对象原子开关, 并行检测 worker 一致。无校准时无操作。
+    src.set_calib_detect(true);
     if use_par_det {
         // v3.1.5 逐帧并行检测: 每帧解码/代理/检测互相独立, worker
         // 各持 fork 帧源; fp 累加为饱和整数加 (可交换可结合) 走共
@@ -2060,6 +2073,7 @@ fn stack_aligned_inner(
         t_detect += t_det.elapsed().as_secs_f64();
     }
     }
+    src.set_calib_detect(false);
     if landscape && all_stars.len() > 1 {
         // 蒙版改用多帧星表并集估计: 单帧星少时地平线/洪泛屏障都不可靠
         // (2026-12-14 真实地景序列: 参考帧 107 星, 中位地平线估到画面 42%,
@@ -2241,6 +2255,8 @@ fn stack_aligned_inner(
     // 首轮已对齐帧的变换不变; 正常序列不触发, 产物逐字节不变。
     // SF_NO_ACCEPT_RELAX=1 可关 (A/B 验证)。
     let mut relaxed_pass = false;
+    // 放宽档 RAII: 守卫活到对齐循环结束, panic/取消 unwind 自动恢复。
+    let mut relaxed_guard: Option<crate::aligner::AcceptRelaxedGuard> = None;
     'align_passes: loop {
     while progress_made {
         progress_made = false;
@@ -2322,13 +2338,13 @@ fn stack_aligned_inner(
             "对齐首轮仅 {}/{} 张通过验收, 未对齐帧以放宽验收门重试 (大画布/大光圈饱和星质心噪声口径)\n",
             plans.len(), n
         ));
-        crate::aligner::set_accept_relaxed(true);
+        relaxed_guard = Some(crate::aligner::AcceptRelaxedGuard::new());
         progress_made = true;
         continue 'align_passes;
     }
     break 'align_passes;
     }
-    crate::aligner::set_accept_relaxed(false);
+    drop(relaxed_guard);
     for p in &pendings {
         infos[p.index as usize].ok = false;
         r.skipped_indices.push(p.index);

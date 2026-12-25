@@ -295,4 +295,29 @@ class TimelapseLogicTest {
         assertEquals("对齐残差中位 1.20 px", HistoryCardFacts.detailText(summary))
         assertEquals("延时摄影", HistoryCardFacts.modeTitle(7, false, summary))
     }
+
+    @Test
+    fun priorCacheHitOnlyForSameKeyWithCachedPrior() {
+        // v71 同进程连跑回归: 同序列第二趟必须命中缓存, 不再二次推理
+        assertTrue(TimelapseRules.priorCacheHit("uri|1080x1440", "uri|1080x1440", true))
+        // 换序列/换画布/无缓存/空键都不得命中 (须重新推理或回退)
+        assertTrue(!TimelapseRules.priorCacheHit("uri2|1080x1440", "uri|1080x1440", true))
+        assertTrue(!TimelapseRules.priorCacheHit("uri|720x960", "uri|1080x1440", true))
+        assertTrue(!TimelapseRules.priorCacheHit("uri|1080x1440", "uri|1080x1440", false))
+        assertTrue(!TimelapseRules.priorCacheHit("", "", true))
+        assertTrue(!TimelapseRules.priorCacheHit("uri|1080x1440", null, true))
+    }
+
+    @Test
+    fun priorKeyIncludesContentIdentity() {
+        // 残留审计: 同 uri 文件被替换 (大小或 mtime 变) 不得误命中
+        val base = TimelapseRules.priorKey("uri", 1000L, 123000L, 1080, 1440)
+        assertTrue(TimelapseRules.priorCacheHit(base, base, true))
+        assertTrue(!TimelapseRules.priorCacheHit(
+            TimelapseRules.priorKey("uri", 2000L, 123000L, 1080, 1440), base, true))
+        assertTrue(!TimelapseRules.priorCacheHit(
+            TimelapseRules.priorKey("uri", 1000L, 456000L, 1080, 1440), base, true))
+        assertTrue(!TimelapseRules.priorCacheHit(
+            TimelapseRules.priorKey("uri", 1000L, 123000L, 720, 960), base, true))
+    }
 }

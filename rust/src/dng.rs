@@ -1562,11 +1562,17 @@ pub fn cam_to_srgb_matrix(p: &Probe) -> [[f64; 3]; 3] {
     m
 }
 
+/// 边缘 tap 反射镜像 (reflect101): -1->1, n->n-2, 保持 tap 的
+/// 拜耳相位正确。旧 clamp 把边缘像素自身当对侧邻点通道, 在最外
+/// 1px 产生 R 高/G 低相位串扰图样 (M42 CFA 边缘亮点 2859 个,
+/// calib 排查 §5); 镜像后内区 tap 不触边, 逐字节不变。
 fn clamp_idx(v: i32, n: i32) -> i32 {
-    if v < 0 {
+    if n <= 1 {
         0
+    } else if v < 0 {
+        (-v).min(n - 1)
     } else if v >= n {
-        n - 1
+        (2 * n - 2 - v).max(0)
     } else {
         v
     }
@@ -2942,5 +2948,23 @@ mod hot_filter_equivalence_tests {
         assert!(want > 100, "前提: 应有足够多的热像素 ({want})");
         assert_eq!(got, want);
         assert_eq!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod edge_tap_tests {
+    use super::clamp_idx;
+
+    #[test]
+    fn reflect101_keeps_bayer_phase() {
+        // -1->1, n->n-2: tap 与目标像素同奇偶相位 (calib P8/边缘)
+        assert_eq!(clamp_idx(-1, 6024), 1);
+        assert_eq!(clamp_idx(6024, 6024), 6022);
+        assert_eq!(clamp_idx(0, 6024), 0);
+        assert_eq!(clamp_idx(6023, 6024), 6023);
+        assert_eq!(clamp_idx(100, 6024), 100);
+        for v in [-1, 6024] {
+            assert_eq!(clamp_idx(v, 6024) & 1, v & 1);
+        }
     }
 }

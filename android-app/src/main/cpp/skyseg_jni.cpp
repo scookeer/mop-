@@ -16,11 +16,15 @@ std::string g_loaded_param;
 std::string g_loaded_bin;
 
 bool ensure_loaded(const std::string& param_path, const std::string& bin_path, bool use_vulkan) {
-    if (g_loaded && g_loaded_param == param_path && g_loaded_bin == bin_path) {
-        return true;
-    }
+    // v71: 同进程第二次推理必崩 (延时连跑第二趟崩在 mask_model 与
+    // mask_render 之间的 segmentSky, 无 Java CRASH 行 = native 崩溃/
+    // OOM 杀进程)。全局 Net 跨趟复用是唯一跨趟残留的 native 状态:
+    // 每趟 clear+重载 (模型仅 2.2MB, 加载远小于推理), 不跨趟保留
+    // extractor/blob 分配器状态。g_loaded* 仅作诊断保留。
+    (void)g_loaded; (void)g_loaded_param; (void)g_loaded_bin;
     g_skynet.clear();
     g_skynet.opt.use_vulkan_compute = use_vulkan;
+    g_skynet.opt.num_threads = 2; // v71: 须 load_param 前设; ex.set_num_threads 是 no-op (ncnn 警告实证), 旧代码实际全核推理
     g_skynet.opt.use_fp16_storage = true;
     g_skynet.opt.use_fp16_arithmetic = true;
     if (g_skynet.load_param(param_path.c_str()) != 0) {
@@ -104,7 +108,7 @@ Java_com_muse_starfieldstacker_NcnnSkySemanticSegmenter_nativeSegmentSky(
 
     ncnn::Extractor ex = g_skynet.create_extractor();
     ex.set_light_mode(true);
-    ex.set_num_threads(4);
+    ex.set_num_threads(2); // v71: 4->2 降推理峰值内存 (与重载一起防第二趟 OOM)
     if (ex.input("input.1", in) != 0) {
         return nullptr;
     }

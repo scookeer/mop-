@@ -1824,6 +1824,15 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
     {
         return Err("已开启主暗场相减 (dark_subtract) 但未选择暗场/偏置帧; 请先选暗场帧 (深空同曝光同温), 或关闭该开关。".into());
     }
+    // 主偏置相减 (默认开 = CFA 恒减现行语义; spec bias_subtract=0
+    // 或 env SF_BIAS_SUBTRACT=0 关: 偏置只扣平场/坏点不减亮场,
+    // P1 bias 恒减使 ds0 也掉帧的开关面)。恒读 spec 防连跑残留:
+    // 壳恒写 0/1, env 仅主机 A/B。
+    let bias_subtract = match std::env::var("SF_BIAS_SUBTRACT").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => spec.get_bool("bias_subtract", true),
+    };
     // 校准路径: v70 用户拍板默认旧 RGB 路径 (legacy), CFA 拜耳域
     // 为实验 opt-in (SF_CALIB_CFA=1/spec calib_cfa=1; 全量验证
     // M31 掉帧/过校正与 M42 边缘亮点两异常归因中); 显式要求
@@ -1838,11 +1847,15 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
     if calib_cfa_forced && !has_calib {
         return Err("已显式要求 CFA 校准 (SF_CALIB_CFA=1/calib_cfa=1) 但未选择暗场/偏置/平场帧; 请先选校准帧, 或去掉该要求。".into());
     }
+    // 残留审计: requested 从 spec/env 原始请求写 (不由 effective
+    // 反推), reason 区分显式关/缺键默认/env 强制。
+    let (calib_requested, calib_reason) = calib_requested_reason(spec);
     set_calib_diag(
         result,
         if !has_calib { "none" } else if calib_cfa { "cfa" } else { "rgb-legacy" },
         calib_counts,
         None,
+        Some((calib_requested, calib_reason)),
     );
     let mut prog2 = |d: i32, t: i32, s: &str| prog(d, t, s);
     // diag: 逐帧顺时针旋转角 (0=不旋转); 归一路径在 stack_mixed
@@ -1855,7 +1868,7 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
     // 同宽高比不同分辨率仍按旧口径报错 (不借旋转路径静默缩放)。
     if pure_group_needs_rotation(spec) {
         return stack_mixed(spec, result, &mut opt, w_spec, h_spec,
-            dark_subtract, calib_cfa, &ckpt_note, &out_prefix, true, &mut prog2);
+            dark_subtract, bias_subtract, calib_cfa, &ckpt_note, &out_prefix, true, &mut prog2);
     }
     if all_dng {
         let paths: Vec<PathBuf> = spec.frames.iter().map(|(_, p)| PathBuf::from(p)).collect();
@@ -1903,16 +1916,19 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
         let (mut csrc, note): (Box<dyn LinearSource>, String) = if calib_cfa {
             let (cal, note, defects) = build_calib_cfa(
                 &dark_paths, &bias_paths, &flat_paths, &src.probes, 0,
-                vignette, dark_subtract, &mut prog2)?;
+                vignette, dark_subtract, bias_subtract, &mut prog2)?;
             set_calib_diag(result, "cfa",
                 (dark_paths.len(), bias_paths.len(), flat_paths.len()),
-                Some(&cal.stats));
+                Some(&CalibDiag::from(&cal.stats)), None);
             light.cfa = Some(cal);
             light.defects = defects;
             (Box::new(light), note)
         } else {
             let (w, h) = (linear::LinearSource::width(&src), linear::LinearSource::height(&src));
-            let (cal, note, defects) = build_calib(&dark_paths, &bias_paths, &flat_paths, w, h, src.probes[0].orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
+            let (cal, note, defects, diag) = build_calib(&dark_paths, &bias_paths, &flat_paths, w, h, src.probes[0].orientation, vignette, &opt.temp_dir, dark_subtract, bias_subtract, &mut prog2)?;
+            set_calib_diag(result, "rgb-legacy",
+                (dark_paths.len(), bias_paths.len(), flat_paths.len()),
+                Some(&diag), None);
             light.defects = defects;
             (Box::new(calib::CalibSource::new(Box::new(light), std::sync::Arc::new(cal))), note)
         };
@@ -1959,16 +1975,19 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
                 let (mut csrc, note): (Box<dyn LinearSource>, String) = if calib_cfa {
                     let (cal, note, defects) = build_calib_cfa(
                         &dark_paths, &bias_paths, &flat_paths, &light_probes, 0,
-                        vignette, dark_subtract, &mut prog2)?;
+                        vignette, dark_subtract, bias_subtract, &mut prog2)?;
                     set_calib_diag(result, "cfa",
                         (dark_paths.len(), bias_paths.len(), flat_paths.len()),
-                        Some(&cal.stats));
+                        Some(&CalibDiag::from(&cal.stats)), None);
                     light.cfa = Some(cal);
                     light.defects = defects;
                     (Box::new(light), note)
                 } else {
-                    let (cal, note, defects) =
-                        build_calib(&dark_paths, &bias_paths, &flat_paths, w, h, light_orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
+                    let (cal, note, defects, diag) =
+                        build_calib(&dark_paths, &bias_paths, &flat_paths, w, h, light_orientation, vignette, &opt.temp_dir, dark_subtract, bias_subtract, &mut prog2)?;
+                    set_calib_diag(result, "rgb-legacy",
+                        (dark_paths.len(), bias_paths.len(), flat_paths.len()),
+                        Some(&diag), None);
                     light.defects = defects;
                     (Box::new(calib::CalibSource::new(Box::new(light), std::sync::Arc::new(cal))), note)
                 };
@@ -2000,7 +2019,7 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
         let r = linear::stack(&mut src, &opt, &mut prog2)?;
         finish_linear(result, r, &out_prefix)
     } else {
-        stack_mixed(spec, result, &mut opt, w_spec, h_spec, dark_subtract, calib_cfa, &ckpt_note, &out_prefix, false, &mut prog2)
+        stack_mixed(spec, result, &mut opt, w_spec, h_spec, dark_subtract, bias_subtract, calib_cfa, &ckpt_note, &out_prefix, false, &mut prog2)
     }
 }
 
@@ -2127,6 +2146,7 @@ fn stack_mixed(
     w_spec: i32,
     h_spec: i32,
     dark_subtract: bool,
+    bias_subtract: bool,
     calib_cfa: bool,
     ckpt_note: &str,
     out_prefix: &str,
@@ -2242,10 +2262,10 @@ fn stack_mixed(
             }
             let (cal, cal_note, defects) = build_calib_cfa(
                 &dark_paths, &bias_paths, &flat_paths, &light_probes, n_argb,
-                vignette, dark_subtract, &mut prog2)?;
+                vignette, dark_subtract, bias_subtract, &mut prog2)?;
             set_calib_diag(result, "cfa",
                 (dark_paths.len(), bias_paths.len(), flat_paths.len()),
-                Some(&cal.stats));
+                Some(&CalibDiag::from(&cal.stats)), None);
             note.push_str(&cal_note);
             src.set_cfa(Some(cal), defects);
             linear::stack(&mut src, opt, &mut prog2)
@@ -2260,9 +2280,12 @@ fn stack_mixed(
                     .find(|&o| o != 0)
                     .unwrap_or(1)
             };
-            let (cal, cal_note, defects) = build_calib(
+            let (cal, cal_note, defects, diag) = build_calib(
                 &dark_paths, &bias_paths, &flat_paths, src.w, src.h,
-                light_orientation, vignette, &opt.temp_dir, dark_subtract, &mut prog2)?;
+                light_orientation, vignette, &opt.temp_dir, dark_subtract, bias_subtract, &mut prog2)?;
+            set_calib_diag(result, "rgb-legacy",
+                (dark_paths.len(), bias_paths.len(), flat_paths.len()),
+                Some(&diag), None);
             note.push_str(&cal_note);
             if n_argb > 0 {
                 note.push_str("校准注明: 平场/主暗场按画布逐像素作用于全部帧, JPG 帧为已成像数据, 该校正对其为近似\n");
@@ -2832,38 +2855,121 @@ fn calib_cfa_mode(spec: &Spec) -> Result<(bool, bool), String> {
     }
 }
 
-/// diag 校准键 (恒写 calib_path; 有校准帧时带帧数, CFA 时带
-/// 坏点/平场统计): 界面/对账据此区分实际生效路径, 不静默。
+/// diag 校准统计 (CFA/legacy 统一口径, P6): legacy 此前无坏点/
+/// 平场 diag 键, 只能解析摘要; 现两路同键。flat_cc/clamped 无
+/// 平场时 None, diag 写 na 不写 0.0000 冒充数值。
+#[derive(Default)]
+struct CalibDiag {
+    dark_subtracted: bool,
+    bias_subtracted: bool,
+    hot: usize,
+    cold: usize,
+    flat_defects: usize,
+    rejected: bool,
+    flat_corner_center: Option<f64>,
+    flat_clamped: Option<i64>,
+    flat_smoothed: bool,
+    warnings: Vec<String>,
+}
+
+impl From<&calib::CfaStats> for CalibDiag {
+    fn from(st: &calib::CfaStats) -> Self {
+        CalibDiag {
+            dark_subtracted: st.dark_subtracted,
+            bias_subtracted: st.bias_subtracted,
+            hot: st.hot_defects,
+            cold: st.cold_defects,
+            flat_defects: st.flat_defects,
+            rejected: st.defects_rejected,
+            flat_corner_center: if st.has_flat {
+                Some(st.flat_corner_center)
+            } else {
+                None
+            },
+            flat_clamped: if st.has_flat {
+                Some(st.flat_clamped as i64)
+            } else {
+                None
+            },
+            flat_smoothed: st.flat_smoothed,
+            warnings: st.warnings.clone(),
+        }
+    }
+}
+
+/// diag 校准键 (恒写 calib_path/requested/effective; 有校准帧时
+/// 带帧数与坏点/平场统计, 两路同键): 界面/对账据此区分实际
+/// 生效路径, 不静默。
+/// spec/env 原始校准请求 + 原因码 (残留审计第3项):
+/// requested=cfa/legacy; reason=spec_on/spec_off(显式关)/
+/// spec_missing_default_legacy(缺键)/env_forced/env_off。
+fn calib_requested_reason(spec: &Spec) -> (&'static str, &'static str) {
+    if let Ok(v) = std::env::var("SF_CALIB_CFA") {
+        return match v.trim() {
+            "1" => ("cfa", "env_forced"),
+            _ => ("legacy", "env_off"),
+        };
+    }
+    match spec.get("calib_cfa") {
+        Some("1") => ("cfa", "spec_on"),
+        Some("0") => ("legacy", "spec_off"),
+        _ => ("legacy", "spec_missing_default_legacy"),
+    }
+}
+
 fn set_calib_diag(
     result: &mut JobResult,
     path: &str,
     counts: (usize, usize, usize),
-    stats: Option<&calib::CfaStats>,
+    stats: Option<&CalibDiag>,
+    requested: Option<(&str, &str)>,
 ) {
+    // 后续统计回填调用不带 requested: 保留首次写入的原始请求。
+    let prev_requested = result.kv.iter()
+        .find(|(k, _)| k == "calib_requested").map(|(_, v)| v.clone());
+    let prev_reason = result.kv.iter()
+        .find(|(k, _)| k == "calib_requested_reason").map(|(_, v)| v.clone());
     result.kv.retain(|(k, _)| !k.starts_with("calib_"));
     result.set("calib_path", path);
-    // v70: requested/effective 明示 (CFA 为实验 opt-in)
     result.set("calib_effective", path);
-    result.set(
-        "calib_requested",
-        match path {
-            "cfa" => "cfa(opt-in)",
-            "none" => "none",
-            _ => "legacy(default)",
-        },
-    );
+    let (req, reason) = match requested {
+        Some((r, why)) => (r.to_string(), why.to_string()),
+        None => (
+            prev_requested.unwrap_or_else(|| "legacy".to_string()),
+            prev_reason.unwrap_or_else(|| "spec_missing_default_legacy".to_string()),
+        ),
+    };
+    result.set("calib_requested", &req);
+    result.set("calib_requested_reason", &reason);
     result.set_i64("calib_dark_frames", counts.0 as i64);
     result.set_i64("calib_bias_frames", counts.1 as i64);
     result.set_i64("calib_flat_frames", counts.2 as i64);
     if let Some(st) = stats {
         result.set_i64("calib_dark_subtracted", if st.dark_subtracted { 1 } else { 0 });
         result.set_i64("calib_bias_subtracted", if st.bias_subtracted { 1 } else { 0 });
-        result.set_i64("calib_defects_hot", st.hot_defects as i64);
-        result.set_i64("calib_defects_cold", st.cold_defects as i64);
+        result.set_i64("calib_defects_hot", st.hot as i64);
+        result.set_i64("calib_defects_cold", st.cold as i64);
         result.set_i64("calib_defects_flat", st.flat_defects as i64);
-        result.set_i64("calib_defects_rejected", if st.defects_rejected { 1 } else { 0 });
-        result.set("calib_flat_corner_center", &format!("{:.4}", st.flat_corner_center));
-        result.set_i64("calib_flat_clamped", st.flat_clamped as i64);
+        result.set_i64("calib_defects_rejected", if st.rejected { 1 } else { 0 });
+        match st.flat_corner_center {
+            Some(cc) => result.set("calib_flat_corner_center", &format!("{:.4}", cc)),
+            None => result.set("calib_flat_corner_center", "na"),
+        }
+        match st.flat_clamped {
+            Some(c) => result.set_i64("calib_flat_clamped", c),
+            None => result.set("calib_flat_clamped", "na"),
+        }
+        result.set_i64("calib_flat_smoothed", if st.flat_smoothed { 1 } else { 0 });
+        result.set_i64("calib_warning_count", st.warnings.len() as i64);
+        result.set(
+            "calib_warnings_b64",
+            &b64_encode(st.warnings.join("\n").as_bytes()),
+        );
+    } else {
+        // 无校准帧也恒写 (残留审计): 空串/0 与缺键可区分,
+        // 对账不靠键缺失猜无警告。
+        result.set_i64("calib_warning_count", 0);
+        result.set("calib_warnings_b64", "");
     }
 }
 
@@ -2914,6 +3020,7 @@ fn build_calib_cfa(
     n_argb: usize,
     vignette: bool,
     dark_subtract: bool,
+    bias_subtract: bool,
     prog: &mut linear::Prog,
 ) -> Result<
     (
@@ -3001,22 +3108,34 @@ fn build_calib_cfa(
         }
     }
     let light = &light_eff;
+    // 电平警告阈值 >4DN (P8): LibRaw cblack 遮蔽像素估计逐帧抖动
+    // ±3DN, 旧 1.0DN 阈值必然误报且只打印 [0][0] 看似自相矛盾。
     if light_probes.iter().any(|p| {
         (p.white_level - light.white_level).abs() > 0.01 * light.white_level
             || p.black.iter().flatten().zip(light.black.iter().flatten())
-                .any(|(a, b)| *a > 0.0 && (a - b).abs() > 1.0)
+                .any(|(a, b)| *a > 0.0 && (a - b).abs() > 4.0)
     }) {
         note.push_str("校准注明: RAW 亮场间黑/白电平不一致 (可能不同机身/ISO), CFA 主帧按首帧电平校准, 请确认同机同 ISO\n");
     }
     for (what, m) in [("暗场", &dark_m), ("偏置", &bias_m), ("平场", &flat_m)] {
         if let Some((_, p)) = m {
+            let black_max_diff = p
+                .black
+                .iter()
+                .flatten()
+                .zip(light.black.iter().flatten())
+                .filter(|(a, b)| **a > 0.0 && **b > 0.0)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f64, f64::max);
             if (p.white_level - light.white_level).abs() > 0.01 * light.white_level
-                || p.black.iter().flatten().zip(light.black.iter().flatten())
-                    .any(|(a, b)| *a > 0.0 && *b > 0.0 && (a - b).abs() > 1.0)
+                || black_max_diff > 4.0
             {
                 note.push_str(&format!(
-                    "{}黑/白电平与亮场不一致 (black {:.0} vs {:.0}, white {:.0} vs {:.0}): 可能不同 ISO/机身, 校准精度受影响\n",
-                    what, p.black[0][0], light.black[0][0], p.white_level, light.white_level
+                    "{}黑/白电平与亮场不一致 (black 四相位 {:.0}/{:.0}/{:.0}/{:.0} vs {:.0}/{:.0}/{:.0}/{:.0}, 最大差 {:.0} DN, white {:.0} vs {:.0}): 可能不同 ISO/机身, 校准精度受影响\n",
+                    what,
+                    p.black[0][0], p.black[0][1], p.black[1][0], p.black[1][1],
+                    light.black[0][0], light.black[0][1], light.black[1][0], light.black[1][1],
+                    black_max_diff, p.white_level, light.white_level
                 ));
             }
             if p.orientation != light.orientation {
@@ -3039,6 +3158,7 @@ fn build_calib_cfa(
         (dark.len(), bias.len(), flat.len()),
         light,
         dark_subtract,
+        bias_subtract,
         scale,
     )?;
     let st = &cal.stats;
@@ -3057,15 +3177,37 @@ fn build_calib_cfa(
     }
     if st.bias_subtracted {
         note.push_str(&format!(
-            "主偏置相减: 已启用 ({} 张 CFA 主偏置逐像素扣除, 基底中位相位 DN={:.1}/{:.1}/{:.1}/{:.1})\n",
+            "主偏置相减: 已启用 ({} 张 CFA 主偏置逐像素扣除, 基底中位相位 DN={:.1}/{:.1}/{:.1}/{:.1}{})\n",
             bias.len(),
             st.subtract_phase_median[0], st.subtract_phase_median[1],
-            st.subtract_phase_median[2], st.subtract_phase_median[3]
+            st.subtract_phase_median[2], st.subtract_phase_median[3],
+            if dark_subtract && dark.is_empty() {
+                "; 注: 已开 dark_subtract 但无暗场帧, 本次以主偏置相减代替, 暗电流/辉光未扣除"
+            } else {
+                ""
+            }
         ));
     } else if !bias.is_empty() && st.dark_subtracted {
+        // P7: 无平场时不得误报偏置用于平场扣偏置
         note.push_str(&format!(
-            "偏置: {} 张, 已用于平场扣偏置 (亮场减暗场已含偏置, 不重复扣除)\n",
-            bias.len()
+            "偏置: {} 张, {} (亮场减暗场已含偏置, 不重复扣除)\n",
+            bias.len(),
+            if flat.is_empty() {
+                "未单独扣除"
+            } else {
+                "已用于平场扣偏置"
+            }
+        ));
+    } else if !bias.is_empty() {
+        note.push_str(&format!(
+            "偏置: {} 张, 主偏置相减已关闭 (bias_subtract=0; 偏置{}不减亮场{}\n",
+            bias.len(),
+            if flat.is_empty() { "仅坏点检测, " } else { "已用于平场扣偏置, " },
+            if dark_subtract && dark.is_empty() {
+                "; 已开 dark_subtract 但无暗场帧且偏置相减关闭, 本次无 subtract 扣除)"
+            } else {
+                ")"
+            }
         ));
     }
     if !flat.is_empty() {
@@ -3087,9 +3229,19 @@ fn build_calib_cfa(
         if range > 0.0 && st.flat_phase_mean_signal.iter().any(|&v| v as f64 > 0.9 * range) {
             note.push_str("平场警告: 相位信号均值接近白电平, 平场可能饱和, 归一精度受影响 (建议降低平场曝光)\n");
         }
+        if st.flat_smoothed {
+            note.push_str(&format!(
+                "平场注明: flat_norm 图样 sigma={:.1}% 超 1%, 已同相位 3x3 平滑压图样 (低频暗角保留, 尘影边缘略抹宽)\n",
+                st.flat_norm_sigma * 100.0
+            ));
+        }
         if vignette && light_probes.iter().any(|p| !p.gain_maps.is_empty()) {
             note.push_str("暗角增益图: 已跳过 (平场已含暗角, 防双重校正)\n");
         }
+    }
+    for w in &st.warnings {
+        note.push_str(w);
+        note.push('\n');
     }
     let total_defects = st.hot_defects + st.cold_defects + st.flat_defects;
     if st.defects_rejected {
@@ -3124,8 +3276,9 @@ fn build_calib(
     vignette: bool,
     temp_dir: &Path,
     dark_subtract: bool,
+    bias_subtract: bool,
     prog: &mut linear::Prog,
-) -> Result<(calib::Calib, String, Option<std::sync::Arc<Vec<u32>>>), String> {
+) -> Result<(calib::Calib, String, Option<std::sync::Arc<Vec<u32>>>, CalibDiag), String> {
     // 内存预检: 主帧是全分辨率 f32 三平面, 大像素校准 (如 50MP
     // 平场+偏置约 1.2 GB) 此前无任何判断, 可能被系统杀掉。
     // 条带 samples 已封顶、校准本身单线程, 无并行可降; 超预算
@@ -3190,6 +3343,7 @@ fn build_calib(
         budget / (1024 * 1024)
     );
     let mut defects = None;
+    let mut diag = CalibDiag::default();
     let (src, what) = if !dark.is_empty() { (dark, "暗场") } else { (bias, "偏置") };
     if !src.is_empty() {
         stage(src.len(), &format!("{}帧", what));
@@ -3202,6 +3356,8 @@ fn build_calib(
             format!("找到 {} 个固定热像素, 已在原始数据上用同色邻点修补", d.list.len())
         };
         note.push_str(&format!("{}校正: {} 张, {}\n", what, src.len(), state));
+        diag.hot = d.list.len();
+        diag.rejected = d.rejected;
         if !d.rejected && !d.list.is_empty() {
             defects = Some(std::sync::Arc::new(d.list));
         }
@@ -3214,7 +3370,9 @@ fn build_calib(
         note.push_str(&cache_note);
         Some(m)
     };
-    if dark_subtract {
+    if dark_subtract && dark.is_empty() && !bias_subtract {
+        note.push_str("校准注明: 已开 dark_subtract 但无暗场帧且主偏置相减已关闭 (bias_subtract=0), 本次无 subtract 扣除\n");
+    } else if dark_subtract {
         // 主暗场全量相减: 优先暗场主帧 (含偏置+暗电流+辉光), 无暗场
         // 时用偏置主帧 (只扣偏置图样)。鲁棒主帧与平场同口径。
         let (paths, what) = if !dark.is_empty() { (dark, "暗场") } else { (bias, "偏置") };
@@ -3226,19 +3384,96 @@ fn build_calib(
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(1.0);
         let base = cal.set_dark_full(&m, scale);
+        if what == "暗场" {
+            diag.dark_subtracted = true;
+        } else {
+            diag.bias_subtracted = true;
+        }
         note.push_str(&format!(
-            "主{}相减: 已启用 ({} 张鲁棒主帧全量扣除, scale={:.3}, 基底中位 R/G/B={:.5}/{:.5}/{:.5}; 坏点修补照常)\n",
-            what, paths.len(), scale, base[0], base[1], base[2]
+            "主{}相减: 已启用 ({} 张鲁棒主帧全量扣除, scale={:.3}, 基底中位 R/G/B={:.5}/{:.5}/{:.5}; 坏点修补照常{})\n",
+            what, paths.len(), scale, base[0], base[1], base[2],
+            if what == "偏置" {
+                "; 注: 已开 dark_subtract 但无暗场帧, 本次以主偏置相减代替, 暗电流/辉光未扣除"
+            } else {
+                ""
+            }
+        ));
+        // P4 错选守卫: 正常暗/偏基底中位约 0.001 量级, 选成平场/
+        // 亮场时 0.05-0.08 (排查实测), >0.02 警告不静默。
+        let worst = base.iter().fold(f32::MIN, |a, &b| a.max(b));
+        if worst > 0.02 {
+            diag.warnings.push(format!(
+                "校准警告: 主{}基底中位 {:.4} 异常高 (>0.02), {}帧可能选错 (如选成平场/亮场或已饱和), 请检查校准帧",
+                what, worst, what
+            ));
+        }
+    }
+    // P7: legacy 偏置语义明示 (永不单独减亮场, 只扣平场/坏点;
+    // ds1 无暗场时以主偏置相减代替已在上注明)
+    if !bias.is_empty() && !diag.bias_subtracted {
+        note.push_str(&format!(
+            "偏置: {} 张, {} (legacy 路径偏置不单独扣除亮场{}\n",
+            bias.len(),
+            if flat.is_empty() {
+                "仅坏点检测"
+            } else {
+                "已用于平场扣偏置"
+            },
+            if diag.dark_subtracted {
+                ", 减暗场已含偏置)"
+            } else {
+                ")"
+            }
         ));
     }
     if !flat.is_empty() {
         stage(flat.len(), "平场帧");
         let (fm, cache_note) = master(flat, "平场帧")?;
         note.push_str(&cache_note);
-        cal.set_flat(&fm, bias_m.as_ref());
-        note.push_str(&format!("平场校正: 已启用 ({} 张平场, 鲁棒主帧 + 16 px 粗网格增益)\n", flat.len()));
+        let fst = cal.set_flat(&fm, bias_m.as_ref());
+        // P5: 平场全无效 (全黑/选成偏置帧) 不静默中性化报已启用,
+        // 与 CFA 同输入报错对齐。
+        if fst.valid_frac <= 0.0 {
+            return Err("平场信号全无效 (扣偏置后无正信号格): 平场可能全黑或选成了偏置/暗场帧; 请检查平场曝光与帧组, 或去掉平场帧。".into());
+        }
+        diag.flat_corner_center = fst.corner_center;
+        if let Some(cc) = fst.corner_center {
+            if cc < 0.80 {
+                diag.warnings.push(format!(
+                    "平场警告: 平场角/中心={:.3} (<0.80), 角衰减过深, 可能选错平场或与亮场暗角不一致致角部过校正, 请确认平场光源/几何与拍摄一致",
+                    cc
+                ));
+            }
+        }
+        note.push_str(&format!(
+            "平场校正: 已启用 ({} 张平场, 鲁棒主帧 + 16 px 粗网格增益{}\n",
+            flat.len(),
+            match fst.corner_center {
+                Some(cc) => format!(", 角/中心={:.3})", cc),
+                None => ")".to_string(),
+            }
+        ));
     }
-    Ok((cal, note, defects))
+    // P2 张数警告 (legacy 同口径)
+    for (what, n) in [("暗场", dark.len()), ("偏置", bias.len()), ("平场", flat.len())] {
+        if n == 1 || n == 2 {
+            diag.warnings.push(format!(
+                "校准警告: {}只有 {} 张, 主帧图样噪声大, 建议至少 8 张同条件校准帧",
+                what, n
+            ));
+        }
+    }
+    if diag.hot > 20_000 {
+        diag.warnings.push(format!(
+            "校准警告: 坏点 {} 个异常多, 可能是校准帧张数不足/噪声过大而非真坏点, 请增加校准帧或检查帧组",
+            diag.hot
+        ));
+    }
+    for w in &diag.warnings {
+        note.push_str(w);
+        note.push('\n');
+    }
+    Ok((cal, note, defects, diag))
 }
 
 fn finish_linear(
@@ -3262,13 +3497,14 @@ fn finish_linear(
         result.set("drizzle_jitter_std_y", &format!("{:.3}", r.drizzle_jitter_std[1]));
         result.set_i64("drizzle_phase_bins", r.drizzle_phase_bins as i64);
     }
-    if r.spcc_requested {
-        result.set_i64("spcc_requested", 1);
-        let effective = r.spcc_label == "gaia-bprp-regression"
-            || r.spcc_label == "approx-starcolor-not-spcc";
-        result.set_i64("spcc_effective", if effective { 1 } else { 0 });
-        result.set("spcc_unavailable_reason", &r.spcc_unavailable_reason);
-    }
+    // SPCC diag 恒写 (残留审计, 与 HDR 口径一致): 关时
+    // requested=0/effective=0, 不靠缺键猜未开。
+    result.set_i64("spcc_requested", if r.spcc_requested { 1 } else { 0 });
+    let spcc_effective = r.spcc_requested
+        && (r.spcc_label == "gaia-bprp-regression"
+            || r.spcc_label == "approx-starcolor-not-spcc");
+    result.set_i64("spcc_effective", if spcc_effective { 1 } else { 0 });
+    result.set("spcc_unavailable_reason", &r.spcc_unavailable_reason);
     if !r.spcc_label.is_empty() {
         result.set("spcc_label", &r.spcc_label);
         result.set_i64("spcc_solved", if r.spcc_solved { 1 } else { 0 });

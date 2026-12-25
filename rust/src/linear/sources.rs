@@ -120,6 +120,10 @@ pub trait LinearSource: Send + Sync {
         Ok(())
     }
     fn end_frame(&mut self);
+    /// 检测/对齐相位开关 (calib 排查 P1): true 时校准帧源只除
+    /// 平场不减 subtract (主帧图样噪声不注入检测星表), 累积
+    /// 相位切回 false 全校准。无校准帧源默认无操作。
+    fn set_calib_detect(&mut self, _detect: bool) {}
     /// v3.1.5: 派生一个状态独立的同类帧源 (供并行 worker 各持
     /// 一份); None = 不支持, 调用方回退串行。
     fn fork(&self) -> Option<Box<dyn LinearSource>> {
@@ -455,6 +459,11 @@ impl LinearSource for DngSource {
         self.full_f32 = None;
         self.region_f32 = None;
         self.bytes.clear();
+    }
+    fn set_calib_detect(&mut self, detect: bool) {
+        if let Some(cfa) = &self.cfa {
+            cfa.set_detect_mode(detect);
+        }
     }
     fn fork(&self) -> Option<Box<dyn LinearSource>> {
         Some(Box::new(DngSource {
@@ -1456,6 +1465,21 @@ impl LinearSource for MixedSource {
         self.cur_kind = -1;
         self.cur_local = -1;
         self.end_subs();
+    }
+    fn set_calib_detect(&mut self, detect: bool) {
+        if let Some(d) = &mut self.dng {
+            d.set_calib_detect(detect);
+        }
+        #[cfg(feature = "camraw")]
+        if let Some(r) = &mut self.raw {
+            r.set_calib_detect(detect);
+        }
+        // 归一帧缓存含校准后平面: 相位切换必须清, 否则检测相位
+        // (不减 subtract) 的缓存帧被累积相位复用。
+        let mut cache = self.scaled_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.slots.clear();
+        cache.bytes = 0;
+        self.cur_scaled = None;
     }
     fn fork(&self) -> Option<Box<dyn LinearSource>> {
         let dng = self.dng.as_ref().map(|d| DngSource {

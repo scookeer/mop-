@@ -649,6 +649,7 @@ class MainActivity : ComponentActivity() {
                     "exposure_match" to bool("exposureMatch"),
                     "hdr_bracket" to bool("hdrBracket"),
                     "dark_subtract" to bool("darkSubtract"),
+                    "bias_subtract" to if (request.options.containsKey("biasSubtract")) bool("biasSubtract") else true,
                     // 旧任务快照无此键 = 当时深空档未启用, 恢复时保持关, 不套用新默认开
                     "tone_deepsky" to bool("toneDeepsky"),
                     "fast" to bool("fastMode")
@@ -1903,6 +1904,7 @@ class MainActivity : ComponentActivity() {
         lastSemanticW = 0
         lastSemanticH = 0
         return try {
+            CrashLog.mark("AI 语义分割调用前")
             val prior = skySemanticSegmenter.segmentSky(base)
             if (prior != null) {
                 prior.writeLittleEndianTo(semFile)
@@ -2296,7 +2298,11 @@ class MainActivity : ComponentActivity() {
         opt.darkSubtract = effective.darkSubtract
         opt.toneDeepsky = effective.toneDeepsky
         opt.rejectWinsor = effective.rejectWinsor
-        opt.calibCfa = effective.calibCfa
+        // v71: CFA 默认开但只在选了校准帧时触发; 无帧自动跳过
+        // (spec 仍恒写 calib_cfa=0, 不报错、不静默假装校准)。
+        opt.calibCfa = effective.calibCfa &&
+            (calibDark.isNotEmpty() || calibBias.isNotEmpty() || calibFlat.isNotEmpty())
+        opt.biasSubtract = effective.biasSubtract
         opt.drizzleScale = effective.drizzleScale
         opt.drizzlePixfrac = effective.drizzlePixfrac
         if (effective.spcc) {

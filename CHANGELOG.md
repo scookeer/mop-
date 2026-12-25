@@ -1,3 +1,10 @@
+## v71.0.0 (versionCode 447, crate 6.13.0)
+- 延时同进程第二趟必崩修复: AI skyseg 全局 ncnn Net 每趟 clear+重载、opt.num_threads=2 在 load 前设置 (旧 set_num_threads 为 no-op 实际全核推理, 主机峰值 RSS 1011->673MB); 延时 AI 先验按参考帧 uri+画布缓存, 同序列连跑不二次推理; 两处 segmentSky 前后加 CrashLog MARK。地景堆栈同风险面同覆盖。
+- calib CFA 修复轮 P1-P8+边缘: 检测/对齐与累积分离 (检测不减 subtract 防图样噪声掉帧, M31 valid 22->27); 主偏置相减可关 (spec 恒写); flat_norm sigma>1% 自适应平滑; 坏点阈值含主帧 sigma+张数/坏点/clamp 警告; n=3/4 对称截尾; 错选守卫 (subtract 基底/flat 角中心比警告, legacy 全无效平场显式报错); diag 统一键+requested/effective+warnings_b64; 摘要文案修正; 电平警告阈值 4DN; demosaic 边缘 tap reflect101 (M42 dist0 2859->9、magenta 666->0)。
+- 用户拍板 (2026-12-25): CFA 有校准帧时默认开 (无帧自动跳过不报错, 开关保留可关回 legacy, spec calib_cfa 恒写 0/1); flat 不做增益钳制, 过校正靠警告+平场须同场次提示 (跨组借平场 cc1.200 已警告明示); enhance 外圈 2px 排除不做 (dist0 已个位数); 无校准锚按量级判定 (interior meanabs 0.078-0.109/255, anchor-m45 dist0 54->241 注记保留)。
+- 残留审计第1项两处低风险修复: dark_subtract 改恒写 0/1 (与 tone_deepsky/reject_winsor/calib_cfa/bias_subtract 同族防同进程残留); 延时 AI 先验缓存键加内容标识 (文件大小+mtime, 同 uri 替换不误命中)。
+- 验证与未验项见交付 REPORT.md / CHECKLIST.md (真机闭环由用户按清单做; 残留审计其余项与地景 lin 补算结果待回)。
+
 ## v70.0.0 (versionCode 446, crate 6.12.0)
 - 大版本合并 (2026-12-24 用户拍板): UI 全面改版方案甲任务向导式 (首页三组大卡/二级模式手选/三步向导/参数五折叠组带说明与危险警告/运行锁定/参数持久化/长按单张对比/历史缩略卡; workflowId 不重编号, 延时=7、窄带 5 隐藏、彗星 6); 进阶延时摄影 (星点对齐稳定+地面冻结+去闪烁+MediaCodec MP4, 闪烁修复为最终画布测光 log 域均值窗多遍迭代+死区); 全景与延时合成前台服务保活; 深空调性同进程连跑串扰修复 (恒写 0/1+env 残留守卫+连跑回归测试)。
 - 审计 Phase2/3 五项合入 (全量验证后按用户定版默认): posts 7372 行拆 13 模块等值重构 (MAD 全局默认关; pxboost 死默认统一为 0、ASINH_B 单一基数 21+亮天空标定偏移 +2, 输出不变); variance Winsorized 拒绝合入默认关 (legacy 保锚, 高级选项实验入口, requested/effective 明示); detect 线性半分高分辨检测默认开 (残差六组大降, 镇安残差反升终图持平盯防); calib CFA 拜耳域逐像素校准合入实验 opt-in (默认 legacy RGB 路径, M31 掉帧/过校正与 M42 边缘亮点两异常归因中, 界面明示); resample Lanczos-3 合入策略 A (深空档默认 lanczos3、地景/纯天空非深空档 bilinear, diag 明示实际核)。

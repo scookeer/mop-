@@ -92,6 +92,12 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
 
     private var pendingHistory: PendingHistory? = null
 
+    // v71: AI semantic 先验缓存 (参考帧 uri + 画布尺寸为键)。同序列
+    // 连跑第二趟直接复用, 不再二次调用 ncnn 推理 (同进程第二次
+    // segmentSky 为真机必崩点, 见 skyseg_jni.cpp 说明)。
+    private var lastPriorKey: String? = null
+    private var lastPrior: SemanticSkyPrior? = null
+
     fun consumePendingHistory(): PendingHistory? {
         val pending = pendingHistory
         pendingHistory = null
@@ -368,7 +374,12 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 val maskResult = estimateSkyMask(
                     app, dir, refCover, horizonOffsetFrac,
-                    paintFile, paintW, paintH, paintFormat, paintWeight
+                    paintFile, paintW, paintH, paintFormat, paintWeight,
+                    priorKey = run {
+                        val (sizeBytes, modifiedMs) = querySizeAndMtime(app, sampled[refIndex])
+                        TimelapseRules.priorKey(
+                            sampled[refIndex].toString(), sizeBytes, modifiedMs, canvasW, canvasH)
+                    }
                 )
                 skyMask = maskResult.first
                 groundNote = maskResult.second
@@ -706,6 +717,47 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * 参考帧内容标识: 文件大小 (OpenableColumns.SIZE) + mtime
+     * (MediaStore DATE_MODIFIED 秒 / SAF last_modified 毫秒, 两列
+     * 都试)。provider 不支持或查不到时对应项 -1 (键仍含 uri+
+     * 画布, 同 uri 替换且无大小/mtime 的极端情形残留风险如实)。
+     */
+    private fun querySizeAndMtime(app: Application, uri: Uri): Pair<Long, Long> {
+        var size = -1L
+        var mtime = -1L
+        val projections = listOf(
+            arrayOf(
+                android.provider.OpenableColumns.SIZE,
+                android.provider.MediaStore.MediaColumns.DATE_MODIFIED
+            ),
+            arrayOf(
+                android.provider.OpenableColumns.SIZE,
+                android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED
+            ),
+            arrayOf(android.provider.OpenableColumns.SIZE)
+        )
+        for (proj in projections) {
+            try {
+                app.contentResolver.query(uri, proj, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val si = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                        if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                        val di = c.getColumnIndex(
+                            android.provider.MediaStore.MediaColumns.DATE_MODIFIED)
+                        if (di >= 0 && !c.isNull(di)) mtime = c.getLong(di) * 1000L
+                        val li = c.getColumnIndex(
+                            android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                        if (li >= 0 && !c.isNull(li)) mtime = c.getLong(li)
+                    }
+                }
+            } catch (ignored: Throwable) {
+            }
+            if (size >= 0 && mtime >= 0) break
+        }
+        return size to mtime
+    }
+
+    /**
      * 引擎地景蒙版 (画布分辨率): maskModel + maskRender, 带 AI semantic
      * 先验与手动涂抹 (与地景堆栈同一链)。失败时回退地平线直线蒙版并
      * 在 note 明示, 不静默。返回 (天空蒙版 天空=1, 口径说明)。
@@ -719,7 +771,8 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
         paintW: Int,
         paintH: Int,
         paintFormat: Int,
-        paintWeight: Float
+        paintWeight: Float,
+        priorKey: String = ""
     ): Pair<FloatArray?, String> {
         val w = refCover.width
         val h = refCover.height
@@ -738,8 +791,19 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
             var semW = 0
             var semH = 0
             try {
-                val prior = NcnnSkySemanticSegmenter(app, useVulkan = false)
-                    .segmentSky(refCover)
+                val cached = if (TimelapseRules.priorCacheHit(priorKey, lastPriorKey, lastPrior != null)) lastPrior else null
+                val prior = cached ?: run {
+                    CrashLog.mark("延时 AI 语义分割调用前")
+                    val p = NcnnSkySemanticSegmenter(app, useVulkan = false)
+                        .segmentSky(refCover)
+                    CrashLog.mark("延时 AI 语义分割返回 prior=${p != null}")
+                    if (p != null && priorKey.isNotEmpty()) {
+                        lastPriorKey = priorKey
+                        lastPrior = p
+                    }
+                    p
+                }
+                if (cached != null) CrashLog.mark("延时 AI 语义先验复用缓存")
                 if (prior != null) {
                     semFile = File(dir, "tl-mask-semantic.f32")
                     prior.writeLittleEndianTo(semFile)

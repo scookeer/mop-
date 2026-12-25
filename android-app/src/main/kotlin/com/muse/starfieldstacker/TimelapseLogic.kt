@@ -77,6 +77,22 @@ object TimelapseRules {
         groundFreeze = state.options["tl_ground_freeze"] ?: true
     )
 
+    /**
+     * v71 AI 先验缓存键: 参考帧 uri + 内容标识 (文件大小+mtime,
+     * 残留审计第1项; provider 拿不到时为 -1) + 画布尺寸。
+     * 同 uri 文件被替换 (大小/mtime 变) 不得误命中旧先验。
+     */
+    fun priorKey(uri: String, sizeBytes: Long, modifiedMs: Long, canvasW: Int, canvasH: Int): String =
+        "$uri|$sizeBytes|$modifiedMs|${canvasW}x$canvasH"
+
+    /**
+     * v71 AI 先验缓存命中判定 (同进程连跑回归): 同键且有缓存先验
+     * 才复用, 避免同进程第二次 ncnn 推理 (真机延时连跑第二趟
+     * 必崩点)。空键永不命中。
+     */
+    fun priorCacheHit(key: String, lastKey: String?, hasPrior: Boolean): Boolean =
+        key.isNotEmpty() && key == lastKey && hasPrior
+
     /** 抽帧后输出帧数 (下标 0, stride, 2*stride, ...)。 */
     fun outputCount(selectedCount: Int, stride: Int): Int =
         if (selectedCount <= 0) 0 else (selectedCount - 1) / max(1, stride) + 1

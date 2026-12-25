@@ -762,6 +762,11 @@ impl LinearSource for CameraRawSource {
         self.full_f32 = None;
         self.region_f32 = None;
     }
+    fn set_calib_detect(&mut self, detect: bool) {
+        if let Some(cfa) = &self.cfa {
+            cfa.set_detect_mode(detect);
+        }
+    }
     fn fork(&self) -> Option<Box<dyn LinearSource>> {
         Some(Box::new(self.forked()))
     }

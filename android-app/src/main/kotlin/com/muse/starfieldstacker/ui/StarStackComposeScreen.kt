@@ -1190,10 +1190,20 @@ Text("校准帧在第①步选图页的折叠槽里选（暗/偏/平各显张数
                 warning = if (state.options["reject_winsor"] == true)
                     "实验项已开：弱星可能变少、耗时增加；摘要会明示实际拒绝路径。" else null,
                 enabled = !locked)
-            ToggleRow("CFA 拜耳域校准（实验）", "calib_cfa", state, onBooleanOption,
-                description = "关（默认）：旧 RGB 路径校准（去马赛克后暗场+粗平场）。开：去马赛克前逐像素减暗/偏、除全分辨率平场，角部均匀性更好、内存更低；但全量验证发现两处异常待归因：个别组有效帧减少并过校正（M31 valid 27→22）、边缘孤立亮点增多（M42）。无校准帧时开启会明确报错。",
-                warning = if (state.options["calib_cfa"] == true)
-                    "实验项已开：请核对摘要校准路径与有效帧数，异常时关掉回默认路径。" else null,
+            ToggleRow("CFA 拜耳域校准", "calib_cfa", state, onBooleanOption,
+                description = "开（默认）：选了暗/偏/平校准帧时，去马赛克前逐像素减暗/偏、除全分辨率平场，角部均匀性更好；检测/对齐阶段自动不减 subtract 防临界帧掉帧，错选校准帧会警告。无校准帧时自动跳过、不报错。关：旧 RGB 路径校准（去马赛克后暗场+粗平场）。平场须与亮场同场次、同镜头同焦距拍摄，跨场次借用平场可能过校正（摘要警告会明示）。",
+                warning = when {
+                    state.options["calib_cfa"] == false ->
+                        "CFA 校准已关：将走旧 RGB 校准路径，角部均匀性与坏点处理弱于 CFA 路径。"
+                    state.calibDarkCount + state.calibBiasCount + state.calibFlatCount == 0 ->
+                        "CFA 校准已开但未选校准帧：本次将自动跳过校准（不报错）。要校准请在第①步选暗场/偏置/平场帧。"
+                    else -> null
+                },
+                enabled = !locked)
+            ToggleRow("主偏置相减", "bias_subtract", state, onBooleanOption,
+                description = "开（默认）：CFA 校准时主偏置逐像素扣除亮场。关：偏置只用于平场扣偏置与坏点检测、不减亮场（主暗场相减开启且有暗场时不受影响，减暗已含偏置）。检测/对齐阶段引擎已自动不减 subtract 防临界帧掉帧，此开关管累积阶段是否减偏置。",
+                warning = if (state.options["bias_subtract"] == false)
+                    "主偏置相减已关：亮场偏置图样将保留在成片中，摘要会明示。" else null,
                 enabled = !locked)
             ToggleRow("HDR 包围曝光合成", "hdr_bracket", state, onBooleanOption,
                 description = "开：高光由短曝帧补、暗部由长曝帧供，包围曝光不削顶（建议中间曝光帧排第一）；关：按普通堆栈合成，亮部可能过曝成纯白。",

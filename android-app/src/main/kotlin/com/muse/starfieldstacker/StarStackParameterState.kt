@@ -93,7 +93,7 @@ data class StarStackParameterState(
         val booleanKeys = setOf(
             "gradient", "meteor", "purity", "fast", "ground_denoise", "quality_reject",
             "quality_weight", "normalize_bg", "exposure_match", "hdr_bracket",
-            "dark_subtract", "tone_deepsky", "spcc", "reject_winsor", "calib_cfa",
+            "dark_subtract", "bias_subtract", "tone_deepsky", "spcc", "reject_winsor", "calib_cfa",
             // v70 第④期幽灵键定性: clip_chroma_guard 给开关 (见 defaultOptions 注)
             "clip_chroma_guard",
             // 进阶延时摄影开关 (只在 workflowId=7 生效, 堆栈 Policy 不读):
@@ -123,9 +123,14 @@ data class StarStackParameterState(
             // v70 审计 B-07 Winsorized 拒绝: 默认关 (legacy 保锚,
             // 全量验证 M45 prom40 188->165 存疑), 高级选项显式开。
             "reject_winsor" to false,
-            // v70 审计 calib CFA 拜耳域校准: 默认关 (legacy RGB 路径),
-            // 实验 opt-in (M31 掉帧/过校正、M42 边缘亮点归因中)。
-            "calib_cfa" to false,
+            // v71 calib 修复轮后 CFA 拜耳域校准默认开 (用户拍板):
+            // 仅在选了校准帧时实际触发 (MainActivity 门控), 无帧自动
+            // 跳过不报错; 关回 legacy RGB 路径。旧存档已持久化的
+            // false 保持用户原选择, 不强制迁移。
+            "calib_cfa" to true,
+            // calib 修复轮: 主偏置相减默认开 (CFA 恒减现行语义),
+            // 可关 (偏置只扣平场/坏点); 旧存档无此键读回默认开。
+            "bias_subtract" to true,
             // v70 第④期: clip_chroma_guard 原为幽灵键 (Policy 读 options 但
             // 状态里没有, 恒 true)。与 cubic 不同, 它关时 NativeEngine 真下发
             // clip_chroma_guard=0、引擎默认开, 开关能如实表达, 故给开关不清状态:
