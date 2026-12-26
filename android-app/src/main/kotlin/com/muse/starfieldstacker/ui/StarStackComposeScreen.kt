@@ -75,6 +75,9 @@ data class StarStackComposeUiState(
     val mode: Int = 0,
     val horizon: Float = 0.5f,
     val maskPreviewBitmap: Bitmap? = null,
+    /** TIFF 口径预览 (按当前口径解码的显示图) 与判定说明; 非 TIFF 组为空。 */
+    val tiffPreviewBitmap: Bitmap? = null,
+    val tiffDomainNote: String = "",
     val maskInfoText: String = "选择照片后生成天空蒙版预览",
     val options: Map<String, Boolean> = emptyMap(),
     val choices: Map<String, Int> = emptyMap(),
@@ -1123,6 +1126,38 @@ SectionCard("参数") {
         ChoiceRow("彩噪抑制", "chroma_nr", listOf("标准", "加强"), state, onChoiceOption,
             description = "标准：常规抑制彩色噪点；加强：彩噪更少，但星点与星云的真实颜色也会被压淡。",
             enabled = !locked)
+    }
+
+    // TIFF 整组才出现口径选择: Siril 等天文软件线性 TIFF16 挂 sRGB
+    // ICC 靠文件头分不出来, 自动判定+手动覆盖, 预览亮度即时反映。
+    val isTiffGroup = state.photoNames.isNotEmpty() && state.photoNames.all {
+        val n = it.lowercase()
+        n.endsWith(".tif") || n.endsWith(".tiff")
+    }
+    if (isTiffGroup) {
+        ParamGroup("TIFF 输入口径", "自动判定 · 可手动覆盖", true, {}) {
+            ChoiceRow("TIFF 口径", "tiff_domain", listOf("自动", "线性", "已成像 sRGB"),
+                state, onChoiceOption,
+                description = "自动：浮点/线性 ICC、天文软件（Siril/PixInsight 等）16 位按线性，8 位与 Photoshop/Lightroom 16 位按已成像 sRGB，其余 16 位默认线性。线性：未拉伸数据直通；已成像 sRGB：先做 EOTF 线性化。判错时成片会明显发暗或发灰，可在此手动覆盖，预览亮度随切换变化。",
+                warning = when (state.choices["tiff_domain"] ?: 0) {
+                    1 -> "已强制线性：若这组其实是已拉伸成片，成片会发灰发亮。"
+                    2 -> "已强制已成像 sRGB：若这组其实是 Siril 等导出的线性数据，中间调会被压暗约 6 倍。"
+                    else -> null
+                },
+                enabled = !locked)
+            if (state.tiffPreviewBitmap != null) {
+                Image(
+                    state.tiffPreviewBitmap.asImageBitmap(),
+                    contentDescription = "TIFF 口径预览，亮度随口径选择变化",
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                )
+            }
+            if (state.tiffDomainNote.isNotEmpty()) {
+                Text(state.tiffDomainNote,
+                    style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+            }
+        }
     }
 
     ParamGroup("输出", "成片格式与位深",

@@ -100,7 +100,7 @@ data class StarStackParameterState(
             // 去闪烁/星点对齐/地面冻结, 默认全开, 开/关成片可对比。
             "tl_deflicker", "tl_align", "tl_ground_freeze"
         )
-        val choiceKeys = setOf("milky_way", "format", "tone", "trail_fade", "trail_gap_fill", "chroma_nr", "gradient_level", "denoise_level", "partial_mode", "drizzle", "drizzle_pixfrac", "tl_fps", "tl_res", "tl_stride")
+        val choiceKeys = setOf("milky_way", "format", "tone", "trail_fade", "trail_gap_fill", "chroma_nr", "gradient_level", "denoise_level", "partial_mode", "drizzle", "drizzle_pixfrac", "tl_fps", "tl_res", "tl_stride", "tiff_domain")
         /** 各分段参数的合法档位范围, 与界面选项数一致; 恢复时钳制, 防旧快照越界。 */
         val choiceRanges = mapOf(
             "milky_way" to 0..2, "format" to 0..4, "tone" to 0..2,
@@ -108,7 +108,9 @@ data class StarStackParameterState(
             "gradient_level" to 0..2, "denoise_level" to 0..2, "partial_mode" to 0..2,
             "drizzle" to 0..2, "drizzle_pixfrac" to 0..4,
             // 延时分段: 帧率 12/24/30、分辨率 720p/1080p/原图封顶、抽帧 1/2/3/5
-            "tl_fps" to 0..2, "tl_res" to 0..2, "tl_stride" to 0..3
+            "tl_fps" to 0..2, "tl_res" to 0..2, "tl_stride" to 0..3,
+            // TIFF 口径: 0 自动/1 线性/2 已成像 sRGB
+            "tiff_domain" to 0..2
         )
         // v68.31: ground_denoise (地面时序合成) 默认开, 开关保留, 关回参考帧冻结
         val defaultOptions = mapOf(
@@ -147,7 +149,7 @@ data class StarStackParameterState(
             // v68.45 深空 drizzle (实验, 默认关): 0关/1=1.5x/2=2x; pixfrac 档 0.6/0.7/0.8/0.9/1.0 默认 0.7 (索引1, 子集最优)
             "drizzle" to 0, "drizzle_pixfrac" to 1,
             // 延时默认: 24fps / 1080p / 不抽帧
-            "tl_fps" to 1, "tl_res" to 1, "tl_stride" to 0
+            "tl_fps" to 1, "tl_res" to 1, "tl_stride" to 0, "tiff_domain" to 0
         )
 
         /**

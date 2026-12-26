@@ -682,12 +682,15 @@ pub struct FitsLinSource {
     stream: Option<crate::fits::FitsStream>,
     /// 物理值 -> 引擎线性域 (白=1.0) 的整组统一系数, 由第一帧确定。
     scale: f32,
+    /// 首帧格式描述 (diag/summary 明示输入格式/位深)。
+    pub describe: String,
 }
 
 impl FitsLinSource {
     pub fn new(paths: Vec<PathBuf>) -> LRes<Self> {
         if paths.is_empty() { return Err("FITS 帧源为空".into()); }
         let mut probe = crate::fits::FitsStream::open(&paths[0])?;
+        let describe = probe.describe();
         let scale = probe.engine_scale()?;
         let w = i32::try_from(probe.width).map_err(|_| "FITS 宽度超出引擎范围")?;
         let h = i32::try_from(probe.height).map_err(|_| "FITS 高度超出引擎范围")?;
@@ -697,11 +700,70 @@ impl FitsLinSource {
                 return Err(format!("FITS 帧尺寸不一致：{}，预期 {}×{}，实际 {}×{}", path.display(), w, h, p.width, p.height));
             }
         }
-        Ok(Self { paths, w, h, current: -1, stream: None, scale })
+        Ok(Self { paths, w, h, current: -1, stream: None, scale, describe })
     }
 }
 
 impl FitsLinSource {
+    fn read_band_inner(&mut self, y0: i32, y1: i32, r: &mut [f32], g: &mut [f32], b: &mut [f32], mask: &mut [u8]) -> LRes<()> {
+        let n = (self.w as usize) * ((y1-y0) as usize);
+        let stream = self.stream.as_mut().ok_or("FITS read_band 前未 begin_frame")?;
+        if stream.bayer.is_none() {
+            stream.read_band_planes(y0 as usize, y1 as usize, &mut r[..n], &mut g[..n], &mut b[..n], &mut mask[..n])?;
+            self.apply_scale(&mut r[..n], &mut g[..n], &mut b[..n]);
+            return Ok(());
+        }
+        // Bayer CFA: 读带上下各 1 行 halo 的单通道值, 双线性去马赛克
+        // (与 dng::decode_band_to_planar_x 同插值式, 无色彩矩阵:
+        // FITS 无相机矩阵信息, 通道即传感器 RGB)。无效像素 (BLANK/
+        // 非有限) 的邻域插值会带 NaN, 整像素标无效, 不静默填补。
+        let cfa = stream.bayer.unwrap();
+        let bottom_up = stream.row_order == "BOTTOM-UP";
+        let (w, h) = (self.w as usize, self.h as usize);
+        let hy0 = (y0 as usize).saturating_sub(1);
+        let hy1 = ((y1 as usize) + 1).min(h);
+        let hn = w * (hy1 - hy0);
+        let (mut hr, mut hg, mut hb, mut hm) =
+            (vec![0f32; hn], vec![0f32; hn], vec![0f32; hn], vec![0u8; hn]);
+        stream.read_band_planes(hy0, hy1, &mut hr, &mut hg, &mut hb, &mut hm)?;
+        let tap = |x: i32, y: i32| -> f32 {
+            let cx = x.clamp(0, w as i32 - 1) as usize;
+            let cy = y.clamp(hy0 as i32, hy1 as i32 - 1) as usize;
+            hr[(cy - hy0) * w + cx]
+        };
+        for dy in y0..y1 {
+            // 存储行号: BOTTOM-UP 时显示行 dy 对应存储行 h-1-dy,
+            // Bayer 相位按存储坐标取。
+            let sy = if bottom_up { h as i32 - 1 - dy } else { dy };
+            for dx in 0..self.w {
+                let ch = cfa[(sy & 1) as usize][(dx & 1) as usize];
+                let c = tap(dx, dy);
+                let (up, dn, lf, rt) = (tap(dx, dy - 1), tap(dx, dy + 1), tap(dx - 1, dy), tap(dx + 1, dy));
+                let (ul, ur, dl, dr) = (tap(dx - 1, dy - 1), tap(dx + 1, dy - 1), tap(dx - 1, dy + 1), tap(dx + 1, dy + 1));
+                let (mut rr, mut gg, mut bb);
+                if ch == 0 {
+                    rr = c; gg = (up + dn + lf + rt) * 0.25; bb = (ul + ur + dl + dr) * 0.25;
+                } else if ch == 2 {
+                    bb = c; gg = (up + dn + lf + rt) * 0.25; rr = (ul + ur + dl + dr) * 0.25;
+                } else {
+                    gg = c;
+                    let h_ch = cfa[(sy & 1) as usize][((dx & 1) ^ 1) as usize];
+                    if h_ch == 0 { rr = (lf + rt) * 0.5; bb = (up + dn) * 0.5; }
+                    else { bb = (lf + rt) * 0.5; rr = (up + dn) * 0.5; }
+                }
+                let idx = ((dy - y0) * self.w + dx) as usize;
+                if rr.is_finite() && gg.is_finite() && bb.is_finite() {
+                    mask[idx] = 1;
+                    r[idx] = rr * self.scale; g[idx] = gg * self.scale; b[idx] = bb * self.scale;
+                } else {
+                    mask[idx] = 0;
+                    r[idx] = f32::NAN; g[idx] = f32::NAN; b[idx] = f32::NAN;
+                }
+                let _ = (&mut rr, &mut gg, &mut bb);
+            }
+        }
+        Ok(())
+    }
     fn apply_scale(&self, r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
         if self.scale == 1.0 { return; }
         for p in [r, g, b] { for v in p.iter_mut() { *v *= self.scale; } }
@@ -730,22 +792,99 @@ impl LinearSource for FitsLinSource {
         checked_band_len(self.w, self.h, y0, y1, r, g, b, "FITS")?;
         let n = (self.w as usize) * ((y1-y0) as usize);
         let mut mask = vec![0u8; n];
-        self.stream.as_mut().ok_or("FITS read_band 前未 begin_frame")?
-            .read_band_planes(y0 as usize, y1 as usize, &mut r[..n], &mut g[..n], &mut b[..n], &mut mask)?;
-        self.apply_scale(&mut r[..n], &mut g[..n], &mut b[..n]);
-        Ok(())
+        self.read_band_inner(y0, y1, r, g, b, &mut mask)
     }
     fn read_band_with_mask(&mut self, y0: i32, y1: i32, r: &mut [f32], g: &mut [f32], b: &mut [f32], valid: &mut [u8]) -> LRes<()> {
         checked_band_len(self.w, self.h, y0, y1, r, g, b, "FITS")?;
         let n = (self.w as usize) * ((y1-y0) as usize);
         if valid.len() < n { return Err("FITS 有效性掩码缓冲区不足".into()); }
-        self.stream.as_mut().ok_or("FITS read_band 前未 begin_frame")?
-            .read_band_planes(y0 as usize, y1 as usize, &mut r[..n], &mut g[..n], &mut b[..n], &mut valid[..n])?;
-        self.apply_scale(&mut r[..n], &mut g[..n], &mut b[..n]);
-        Ok(())
+        // SAFETY of split: valid 与 r/g/b 为不同缓冲, 借用检查需先切分
+        let valid = &mut valid[..n];
+        self.read_band_inner(y0, y1, r, g, b, valid)
     }
     fn end_frame(&mut self) { self.current = -1; self.stream = None; }
     fn fork(&self) -> Option<Box<dyn LinearSource>> { FitsLinSource::new(self.paths.clone()).ok().map(|s| Box::new(s) as Box<dyn LinearSource>) }
+}
+
+
+/// TIFF 线性/已成像帧源: 整组使用 (与 FITS 同理, 位深/色域口径
+/// 与 RAW/JPG 混组无物理意义)。口径自动判定/手动覆盖见 tiff.rs
+/// (Siril 线性 TIFF16 挂 sRGB ICC, 靠 Software 标签区分); 线性
+/// 走调性通路, 已成像 sRGB 在解码层 EOTF 线性化、按已成像帧
+/// 输出 (is_linear_data=false), 保留 16 位精度。
+pub struct TiffLinSource {
+    pub paths: Vec<PathBuf>,
+    pub w: i32,
+    pub h: i32,
+    current: i32,
+    stream: Option<crate::tiff::TiffStream>,
+    pub linear: bool,
+    pub describe: String,
+    /// 口径请求 (auto/linear/srgb), fork/begin_frame 沿用, 防覆盖丢失。
+    pub domain: crate::tiff::TiffDomain,
+}
+
+impl TiffLinSource {
+    pub fn new(paths: Vec<PathBuf>) -> LRes<Self> {
+        Self::new_with_domain(paths, crate::tiff::TiffDomain::Auto)
+    }
+
+    pub fn new_with_domain(paths: Vec<PathBuf>, domain: crate::tiff::TiffDomain) -> LRes<Self> {
+        if paths.is_empty() { return Err("TIFF 帧源为空".into()); }
+        let probe = crate::tiff::TiffStream::open_with_domain(&paths[0], domain)?;
+        let (w, h, linear, describe) = (
+            i32::try_from(probe.width).map_err(|_| "TIFF 宽度超出引擎范围")?,
+            i32::try_from(probe.height).map_err(|_| "TIFF 高度超出引擎范围")?,
+            probe.linear,
+            probe.describe(),
+        );
+        for path in paths.iter().skip(1) {
+            let p = crate::tiff::TiffStream::open_with_domain(path, domain)?;
+            if p.width != w as usize || p.height != h as usize {
+                return Err(format!("TIFF 帧尺寸不一致：{}，预期 {}×{}，实际 {}×{}", path.display(), w, h, p.width, p.height));
+            }
+            if p.linear != linear {
+                return Err(format!("TIFF 帧组线性/已成像口径不一致：{}（{}），请分组处理", path.display(), p.describe()));
+            }
+        }
+        Ok(Self { paths, w, h, current: -1, stream: None, linear, describe, domain })
+    }
+}
+
+impl LinearSource for TiffLinSource {
+    fn count(&self) -> i32 { self.paths.len() as i32 }
+    fn width(&self) -> i32 { self.w }
+    fn height(&self) -> i32 { self.h }
+    fn is_raw(&self, _index: i32) -> bool { false }
+    fn is_linear_data(&self, _index: i32) -> bool { self.linear }
+    fn begin_frame(&mut self, index: i32) -> LRes<()> {
+        let path = self.paths.get(index as usize).ok_or_else(|| format!("TIFF 帧索引越界：{}", index))?;
+        self.stream = Some(crate::tiff::TiffStream::open_with_domain(path, self.domain)?);
+        self.current = index;
+        Ok(())
+    }
+    fn begin_band_frame(&mut self, index: i32, y0: i32, y1: i32) -> LRes<()> {
+        if self.w <= 0 || self.h <= 0 || y0 < 0 || y1 <= y0 || y1 > self.h {
+            return Err("TIFF 分带范围无效".into());
+        }
+        self.begin_frame(index)
+    }
+    fn read_band(&mut self, y0: i32, y1: i32, r: &mut [f32], g: &mut [f32], b: &mut [f32]) -> LRes<()> {
+        checked_band_len(self.w, self.h, y0, y1, r, g, b, "TIFF")?;
+        let n = (self.w as usize) * ((y1-y0) as usize);
+        let mut mask = vec![0u8; n];
+        self.stream.as_mut().ok_or("TIFF read_band 前未 begin_frame")?
+            .read_band_planes(y0 as usize, y1 as usize, &mut r[..n], &mut g[..n], &mut b[..n], &mut mask)
+    }
+    fn read_band_with_mask(&mut self, y0: i32, y1: i32, r: &mut [f32], g: &mut [f32], b: &mut [f32], valid: &mut [u8]) -> LRes<()> {
+        checked_band_len(self.w, self.h, y0, y1, r, g, b, "TIFF")?;
+        let n = (self.w as usize) * ((y1-y0) as usize);
+        if valid.len() < n { return Err("TIFF 有效性掩码缓冲区不足".into()); }
+        self.stream.as_mut().ok_or("TIFF read_band 前未 begin_frame")?
+            .read_band_planes(y0 as usize, y1 as usize, &mut r[..n], &mut g[..n], &mut b[..n], &mut valid[..n])
+    }
+    fn end_frame(&mut self) { self.current = -1; self.stream = None; }
+    fn fork(&self) -> Option<Box<dyn LinearSource>> { TiffLinSource::new_with_domain(self.paths.clone(), self.domain).ok().map(|s| Box::new(s) as Box<dyn LinearSource>) }
 }
 
 /// 混合帧源 (第二梯队 6/7): 每帧独立选择 DNG / 相机 RAW / ARGB

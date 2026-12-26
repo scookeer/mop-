@@ -20,6 +20,9 @@ pub struct FitsImage {
     pub bzero: f64,
     pub row_order: String,
     pub invalid_pixels: usize,
+    /// Bayer CFA 通道映射 (存储坐标); Some 时 rgb 仍为灰度复制,
+    /// 调用方必须去马赛克或明确拒绝, 不得当灰度图使用。
+    pub bayer: Option<[[i32; 2]; 2]>,
 }
 
 fn parse_value(raw: &str) -> Result<String, String> {
@@ -83,6 +86,45 @@ fn blank_value(map: &std::collections::HashMap<String, String>, bitpix: i32) -> 
     Ok(Some(value))
 }
 
+
+/// Bayer CFA 识别: BAYERPAT (RGGB/BGGR/GRBG/GBRG) + XBAYROFF/YBAYROFF。
+/// 返回存储坐标系 [2][2] 通道映射 (0=R 1=G 2=B); 无 BAYERPAT 返回 None;
+/// 有但无法识别明确报错, 不静默当灰度。
+fn bayer_pattern(map: &std::collections::HashMap<String, String>) -> Result<Option<([[i32; 2]; 2], String)>, String> {
+    let Some(raw) = map.get("BAYERPAT") else { return Ok(None) };
+    let pat = raw.trim().to_ascii_uppercase();
+    let ch = |c: u8| -> Option<i32> { match c { b'R' => Some(0), b'G' => Some(1), b'B' => Some(2), _ => None } };
+    let b = pat.as_bytes();
+    if b.len() != 4 { return Err(format!("不支持 FITS BAYERPAT={}（仅 RGGB/BGGR/GRBG/GBRG）", pat)); }
+    let mut cfa = [[0i32; 2]; 2];
+    for i in 0..4 {
+        cfa[i / 2][i % 2] = ch(b[i]).ok_or_else(|| format!("不支持 FITS BAYERPAT={}", pat))?;
+    }
+    // 合法 Bayer: 两绿对角 + 一红一蓝
+    let greens = cfa.iter().flatten().filter(|c| **c == 1).count();
+    let green_diag = (cfa[0][0] == 1 && cfa[1][1] == 1) || (cfa[0][1] == 1 && cfa[1][0] == 1);
+    if greens != 2 || !green_diag {
+        return Err(format!("FITS BAYERPAT={} 不是合法 Bayer 排列", pat));
+    }
+    let xoff = match map.get("XBAYROFF") { Some(v) => v.parse::<i64>().map_err(|_| "FITS XBAYROFF 无效")?, None => 0 };
+    let yoff = match map.get("YBAYROFF") { Some(v) => v.parse::<i64>().map_err(|_| "FITS YBAYROFF 无效")?, None => 0 };
+    let mut shifted = [[0i32; 2]; 2];
+    for y in 0..2 { for x in 0..2 {
+        shifted[y][x] = cfa[((y as i64 + yoff).rem_euclid(2)) as usize][((x as i64 + xoff).rem_euclid(2)) as usize];
+    } }
+    Ok(Some((shifted, pat)))
+}
+
+fn reject_compressed(map: &std::collections::HashMap<String, String>) -> Result<(), String> {
+    if map.contains_key("ZIMAGE") || map.contains_key("ZCMPTYPE") {
+        return Err("不支持压缩 FITS（ZIMAGE/RICE/GZIP），请先解压为普通 FITS".into());
+    }
+    if int(map, "NAXIS")? == 0 {
+        return Err("FITS 主 HDU 无图像数据（NAXIS=0，疑似压缩 FITS 扩展或多扩展文件），不支持；请先解压/导出主 HDU 图像".into());
+    }
+    Ok(())
+}
+
 fn checked_bitpix(map: &std::collections::HashMap<String, String>) -> Result<i32, String> {
     i32::try_from(int(map, "BITPIX")?).map_err(|_| "FITS BITPIX 超出整数范围".to_string())
 }
@@ -90,6 +132,8 @@ fn checked_bitpix(map: &std::collections::HashMap<String, String>) -> Result<i32
 pub fn decode_primary(data: &[u8]) -> Result<FitsImage, String> {
     let (h, offset) = read_header(data)?;
     if h.get("SIMPLE").map(String::as_str) != Some("T") { return Err("不是标准 SIMPLE FITS 主 HDU".into()); }
+    reject_compressed(&h)?;
+    let bayer = bayer_pattern(&h)?.map(|(cfa, _)| cfa);
     let bitpix = checked_bitpix(&h)?;
     let bytes_per = match bitpix { 8 => 1usize, 16 => 2, 32 | -32 => 4, 64 | -64 => 8, _ => return Err(format!("不支持 FITS BITPIX={}", bitpix)) };
     let naxis = int(&h, "NAXIS")?;
@@ -150,7 +194,7 @@ pub fn decode_primary(data: &[u8]) -> Result<FitsImage, String> {
         "BOTTOM-UP" => for y in 0..height/2 { for x in 0..width { rgb.swap(y*width+x, (height-1-y)*width+x); } },
         _ => return Err(format!("不支持 FITS ROWORDER={}", row_order)),
     }
-    Ok(FitsImage { width, height, rgb, bitpix, bscale, bzero, row_order, invalid_pixels: invalid })
+    Ok(FitsImage { width, height, rgb, bitpix, bscale, bzero, row_order, invalid_pixels: invalid, bayer })
 }
 
 pub fn read_primary(path: &Path) -> Result<FitsImage, String> {
@@ -169,6 +213,9 @@ pub struct FitsStream {
     pub bscale: f64,
     pub bzero: f64,
     pub row_order: String,
+    /// Bayer CFA 通道映射 (存储坐标) 与原始 BAYERPAT 名; 仅单平面时 Some。
+    pub bayer: Option<[[i32; 2]; 2]>,
+    pub bayer_name: String,
     data_offset: u64,
     bytes_per: usize,
     blank: Option<i64>,
@@ -196,6 +243,11 @@ impl FitsStream {
             offset = offset.checked_add(BLOCK as u64).ok_or("FITS 头部偏移溢出")?;
         }
         if map.get("SIMPLE").map(String::as_str) != Some("T") { return Err("不是标准 SIMPLE FITS 主 HDU".into()); }
+        reject_compressed(&map)?;
+        let (bayer, bayer_name) = match bayer_pattern(&map)? {
+            Some((cfa, name)) => (Some(cfa), name),
+            None => (None, String::new()),
+        };
         let bitpix = checked_bitpix(&map)?;
         let bytes_per = match bitpix { 8 => 1, 16 => 2, 32 | -32 => 4, 64 | -64 => 8, _ => return Err(format!("不支持 FITS BITPIX={}", bitpix)) };
         let naxis = int(&map, "NAXIS")?;
@@ -204,6 +256,9 @@ impl FitsStream {
         let height = usize::try_from(int(&map, "NAXIS2")?).map_err(|_| "FITS 高度无效")?;
         if width == 0 || height == 0 || (width as u64).checked_mul(height as u64).filter(|n| *n <= MAX_PIXELS).is_none() { return Err("FITS 图像尺寸无效或超过安全上限".into()); }
         let planes = if naxis == 3 { if int(&map, "NAXIS3")? != 3 { return Err("仅支持 NAXIS3=3 的 RGB 平面".into()); } 3 } else { 1 };
+        if bayer.is_some() && planes != 1 {
+            return Err("FITS 同时声明 BAYERPAT 与三平面 RGB，元数据矛盾".into());
+        }
         let total_pixels = (width as u64).checked_mul(height as u64).and_then(|n| n.checked_mul(planes as u64)).ok_or("FITS 总像素数溢出")?;
         if total_pixels > MAX_PIXELS { return Err("FITS 图像总像素数（含颜色平面）超过安全上限".into()); }
         let bscale = float(&map, "BSCALE", 1.0)?;
@@ -215,7 +270,22 @@ impl FitsStream {
         let file_len = file.metadata().map_err(|e| e.to_string())?.len();
         if file_len < offset.checked_add(data_bytes).ok_or("FITS 文件长度溢出")? { return Err("FITS 图像数据截断".into()); }
         file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-        Ok(Self { file, width, height, bitpix, planes, bscale, bzero, row_order, data_offset: offset, bytes_per, blank })
+        Ok(Self { file, width, height, bitpix, planes, bscale, bzero, row_order, bayer, bayer_name, data_offset: offset, bytes_per, blank })
+    }
+
+    pub fn describe(&self) -> String {
+        let kind = if self.bayer.is_some() {
+            format!("Bayer {}", self.bayer_name)
+        } else if self.planes == 3 {
+            "RGB三平面".to_string()
+        } else {
+            "灰度".to_string()
+        };
+        let mut s = format!("FITS{} {}", self.bitpix, kind);
+        if self.bzero != 0.0 || self.bscale != 1.0 {
+            s.push_str(&format!(" BZERO={} BSCALE={}", self.bzero, self.bscale));
+        }
+        s
     }
 
     /// Multiplier that maps this file's physical values into the engine's

@@ -16,7 +16,7 @@ pub(super) fn fallback_note(src: &dyn LinearSource) -> String {
         }
     }
     if fits > 0 && raw == 0 && fb == 0 {
-        format!("数据源: FITS 线性数据 ({} 张, 走调性通路)\n", fits)
+        format!("数据源: 线性数据 (FITS/TIFF) ({} 张, 走调性通路)\n", fits)
     } else if fb == 0 && fits == 0 {
         format!("数据源: 全部 RAW 解码 ({} 张)\n", raw)
     } else if raw == 0 && fits == 0 {

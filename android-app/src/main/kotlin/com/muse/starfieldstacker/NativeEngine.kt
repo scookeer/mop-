@@ -178,7 +178,11 @@ class NativeEngine {
             for (i in files.indices) {
                 val ext = files[i].extension.lowercase()
                 val kind = kinds.getOrNull(i)?.lowercase()
-                    ?: if (ext == "fits" || ext == "fit" || ext == "fts") "fits" else "dng"
+                    ?: when (ext) {
+                        "fits", "fit", "fts" -> "fits"
+                        "tif", "tiff" -> "tiff"
+                        else -> "dng"
+                    }
                 sb.append("frame=").append(kind).append(':').append(files[i].absolutePath).append('\n')
             }
             val kv = runJobSpec(workDir, sb.toString(), null)
@@ -215,6 +219,28 @@ class NativeEngine {
             val h = kv["height"]?.toIntOrNull() ?: 0
             if (w <= 0 || h <= 0) throw IOException("预览渲染尺寸无效")
             return w to h
+        }
+
+        /**
+         * TIFF 口径预览: 引擎按口径解码到线性域再做显示编码,
+         * 返回 (宽, 高, 判定说明)。切换口径时亮度即时变化。
+         */
+        @JvmStatic
+        @Throws(IOException::class)
+        fun renderTiffPreview(
+            workDir: File, file: File, maxDim: Int, outFile: File, domain: Int
+        ): Triple<Int, Int, String> {
+            val spec = "job=render_preview\n" +
+                "kind=tiff\n" +
+                "file=${file.absolutePath}\n" +
+                "max_dim=$maxDim\n" +
+                "tiff_domain=${when (domain.coerceIn(0, 2)) { 1 -> "linear"; 2 -> "srgb"; else -> "auto" }}\n" +
+                "out_file=${outFile.absolutePath}\n"
+            val kv = runJobSpec(workDir, spec, null)
+            val w = kv["width"]?.toIntOrNull() ?: 0
+            val h = kv["height"]?.toIntOrNull() ?: 0
+            if (w <= 0 || h <= 0) throw IOException("TIFF 预览渲染尺寸无效")
+            return Triple(w, h, kv["input_format"] ?: "")
         }
 
         /** 执行堆栈（engine = linear 或 8bit）。 */
@@ -336,6 +362,11 @@ class NativeEngine {
                     sb.append("partial_mask_weight=").append(o.partialMaskWeight).append('\n')
                 }
             }
+            // TIFF 口径恒写 (防连跑残留/缺键猜): 0 auto/1 linear/2 srgb,
+            // 引擎 diag 回 requested/effective/rule 对账。
+            sb.append("tiff_domain=").append(
+                when (o.tiffDomain.coerceIn(0, 2)) { 1 -> "linear"; 2 -> "srgb"; else -> "auto" }
+            ).append('\n')
             sb.append("gradient_level=").append(o.gradientLevel.coerceIn(0, 2)).append('\n')
             sb.append("denoise_level=").append(o.denoiseLevel.coerceIn(0, 2)).append('\n')
             if (o.fastMode) sb.append("fast=1\n")
@@ -722,6 +753,8 @@ class NativeEngine {
         /** 部分冻结选区与涂抹共用同一平面及格式/权重。 */
         @JvmField var partialMaskFormat: Int = 1
         @JvmField var partialMaskWeight: Float = 1f
+        /** TIFF 输入口径: 0 自动判定 / 1 强制线性 / 2 强制已成像 sRGB。 */
+        @JvmField var tiffDomain: Int = 0
         /** 去光污染强度: 0 轻 / 1 标准 / 2 强（纯天空与流星模式）。 */
         @JvmField var gradientLevel: Int = 1
         /** 纯净降噪强度: 0 轻 / 1 保护暗星 / 2 强。 */

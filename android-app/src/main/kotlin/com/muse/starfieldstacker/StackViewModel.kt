@@ -733,6 +733,17 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * TIFF 识别只看扩展名/MIME: DNG 本身是 TIFF 容器, 魔数回退会把
+     * DNG 误路由到 TIFF 解码器。无扩展名且 MIME 通用的 TIFF 无法与
+     * DNG 区分, 按 DNG 探测 (不支持时明确报错, 不静默降级)。
+     */
+    private fun isTiffSource(uri: Uri): Boolean {
+        val ext = queryDisplayName(uri)?.substringAfterLast('.', "")?.lowercase(Locale.ROOT) ?: ""
+        val mime = app.contentResolver.getType(uri)?.lowercase(Locale.ROOT) ?: ""
+        return ext == "tif" || ext == "tiff" || mime == "image/tiff" || mime == "image/x-tiff"
+    }
+
     /** 失败 Toast/诊断弹窗每个任务只触发一次；返回 true 表示本次应当触发。 */
     @Synchronized
     fun markFailureShown(id: Long): Boolean {
@@ -828,7 +839,11 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                 checkCancelled(taskId) // V6: 阶段边界取消（probe 前）
                 CrashLog.mark("调用 native probe 前（$n 帧）")
                 val sourceKinds = sorted.mapIndexed { index, uri ->
-                    if (isFitsSource(uri, srcFiles[index])) "fits" else "dng"
+                    when {
+                        isFitsSource(uri, srcFiles[index]) -> "fits"
+                        isTiffSource(uri) -> "tiff"
+                        else -> "dng"
+                    }
                 }
                 val probes = NativeEngine.probe(wd, srcFiles, sourceKinds)
                 CrashLog.mark("probe 返回")
@@ -839,9 +854,13 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                 }
                 val fitsCount = probes.count { it.kind == "fits" }
+                val tiffCount = probes.count { it.kind == "tiff" }
                 val rawCount = probes.count { it.kind == "raw" }
                 if (fitsCount > 0 && fitsCount < n) {
-                    throw IOException("FITS 目前须整组使用，不能与 RAW/JPEG/PNG 混合；请分组处理。")
+                    throw IOException("FITS 目前须整组使用，不能与 RAW/JPEG/PNG/TIFF 混合；请分组处理。")
+                }
+                if (tiffCount > 0 && tiffCount < n) {
+                    throw IOException("TIFF 目前须整组使用，不能与 RAW/JPEG/PNG/FITS 混合；请分组处理。")
                 }
                 // 第二梯队 6: 相机 RAW / DNG / JPG 混合帧组统一线性
                 // 管线 (引擎 MixedSource 逐帧尺寸/方向归一), 混选不再报错。
@@ -851,30 +870,32 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                 var anyRaw = false
                 for (i in 0 until n) anyRaw = anyRaw || probes[i].supported
                 val res: NativeEngine.Result
-                if (fitsCount == n) {
+                if (fitsCount == n || tiffCount == n) {
+                    val groupKind = if (fitsCount == n) "fits" else "tiff"
+                    val groupLabel = if (fitsCount == n) "FITS" else "TIFF"
                     val bad = probes.indexOfFirst { !it.supported || it.displayW <= 0 || it.displayH <= 0 }
-                    if (bad >= 0) throw IOException("第 ${bad + 1} 张 FITS 文件无法读取：${probes[bad].reason}")
+                    if (bad >= 0) throw IOException("第 ${bad + 1} 张 $groupLabel 文件无法读取：${probes[bad].reason}")
                     if (opt.calibDarkUris.isNotEmpty() || opt.calibBiasUris.isNotEmpty() || opt.calibFlatUris.isNotEmpty()) {
-                        throw IOException("当前 FITS 输入暂不支持暗场、偏置场和平场校准，请先移除校准帧。")
+                        throw IOException("当前 $groupLabel 输入暂不支持暗场、偏置场和平场校准，请先移除校准帧。")
                     }
                     val w = probes[0].displayW
                     val h = probes[0].displayH
                     for (i in 1 until n) {
                         if (probes[i].displayW != w || probes[i].displayH != h) {
-                            throw IOException("FITS 帧尺寸不一致：第 1 张为 ${w}×${h}，第 ${i + 1} 张为 ${probes[i].displayW}×${probes[i].displayH}。")
+                            throw IOException("$groupLabel 帧尺寸不一致：第 1 张为 ${w}×${h}，第 ${i + 1} 张为 ${probes[i].displayW}×${probes[i].displayH}。")
                         }
                     }
                     val estBytes = w.toLong() * h.toLong() * 64L
                     val freeBytes = app.cacheDir.freeSpace
                     if (freeBytes > 0 && freeBytes < estBytes) {
-                        throw IOException("临时空间不足：本次 FITS 堆栈约需 " + (estBytes shr 20) + " MB 临时空间，当前可用 " + (freeBytes shr 20) + " MB。")
+                        throw IOException("临时空间不足：本次 $groupLabel 堆栈约需 " + (estBytes shr 20) + " MB 临时空间，当前可用 " + (freeBytes shr 20) + " MB。")
                     }
                     val frames = ArrayList<NativeEngine.FrameRef>(n)
-                    for (i in 0 until n) frames.add(NativeEngine.FrameRef("fits", srcFiles[i]))
-                    CrashLog.mark("FITS 帧组已识别：$n 张，${w}×${h}，走原生线性管线")
+                    for (i in 0 until n) frames.add(NativeEngine.FrameRef(groupKind, srcFiles[i]))
+                    CrashLog.mark("$groupLabel 帧组已识别：$n 张，${w}×${h}，走原生线性管线")
                     checkCancelled(taskId)
                     res = NativeEngine.stack(wd, "linear", frames, opt, w, h, progress)
-                    CrashLog.mark("FITS stack 返回")
+                    CrashLog.mark("$groupLabel stack 返回")
                 } else if (anyRaw) {
                     // 任一帧为受支持 DNG / 相机 RAW -> 整组走线性管线 (Rust)。
                     // 画布 = 组内多数帧显示尺寸 (横竖混组只旋转少数帧,

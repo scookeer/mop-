@@ -778,17 +778,36 @@ mod engine_crate_version_tests {
 }
 
 /// 帧探测: 每行 `supported,displayW,displayH,reason_b64,kind`,
-/// kind = fits | dng | raw (相机 RAW 直读, 不支持时 supported=0 且 reason 给原因)
+/// kind = fits | tiff | dng | raw (相机 RAW 直读, 不支持时 supported=0 且 reason 给原因)
 /// | none (JPG/PNG 等走 argb)。FITS 只探测头部元数据，不解码整幅图像；
 /// 其它格式先试 DNG 原生解码, 不支持再试 LibRaw,
 /// 故 Pentax DNG 等 DNG 解码器不支持的也能直读。
+/// TIFF 口径请求: spec tiff_domain=auto|linear|srgb (缺省 auto);
+/// 非法值明确报错, 不静默回退 (壳恒写, 见 NativeEngine)。
+fn tiff_domain_spec(spec: &Spec) -> Result<crate::tiff::TiffDomain, String> {
+    match spec.get("tiff_domain") {
+        None => Ok(crate::tiff::TiffDomain::Auto),
+        Some(v) => crate::tiff::TiffDomain::parse(v),
+    }
+}
+
 fn job_probe(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
     let mut lines = Vec::new();
     for (kind, path) in &spec.frames {
         if kind == "fits" {
             match crate::fits::FitsStream::open(Path::new(path)) {
-                Ok(meta) => lines.push(format!("1,{},{},,fits", meta.width, meta.height)),
+                Ok(meta) => lines.push(format!("1,{},{},{},fits", meta.width, meta.height,
+                    b64_encode(meta.describe().as_bytes()))),
                 Err(e) => lines.push(format!("0,0,0,{},fits", b64_encode(e.as_bytes()))),
+            }
+            continue;
+        }
+        if kind == "tiff" {
+            match tiff_domain_spec(spec)
+                .and_then(|d| crate::tiff::TiffStream::open_with_domain(Path::new(path), d)) {
+                Ok(meta) => lines.push(format!("1,{},{},{},tiff", meta.width, meta.height,
+                    b64_encode(meta.describe().as_bytes()))),
+                Err(e) => lines.push(format!("0,0,0,{},tiff", b64_encode(e.as_bytes()))),
             }
             continue;
         }
@@ -915,6 +934,48 @@ fn job_render_preview(spec: &Spec, result: &mut JobResult) -> Result<(), String>
     let path = Path::new(spec.get("file").ok_or("缺 file")?);
     let max_dim = spec.get_i32("max_dim", 1600);
     let out = spec.get("out_file").ok_or("缺 out_file")?;
+    // TIFF 预览: 按口径请求解码到线性域再做显示编码 (sRGB OETF),
+    // 线性口径中间调更亮、已成像口径还原原值, 界面切换即时可见。
+    if spec.get("kind") == Some("tiff") {
+        let domain = tiff_domain_spec(spec)?;
+        let mut st = crate::tiff::TiffStream::open_with_domain(path, domain)?;
+        let (w, h) = (st.width, st.height);
+        let step = ((w.max(h) as i32 + max_dim.max(1) - 1) / max_dim.max(1)).max(1) as usize;
+        let (ow, oh) = (w.div_ceil(step), h.div_ceil(step));
+        let mut px = vec![0i32; ow * oh];
+        let (mut r, mut g, mut b, mut m) =
+            (vec![0f32; w], vec![0f32; w], vec![0f32; w], vec![0u8; w]);
+        let oetf = |v: f32| -> u8 {
+            let v = v.clamp(0.0, 1.0);
+            let d = if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+            (d.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        for oy in 0..oh {
+            let y = (oy * step).min(h - 1);
+            st.read_band_planes(y, y + 1, &mut r, &mut g, &mut b, &mut m)?;
+            for ox in 0..ow {
+                let x = (ox * step).min(w - 1);
+                px[oy * ow + ox] = if m[x] == 1 {
+                    0xFF00_0000u32 as i32
+                        | ((oetf(r[x]) as i32) << 16)
+                        | ((oetf(g[x]) as i32) << 8)
+                        | (oetf(b[x]) as i32)
+                } else {
+                    0xFF00_0000u32 as i32
+                };
+            }
+        }
+        let bytes: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(out, bytes).map_err(|e| format!("写预览失败: {}", e))?;
+        result.set_i64("width", ow as i64);
+        result.set_i64("height", oh as i64);
+        result.set("tiff_domain_requested", domain.label());
+        result.set("tiff_domain_effective", if st.linear { "linear" } else { "srgb" });
+        result.set("tiff_domain_rule",
+            if domain == crate::tiff::TiffDomain::Auto { st.domain_rule } else { "manual_override" });
+        result.set("input_format", &st.describe());
+        return Ok(());
+    }
     let img = match render_dng_argb(path, max_dim) {
         Ok(img) => img,
         Err(dng_err) => {
@@ -1791,6 +1852,7 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
     let all_argb = kinds.iter().all(|k| *k == "argb");
     let all_f16 = kinds.iter().all(|k| *k == "f16");
     let all_fits = !kinds.is_empty() && kinds.iter().all(|k| *k == "fits");
+    let all_tiff = !kinds.is_empty() && kinds.iter().all(|k| *k == "tiff");
     // 相机 RAW 直读: frame=raw:<path> (NEF/CR3/ARW/RAF/ORF/RW2/PEF...)
     let all_raw = !kinds.is_empty() && kinds.iter().all(|k| *k == "raw");
     // 第二梯队 6: RAW/DNG/JPG 混合帧组统一线性管线 (MixedSource
@@ -1798,6 +1860,37 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
     // 数据与已成像帧色域/位深口径不同, 混入无物理意义)。
     if kinds.iter().any(|k| *k == "fits") && !all_fits {
         return Err("FITS 须整组使用，不能与 RAW/DNG/JPG 混合；请分组处理。".into());
+    }
+    if kinds.iter().any(|k| *k == "tiff") && !all_tiff {
+        return Err("TIFF 须整组使用，不能与 RAW/DNG/JPG/FITS 混合；请分组处理。".into());
+    }
+    // diag: 输入格式/位深明示 (首帧 describe, 整组同口径已校验)
+    if all_fits {
+        if let Ok(meta) = crate::fits::FitsStream::open(Path::new(&spec.frames[0].1)) {
+            result.set("input_format", &meta.describe());
+        }
+    } else if all_tiff {
+        // TIFF 口径 requested/effective/依据恒写 diag, 不靠缺键猜:
+        // Siril 线性 TIFF16 挂 sRGB ICC, 判定依据必须可对账。
+        let domain = tiff_domain_spec(spec)?;
+        if let Ok(meta) = crate::tiff::TiffStream::open_with_domain(
+            Path::new(&spec.frames[0].1), domain) {
+            result.set("input_format", &meta.describe());
+            result.set("tiff_domain_requested", domain.label());
+            result.set("tiff_domain_effective",
+                if meta.linear { "linear" } else { "srgb" });
+            result.set("tiff_domain_rule",
+                if domain == crate::tiff::TiffDomain::Auto {
+                    meta.domain_rule
+                } else {
+                    "manual_override"
+                });
+            if !meta.software.is_empty() {
+                let sw: String = meta.software.chars()
+                    .filter(|c| *c != '\n' && *c != '=').collect();
+                result.set("tiff_software", &sw);
+            }
+        }
     }
     // 校准帧: 亮场含 DNG/相机 RAW 时生效 (混合组中 JPG 帧同样在
     // 线性域受平场/主暗场校正, 摘要注明为近似); 纯 JPG/FITS 组
@@ -1808,7 +1901,7 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
             || !calib_list(spec, "calib_bias").is_empty()
             || !calib_list(spec, "calib_flat").is_empty())
     {
-        return Err("校准帧（暗场/偏置/平场）需要亮场含 DNG 或相机 RAW；当前帧组为纯 JPG/PNG/FITS，校准无法生效。请去掉校准帧，或加入 RAW 亮场。".into());
+        return Err("校准帧（暗场/偏置/平场）需要亮场含 DNG 或相机 RAW；当前帧组为纯 JPG/PNG/FITS/TIFF，校准无法生效。请去掉校准帧，或加入 RAW 亮场。".into());
     }
     // 深空主暗场全量相减 (opt-in): spec dark_subtract=1 或 env
     // SF_DARK_SUBTRACT=1; env =0 强制关 (A/B 回旧语义)。默认关 =
@@ -2016,7 +2109,18 @@ fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
     } else if all_fits {
         let paths: Vec<PathBuf> = spec.frames.iter().map(|(_, p)| PathBuf::from(p)).collect();
         let mut src = linear::FitsLinSource::new(paths)?;
+        let note = format!("输入格式: {} ({} 张)\n", src.describe, src.paths.len());
         let r = linear::stack(&mut src, &opt, &mut prog2)?;
+        let mut r = r;
+        r.summary.insert_str(0, &note);
+        finish_linear(result, r, &out_prefix)
+    } else if all_tiff {
+        let paths: Vec<PathBuf> = spec.frames.iter().map(|(_, p)| PathBuf::from(p)).collect();
+        let mut src = linear::TiffLinSource::new_with_domain(paths, tiff_domain_spec(spec)?)?;
+        let note = format!("输入格式: {} ({} 张)\n", src.describe, src.paths.len());
+        let r = linear::stack(&mut src, &opt, &mut prog2)?;
+        let mut r = r;
+        r.summary.insert_str(0, &note);
         finish_linear(result, r, &out_prefix)
     } else {
         stack_mixed(spec, result, &mut opt, w_spec, h_spec, dark_subtract, bias_subtract, calib_cfa, &ckpt_note, &out_prefix, false, &mut prog2)
@@ -4085,6 +4189,19 @@ fn frame_luminance(spec: &Spec, kind: &str, path: &str) -> Result<(Plane, f32), 
     match kind {
         "fits" => {
             let mut st = crate::fits::FitsStream::open(Path::new(path))?;
+            let (w, h) = (st.width as i32, st.height as i32);
+            let n = (w * h) as usize;
+            let (mut r, mut g, mut b, mut m) =
+                (vec![0f32; n], vec![0f32; n], vec![0f32; n], vec![0u8; n]);
+            st.read_band_planes(0, st.height, &mut r, &mut g, &mut b, &mut m)?;
+            let v: Vec<f32> = (0..n).map(|j| {
+                if m[j] == 1 { 0.299 * r[j] + 0.587 * g[j] + 0.114 * b[j] } else { 0.0 }
+            }).collect();
+            Ok((Plane::new(w, h, v)?, 1.0))
+        }
+        "tiff" => {
+            let mut st = crate::tiff::TiffStream::open_with_domain(
+                Path::new(path), tiff_domain_spec(spec)?)?;
             let (w, h) = (st.width as i32, st.height as i32);
             let n = (w * h) as usize;
             let (mut r, mut g, mut b, mut m) =

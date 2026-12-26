@@ -23,6 +23,7 @@ pub mod selfcheck;
 pub mod skymask;
 pub mod spcc;
 pub mod store;
+pub mod tiff;
 pub mod writers;
 
 // ================= JNI 桥 (手写最小绑定, 零外部 crate) =================

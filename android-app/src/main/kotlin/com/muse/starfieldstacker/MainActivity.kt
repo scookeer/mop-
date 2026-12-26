@@ -95,6 +95,8 @@ class MainActivity : ComponentActivity() {
     // 生成结束后不 launch, 界面明示)。此前准备段底栏「取消堆栈」点按无动作。
     private var stackStartCancelRequested = false
     private val persistParamsRunnable = Runnable { persistParameters() }
+    // TIFF 口径预览令牌: 选图/口径变更后旧预览结果丢弃, 防 stale 覆盖
+    private var tiffPreviewToken = 0
     private var persistFailureToastShown = false
 
     /** 参数是否锁定: 任务运行中或启动准备段。UI 禁用与回调拦截共用此口径。 */
@@ -330,6 +332,8 @@ class MainActivity : ComponentActivity() {
                     if (!paramsLocked() && key in StarStackParameterState.choiceKeys) {
                         parameterState = parameterState.withChoice(key, value)
                         persistParameters()
+                        // TIFF 口径切换: 预览亮度即时反映新口径
+                        if (key == "tiff_domain") updateTiffPreview()
                     }
                     refreshComposeUi()
                 },
@@ -1387,7 +1391,7 @@ class MainActivity : ComponentActivity() {
                 "image/x-nikon-nef", "image/x-canon-cr2", "image/x-canon-cr3",
                 "image/x-fuji-raf", "image/x-olympus-orf",
                 "image/x-panasonic-rw2", "image/x-pentax-pef",
-                "image/fits", "application/fits", "application/x-fits"
+                "image/fits", "application/fits", "application/x-fits", "image/tiff", "image/x-tiff"
             )
         )
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
@@ -1628,8 +1632,11 @@ class MainActivity : ComponentActivity() {
         selectionNotice = notice
         composeUiState.value = composeUiState.value.copy(
             maskPreviewBitmap = null,
+            tiffPreviewBitmap = null,
+            tiffDomainNote = "",
             maskInfoText = if (selected.isEmpty()) "选择照片后生成天空蒙版预览" else "正在估计天空范围…"
         )
+        updateTiffPreview()
         updateCount()
         updatePreflight()
         updateModeVisibility()
@@ -1816,6 +1823,69 @@ class MainActivity : ComponentActivity() {
             referenceIndex = -1
         }
         refreshComposeUi()
+    }
+
+    // ---------- TIFF 口径预览 ----------
+
+    /** 已选是否整组 TIFF (扩展名/MIME, 与 StackViewModel 分发口径一致)。 */
+    private fun isTiffGroupSelected(): Boolean {
+        if (selected.isEmpty()) return false
+        return selected.all { uri ->
+            val ext = queryDisplayName(uri)?.substringAfterLast('.', "")?.lowercase() ?: ""
+            val mime = contentResolver.getType(uri)?.lowercase() ?: ""
+            ext == "tif" || ext == "tiff" || mime == "image/tiff" || mime == "image/x-tiff"
+        }
+    }
+
+    /**
+     * 生成 TIFF 口径预览: 首帧按当前口径经引擎解码显示。
+     * 非 TIFF 组直接清空; 失败明示原因不假装有预览。
+     */
+    private fun updateTiffPreview() {
+        val token = ++tiffPreviewToken
+        if (!isTiffGroupSelected()) {
+            composeUiState.value = composeUiState.value.copy(
+                tiffPreviewBitmap = null, tiffDomainNote = "")
+            return
+        }
+        val uri = selected[0]
+        val domain = (parameterState.choices["tiff_domain"] ?: 0).coerceIn(0, 2)
+        composeUiState.value = composeUiState.value.copy(
+            tiffDomainNote = "正在按口径生成预览…")
+        Thread(null, Runnable {
+            val pfds = ArrayList<android.os.ParcelFileDescriptor>()
+            try {
+                val workDir = File(cacheDir, "starfield-v3")
+                if (!workDir.exists()) workDir.mkdirs()
+                val src = FrameIo.openFrameForNative(
+                    contentResolver, uri, File(workDir, "tiff-preview.src"), pfds)
+                val outFile = File(workDir, "tiff-preview.argb")
+                val (w, h, note) = NativeEngine.renderTiffPreview(
+                    workDir, src, PREVIEW_DIM, outFile, domain)
+                val bmp = FrameIo.previewFromArgbFile(outFile, w, h, PREVIEW_DIM)
+                ui.post {
+                    if (token != tiffPreviewToken) {
+                        bmp.recycle()
+                        return@post
+                    }
+                    composeUiState.value = composeUiState.value.copy(
+                        tiffPreviewBitmap = bmp,
+                        tiffDomainNote = "判定：$note（预览亮度随口径切换变化）")
+                    refreshComposeUi()
+                }
+            } catch (t: Throwable) {
+                CrashLog.mark("TIFF 口径预览失败: $t")
+                ui.post {
+                    if (token != tiffPreviewToken) return@post
+                    composeUiState.value = composeUiState.value.copy(
+                        tiffPreviewBitmap = null,
+                        tiffDomainNote = "TIFF 预览生成失败：${t.message}（堆栈时引擎仍会按口径处理并在 diag 明示）")
+                    refreshComposeUi()
+                }
+            } finally {
+                for (pfd in pfds) try { pfd.close() } catch (_: Throwable) {}
+            }
+        }, "tiff-preview", 32L * 1024 * 1024).start()
     }
 
     // ---------- 蒙版预览 ----------
@@ -2288,6 +2358,7 @@ class MainActivity : ComponentActivity() {
         // (v70 策略 A: 深空档 lanczos3、地景/纯天空非深空档 bilinear;
         // 实际核由引擎 summary/diag interp_kernel 明示)。
         opt.chromaNr = if ((parameterState.choices["chroma_nr"] ?: 0) > 0) 2 else 0
+        opt.tiffDomain = (parameterState.choices["tiff_domain"] ?: 0).coerceIn(0, 2)
         opt.gradientLevel = (parameterState.choices["gradient_level"] ?: 1).coerceIn(0, 2)
         opt.denoiseLevel = (parameterState.choices["denoise_level"] ?: 0).coerceIn(0, 2)
         opt.qualityReject = effective.qualityReject

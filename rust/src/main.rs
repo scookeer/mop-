@@ -232,6 +232,76 @@ fn main() {
             eprintln!("raw-decode-multi 需 --features camraw 构建");
             exit(2);
         }
+        "dump-linear" => {
+            // dump-linear <fits|tiff> <file> <out.bin>: 解码整帧为
+            // f32 LE 三平面 (R,G,B 顺序) + 打印 describe/尺寸/均值,
+            // 供主机校验输入解码与外部工具逐像素对照。
+            let kind = args[2].as_str();
+            let path = std::path::Path::new(&args[3]);
+            let (w, h, describe, r, g, b, m) = match kind {
+                "fits" => {
+                    let mut st = sfengine::fits::FitsStream::open(path).expect("open fits");
+                    let (w, h) = (st.width, st.height);
+                    let n = w * h;
+                    let (mut r, mut g, mut b, mut m) =
+                        (vec![0f32; n], vec![0f32; n], vec![0f32; n], vec![0u8; n]);
+                    if st.bayer.is_some() {
+                        // 走帧源去马赛克路径
+                        let mut src = sfengine::linear::FitsLinSource::new(vec![path.to_path_buf()])
+                            .expect("fits source");
+                        use sfengine::linear::LinearSource;
+                        src.begin_frame(0).expect("begin");
+                        src.read_band_with_mask(0, h as i32, &mut r, &mut g, &mut b, &mut m)
+                            .expect("read band");
+                        src.end_frame();
+                    } else {
+                        st.read_band_planes(0, h, &mut r, &mut g, &mut b, &mut m).expect("read");
+                        let scale = st.engine_scale().expect("scale");
+                        for p in [&mut r, &mut g, &mut b] {
+                            for v in p.iter_mut() { *v *= scale; }
+                        }
+                    }
+                    (w, h, st.describe(), r, g, b, m)
+                }
+                "tiff" => {
+                    // 可选第 5 参数口径 auto|linear|srgb (手动覆盖校验)
+                    let domain = args.get(5)
+                        .map(|v| sfengine::tiff::TiffDomain::parse(v).expect("tiff domain"))
+                        .unwrap_or(sfengine::tiff::TiffDomain::Auto);
+                    let mut st = sfengine::tiff::TiffStream::open_with_domain(path, domain)
+                        .expect("open tiff");
+                    let (w, h) = (st.width, st.height);
+                    let n = w * h;
+                    let (mut r, mut g, mut b, mut m) =
+                        (vec![0f32; n], vec![0f32; n], vec![0f32; n], vec![0u8; n]);
+                    st.read_band_planes(0, h, &mut r, &mut g, &mut b, &mut m).expect("read");
+                    (w, h, st.describe(), r, g, b, m)
+                }
+                other => {
+                    eprintln!("dump-linear kind 须为 fits|tiff, 实际 {}", other);
+                    exit(2);
+                }
+            };
+            let n = w * h;
+            let mut out = Vec::with_capacity(n * 12);
+            for p in [&r, &g, &b] {
+                for v in p.iter() {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            std::fs::write(&args[4], &out).expect("write dump");
+            let mean = |p: &[f32]| {
+                let (mut s, mut c) = (0f64, 0usize);
+                for (i, v) in p.iter().enumerate() {
+                    if m[i] == 1 && v.is_finite() { s += *v as f64; c += 1; }
+                }
+                if c > 0 { s / c as f64 } else { f64::NAN }
+            };
+            let valid = m.iter().filter(|v| **v == 1).count();
+            println!("describe={} size={}x{} valid={}/{} mean_r={:.8} mean_g={:.8} mean_b={:.8}",
+                describe, w, h, valid, n, mean(&r), mean(&g), mean(&b));
+            println!("rss_kb_after={}", sfengine::job::rss_kb());
+        }
         "run" => {
             // run <spec> <result>: 执行任务规格 (与 JNI 同一入口)
             let mut prog = |done: i32, total: i32, text: &str| {

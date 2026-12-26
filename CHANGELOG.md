@@ -1,3 +1,9 @@
+## v71.1.0 (versionCode 448, crate 6.14.0)
+- TIFF 输入全链新增 (零外部 crate 手写 LZW/DEFLATE): 经典 TIFF 大小端、8/16 位整数/16 位半浮点与有符号/32 位浮点、灰度/RGB/RGBA、无压缩/LZW/Deflate、Predictor 1/2/3、strip/tile、chunky/planar、Orientation 1-8、多页取第一页明示; BigTIFF/JPEG 压缩/调色板/CMYK/32 位整数等明确报错不静默降级。
+- TIFF 数值口径自动判定+手动覆盖 (Siril 线性 TIFF16 挂 sRGB ICC 实测靠 ICC 分不出来): 浮点/ICC Linear->线性; 天文软件 (Siril/PixInsight/Sequator 等) 16 位->线性; 8 位与修图软件 16 位->已成像 sRGB (EOTF 线性化); 判不准 16 位默认线性。参数页 TIFF 整组时出现「TIFF 口径 自动/线性/已成像 sRGB」(默认自动、持久化、预览即时反映), spec 恒写 tiff_domain, diag 恒写 requested/effective/rule+software。Siril 真实线性样本中间调 0.18 保住 (旧判定压至 0.027)。
+- FITS 补缺 (输入 v71 已有): Bayer CFA (BAYERPAT 四相位+偏移) 双线性去马赛克, 修此前静默当灰度复制; 压缩 FITS (RICE/GZIP) 明确拒绝; diag/summary 明示 input_format。TIFF/FITS 须整组选入堆栈模式, 不与 RAW/DNG/JPG 混组 (双层拦截), 校准帧不支持明示; 全景/延时未接。
+- 验证: 20 样本逐像素 maxdiff<=6e-8、负样本 5 全拒绝、M20 Bayer FITS vs 同源 TIFF16 残差同 0.09px; cargo 两档与锚回归见交付 REPORT.md。真机选图/口径预览/大 TIFF 内存与 v71 遗留项按 CHECKLIST.md 一并验。
+
 ## v71.0.0 (versionCode 447, crate 6.13.0)
 - 延时同进程第二趟必崩修复: AI skyseg 全局 ncnn Net 每趟 clear+重载、opt.num_threads=2 在 load 前设置 (旧 set_num_threads 为 no-op 实际全核推理, 主机峰值 RSS 1011->673MB); 延时 AI 先验按参考帧 uri+画布缓存, 同序列连跑不二次推理; 两处 segmentSky 前后加 CrashLog MARK。地景堆栈同风险面同覆盖。
 - calib CFA 修复轮 P1-P8+边缘: 检测/对齐与累积分离 (检测不减 subtract 防图样噪声掉帧, M31 valid 22->27); 主偏置相减可关 (spec 恒写); flat_norm sigma>1% 自适应平滑; 坏点阈值含主帧 sigma+张数/坏点/clamp 警告; n=3/4 对称截尾; 错选守卫 (subtract 基底/flat 角中心比警告, legacy 全无效平场显式报错); diag 统一键+requested/effective+warnings_b64; 摘要文案修正; 电平警告阈值 4DN; demosaic 边缘 tap reflect101 (M42 dist0 2859->9、magenta 666->0)。
