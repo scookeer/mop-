@@ -9,7 +9,7 @@ Current version: **v71.0.0** (versionCode 447 / crate 6.13.0)
 
 Download (GitHub Release, APK + source zip):
 
-https://github.com/scookeer/mop-/releases/tag/build-169-v71.0.0
+https://github.com/scookeer/mop-/releases/tag/build-171-v71.0.0
 
 > Status, stated plainly: v71.0.0 passed the host validation matrix
 > and a fully green GitHub Actions build (#169); **on-device
