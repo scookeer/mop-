@@ -5,16 +5,16 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v71.0.0** (versionCode 447 / crate 6.13.0)
+Current version: **v71.1.0** (versionCode 448 / crate 6.14.0)
 
 Download (GitHub Release, APK + source zip):
 
-https://github.com/scookeer/mop-/releases/tag/build-171-v71.0.0
+https://github.com/scookeer/mop-/releases/tag/build-172-v71.1.0
 
-> Status, stated plainly: v71.0.0 passed the host validation matrix
-> and a fully green GitHub Actions build (#169); **on-device
-> verification is still in progress**. Device reports are welcome
-> (template at the end).
+> Status, stated plainly: v71.1.0 passed the host validation matrix
+> and a fully green GitHub Actions build (#172); **on-device
+> verification is still in progress** (including v71 leftovers).
+> Device reports are welcome (template at the end).
 
 ## Why
 
@@ -60,6 +60,11 @@ parameters, cancellable runs, long-press compare against a single frame.
   Bayer sensors). Non-Bayer data such as Fujifilm X-Trans is rejected
   explicitly, never silently downgraded to the preview image.
   JPEG/PNG supported; mixed portrait/landscape groups auto-rotated.
+  Since v71.1, whole-group TIFF input (8/16-bit and float,
+  LZW/Deflate, linear/sRGB domain auto-detection with manual
+  override) and FITS input (incl. Bayer colour demosaic) work in
+  stacking modes; they do not mix with RAW/JPG groups, and
+  unsupported compression/formats are rejected explicitly.
 - **Calibration frames**: dark / bias / flat, full chain. Since v71
   the CFA-domain path is the default when calibration frames are
   provided (skipped automatically when none are): detection/alignment
@@ -98,6 +103,22 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## What changed in v71.1.0
+
+- **TIFF input, full chain**: 8/16-bit integer, half float, 32-bit
+  float, grey/RGB/RGBA, uncompressed/LZW/Deflate, orientation tags;
+  BigTIFF/JPEG-compressed/CMYK and friends are rejected explicitly.
+  Linear/sRGB domain auto-detection (Siril linear TIFF16 is no
+  longer double-darkened; midtone 0.18 preserved) plus a manual
+  override in the parameter page, with the decision disclosed in diag.
+- **FITS fixes**: Bayer colour-camera FITS now demosaics correctly
+  (previously silently treated as grey), compressed FITS is rejected
+  explicitly, and diag/summary disclose the input format.
+- **Validation**: 20 samples pixel-compared, M20 FITS/TIFF arms both
+  at 0.09px residual; cargo both tiers lib 349 + synthetic 11,
+  JUnit 108, landscape/deep-sky anchors byte-identical to v71,
+  GitHub Actions #172 fully green. On-device verification in progress.
 
 ## What changed in v71.0.0
 
