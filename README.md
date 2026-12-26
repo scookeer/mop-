@@ -4,14 +4,14 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v71.0.0**（versionCode 447 / crate 6.13.0）
+当前版本：**v71.1.0**（versionCode 448 / crate 6.14.0）
 
 下载（GitHub Release，APK + 源码 zip）：
 
-https://github.com/scookeer/mop-/releases/tag/build-171-v71.0.0
+https://github.com/scookeer/mop-/releases/tag/build-172-v71.1.0
 
-> 状态如实标注：v71.0.0 已通过主机验证矩阵与 GitHub Actions #169
-> 全绿构建；**真机验证进行中**，欢迎反馈真机问题（见文末模板）。
+> 状态如实标注：v71.1.0 已通过主机验证矩阵与 GitHub Actions #172
+> 全绿构建；**真机验证进行中**（含 v71 遗留项），欢迎反馈真机问题（见文末模板）。
 
 ## 为什么做这个
 
@@ -46,7 +46,10 @@ https://github.com/scookeer/mop-/releases/tag/build-171-v71.0.0
 - **输入**：DNG 与七家相机 RAW 直读（佳能、尼康含 HE/HE*、索尼、
   富士、OM System、松下、宾得，Bayer 传感器）；非 Bayer 数据
   （如富士 X-Trans）明确拒绝，不会静默降级成预览图。
-  JPEG/PNG 同样支持；横竖混组自动旋转。
+  JPEG/PNG 同样支持；横竖混组自动旋转。v71.1 起 TIFF 整组输入
+  （8/16 位/浮点、LZW/Deflate，线性/sRGB 口径自动判定+手动覆盖）
+  与 FITS 整组输入（含 Bayer 彩色去马赛克）同样支持堆栈模式，
+  不与 RAW/JPG 混组，不支持的压缩/格式明确报错。
 - **校准帧**：暗场 / 偏置 / 平场全链。v71 起 CFA 域校准为默认路径
   （有校准帧时默认开，无帧自动跳过）：检测/对齐与累积分离，
   坏点检测含主帧噪声项，错选校准帧（暗场选成平场等）明确警告，
@@ -73,6 +76,19 @@ https://github.com/scookeer/mop-/releases/tag/build-171-v71.0.0
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v71.1.0 更新要点
+
+- **TIFF 输入全链**：8/16 位整数、半浮点、32 位浮点、灰度/RGB/RGBA、
+  无压缩/LZW/Deflate、方向标签；BigTIFF/JPEG 压缩/CMYK 等明确报错。
+  线性/sRGB 口径自动判定（Siril 线性 TIFF16 不再被二次压暗，
+  中间调 0.18 保住）+ 参数页手动覆盖，diag 明示判定依据。
+- **FITS 补缺**：Bayer 彩色相机 FITS 正确去马赛克（此前静默当灰度），
+  压缩 FITS 明确拒绝，diag/summary 明示输入格式。
+- **验证**：20 样本逐像素对照、M20 FITS/TIFF 双臂残差同 0.09px；
+  cargo 两档 lib 349 + synthetic 11 全过，JUnit 108 过，
+  地景/深空锚与 v71 逐字节一致，GitHub Actions #172 全绿。
+  真机验证进行中。
 
 ## v71.0.0 更新要点
 
