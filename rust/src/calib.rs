@@ -609,6 +609,12 @@ impl LinearSource for CalibSource {
     fn is_raw(&self, index: i32) -> bool {
         self.inner.is_raw(index)
     }
+    fn is_linear_data(&self, index: i32) -> bool {
+        self.inner.is_linear_data(index)
+    }
+    fn source_label(&self, index: i32) -> &'static str {
+        self.inner.source_label(index)
+    }
     fn begin_frame(&mut self, index: i32) -> LRes<()> {
         self.inner.begin_frame(index)
     }

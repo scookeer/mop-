@@ -1,7 +1,7 @@
 package com.muse.starfieldstacker
 
 internal val ABOUT_TEXT: String =
-        "星野堆栈 v71.1.0\n\n" +
+        "星野堆栈 v71.2.0\n\n" +
         "源码与发布页: https://github.com/scookeer/mop-\n\n" +
         "手机端星空 RAW 堆栈：同机位星野照片按星点自动对齐后多帧平均降噪，" +
         "地面保持底图不糊，天空与地面在地平线处羽化融合。v70 界面改为任务向导式：" +
@@ -14,7 +14,7 @@ internal val ABOUT_TEXT: String =
         "均可直读获得完整的线性 RAW 流程，无需先转 DNG；RAW/DNG/JPEG/PNG 可混合组堆栈 (引擎线性域归一尺寸/方向/曝光, JPG 已成像色域不可恢复)，校准帧（暗/平/偏置）同样支持相机 RAW。" +
         "富士 X-Trans、Foveon、像素偏移移、mRAW/sRAW、索尼无损中/小档暂不支持，选入后会明确报错。" +
         "JPEG/PNG 按 8 位原图观感输出，同样支持去光污染、降噪与轨迹清单。全景拼接同样接受 DNG 与相机 RAW。" +
-        "v71.1 新增 TIFF 输入（8/16 位、浮点、LZW/Deflate，线性/sRGB 口径自动判定+手动覆盖）与 FITS Bayer 彩色去马赛克；TIFF/FITS 须整组选入堆栈模式，不与 RAW/JPG 混组，不支持的压缩/格式明确报错。\n\n" +
+        "v71.2 打包分享按所选格式出主文件 (此前写死 PNG16), TIFF16 导出 Deflate 无损压缩 (体积约降 35%); v71.1 新增 TIFF 输入（8/16 位、浮点、LZW/Deflate，线性/sRGB 口径自动判定+手动覆盖）与 FITS Bayer 彩色去马赛克；TIFF/FITS 须整组选入堆栈模式，不与 RAW/JPG 混组，不支持的压缩/格式明确报错。\n\n" +
         "DNG 自带的镜头暗角校正图会自动应用。\n\n" +
         "深空模式 drizzle 超分辨率 (实验功能, 默认关, 1.5×/2×, pixfrac 默认 0.7 可调): 积累端以缩小像素滴投到放大网格; 主机实测细节净增益尚未证明 (颗粒更平滑、画布更大), 且内存与临时文件压力大 (峰值约 1.3–1.7GB、临时至约 7.3GB), 帧数与亚像素抖动不足时摘要会明示收益有限。\n\n" +
         "尚未实现：独立镜头畸变校正、JPEG-XL 压缩 DNG。\n\n" +

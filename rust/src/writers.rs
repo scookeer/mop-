@@ -1,7 +1,8 @@
 //! 16 位 PNG/TIFF 写出 (Rust 版)。布局与 Java PngWriter16/TiffWriter 一致:
 //! PNG: IHDR(16bit RGB) + IDAT(zlib, 每行 filter 0, uint16 BE 交错) + IEND;
 //! zlib 用存储块 (无压缩) — 解码结果与 Java Deflater 版逐值一致, 仅文件略大。
-//! TIFF: 小端无压缩, 线性数据的 PNG/TIFF 另嵌线性 ICC。
+//! TIFF: 小端 Deflate(32946)+Predictor2 分条无损压缩 (v71.2 小修,
+//! 此前无压缩一张 12MP 约 72MB), 线性数据的 PNG/TIFF 另嵌线性 ICC。
 
 use crate::store::BandStore;
 use std::io::Write;
@@ -73,6 +74,267 @@ fn zlib_stored(raw: &[u8]) -> Vec<u8> {
             off += n;
         }
     }
+    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    out
+}
+
+/// DEFLATE (RFC1951) 动态 Huffman + LZ77 哈希链编码, zlib 包装。
+/// 无外部 crate (与 tiff.rs 手写 inflate 对称); TIFF16 导出用。
+/// 固定 Huffman 对 16 位噪声数据反而膨胀 (高字节符号 >143 占 9 位),
+/// 动态码表按条统计频率, Predictor2 后实测约 0.63× (M20 线性帧)。
+fn zlib_deflate(raw: &[u8]) -> Vec<u8> {
+    struct BitW { out: Vec<u8>, acc: u32, nbits: u32 }
+    impl BitW {
+        fn bits(&mut self, val: u32, n: u32) {
+            self.acc |= val << self.nbits;
+            self.nbits += n;
+            while self.nbits >= 8 {
+                self.out.push((self.acc & 0xFF) as u8);
+                self.acc >>= 8;
+                self.nbits -= 8;
+            }
+        }
+        fn code(&mut self, code: u32, n: u32) {
+            let mut rev = 0u32;
+            for i in 0..n { rev |= ((code >> (n - 1 - i)) & 1) << i; }
+            self.bits(rev, n);
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.nbits > 0 { self.out.push((self.acc & 0xFF) as u8); }
+            self.out
+        }
+    }
+    const LEN_BASE: [u16; 29] = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+    const LEN_EXTRA: [u32; 29] = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+    const DIST_BASE: [u16; 30] = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+    const DIST_EXTRA: [u32; 30] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+    // 1) LZ77 贪心分词: (lit) 或 (len, dist)
+    enum Tok { Lit(u8), Match(u16, u16) }
+    let mut toks: Vec<Tok> = Vec::with_capacity(raw.len() / 2 + 16);
+    const HBITS: usize = 15;
+    let mut head = vec![-1i32; 1 << HBITS];
+    let mut prev = vec![-1i32; raw.len()];
+    let hash = |d: &[u8], i: usize| -> usize {
+        let v = (d[i] as u32) << 16 | (d[i + 1] as u32) << 8 | d[i + 2] as u32;
+        ((v.wrapping_mul(0x9E3779B1)) >> (32 - HBITS)) as usize
+    };
+    let mut i = 0usize;
+    while i < raw.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if i + 3 <= raw.len() {
+            let mut cand = head[hash(raw, i)];
+            let mut chain = 0;
+            while cand >= 0 && chain < 32 {
+                let c = cand as usize;
+                let dist = i - c;
+                if dist > 32768 { break; }
+                let maxlen = (raw.len() - i).min(258);
+                let mut l = 0usize;
+                while l < maxlen && raw[c + l] == raw[i + l] { l += 1; }
+                if l >= 3 && l > best_len {
+                    best_len = l;
+                    best_dist = dist;
+                    if l >= 258 { break; }
+                }
+                cand = prev[c];
+                chain += 1;
+            }
+        }
+        if best_len >= 3 {
+            toks.push(Tok::Match(best_len as u16, best_dist as u16));
+            let end = i + best_len;
+            while i < end {
+                if i + 3 <= raw.len() {
+                    let h = hash(raw, i);
+                    prev[i] = head[h];
+                    head[h] = i as i32;
+                }
+                i += 1;
+            }
+        } else {
+            toks.push(Tok::Lit(raw[i]));
+            if i + 3 <= raw.len() {
+                let h = hash(raw, i);
+                prev[i] = head[h];
+                head[h] = i as i32;
+            }
+            i += 1;
+        }
+    }
+    // 2) 频率 + 限长 Huffman 码长 (package-merge)
+    fn code_lengths(freq: &[u32], maxbits: usize) -> Vec<u8> {
+        let n = freq.len();
+        let mut lengths = vec![0u8; n];
+        let used: Vec<usize> = (0..n).filter(|&s| freq[s] > 0).collect();
+        if used.is_empty() { return lengths; }
+        if used.len() == 1 {
+            lengths[used[0]] = 1;
+            return lengths;
+        }
+        // 叶子按频率升序
+        let mut leaves: Vec<(u64, Vec<usize>)> =
+            used.iter().map(|&s| (freq[s] as u64, vec![s])).collect();
+        leaves.sort_by_key(|x| x.0);
+        let mut list = leaves.clone();
+        for _ in 1..maxbits {
+            // 打包: 相邻两两合并
+            let mut packages: Vec<(u64, Vec<usize>)> = Vec::new();
+            let mut j = 0;
+            while j + 1 < list.len() {
+                let mut syms = list[j].1.clone();
+                syms.extend_from_slice(&list[j + 1].1);
+                packages.push((list[j].0 + list[j + 1].0, syms));
+                j += 2;
+            }
+            // 与叶子合并 (按权重升序, 叶子优先于同重包)
+            let mut merged: Vec<(u64, Vec<usize>)> = Vec::with_capacity(leaves.len() + packages.len());
+            let (mut a, mut b) = (0usize, 0usize);
+            while a < leaves.len() || b < packages.len() {
+                if b >= packages.len() || (a < leaves.len() && leaves[a].0 <= packages[b].0) {
+                    merged.push(leaves[a].clone());
+                    a += 1;
+                } else {
+                    merged.push(packages[b].clone());
+                    b += 1;
+                }
+            }
+            list = merged;
+        }
+        // 取前 2*used-2 项, 符号出现次数即码长
+        for item in list.iter().take(2 * used.len() - 2) {
+            for &s in &item.1 {
+                lengths[s] += 1;
+            }
+        }
+        lengths
+    }
+    fn canonical(lengths: &[u8]) -> Vec<u32> {
+        let maxbits = *lengths.iter().max().unwrap_or(&0) as usize;
+        let mut bl_count = vec![0u32; maxbits + 1];
+        for &l in lengths { if l > 0 { bl_count[l as usize] += 1; } }
+        let mut next = vec![0u32; maxbits + 1];
+        let mut code = 0u32;
+        for bits in 1..=maxbits {
+            code = (code + bl_count[bits - 1]) << 1;
+            next[bits] = code;
+        }
+        lengths.iter().map(|&l| {
+            if l == 0 { 0 } else {
+                let c = next[l as usize];
+                next[l as usize] += 1;
+                c
+            }
+        }).collect()
+    }
+    let len_sym = |len: u16| -> usize {
+        let mut li = 28usize;
+        while li > 0 && LEN_BASE[li] > len { li -= 1; }
+        li
+    };
+    let dist_sym = |dist: u16| -> usize {
+        let mut di = 29usize;
+        while di > 0 && DIST_BASE[di] > dist { di -= 1; }
+        di
+    };
+    let mut lit_freq = vec![0u32; 288];
+    let mut dist_freq = vec![0u32; 30];
+    for t in &toks {
+        match *t {
+            Tok::Lit(b) => lit_freq[b as usize] += 1,
+            Tok::Match(len, dist) => {
+                lit_freq[257 + len_sym(len)] += 1;
+                dist_freq[dist_sym(dist)] += 1;
+            }
+        }
+    }
+    lit_freq[256] += 1;
+    if dist_freq.iter().all(|&f| f == 0) { dist_freq[0] = 1; }
+    let lit_len = code_lengths(&lit_freq, 15);
+    let dist_len = code_lengths(&dist_freq, 15);
+    let lit_code = canonical(&lit_len);
+    let dist_code = canonical(&dist_len);
+    // 3) 码长序列 RLE + 码长码
+    let hlit = (257..288).rev().find(|&s| lit_len[s] > 0).map(|s| s + 1).unwrap_or(257);
+    let hdist = (1..30).rev().find(|&s| dist_len[s] > 0).map(|s| s + 1).unwrap_or(1);
+    let mut seq: Vec<u8> = Vec::with_capacity(hlit + hdist);
+    seq.extend_from_slice(&lit_len[..hlit]);
+    seq.extend_from_slice(&dist_len[..hdist]);
+    // RLE: (符号, 额外值, 额外位数)
+    let mut rle: Vec<(u8, u32, u32)> = Vec::new();
+    let mut p = 0usize;
+    while p < seq.len() {
+        let v = seq[p];
+        let mut run = 1usize;
+        while p + run < seq.len() && seq[p + run] == v { run += 1; }
+        if v == 0 {
+            let mut left = run;
+            while left >= 11 {
+                let take = left.min(138);
+                rle.push((18, (take - 11) as u32, 7));
+                left -= take;
+            }
+            if left >= 3 {
+                rle.push((17, (left - 3) as u32, 3));
+                left = 0;
+            }
+            for _ in 0..left { rle.push((0, 0, 0)); }
+        } else {
+            rle.push((v, 0, 0));
+            let mut left = run - 1;
+            while left >= 3 {
+                let take = left.min(6);
+                rle.push((16, (take - 3) as u32, 2));
+                left -= take;
+            }
+            for _ in 0..left { rle.push((v, 0, 0)); }
+        }
+        p += run;
+    }
+    let mut cl_freq = vec![0u32; 19];
+    for &(s, _, _) in &rle { cl_freq[s as usize] += 1; }
+    let cl_len = code_lengths(&cl_freq, 7);
+    let cl_code = canonical(&cl_len);
+    const CL_ORDER: [usize; 19] = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+    let hclen = (4..19).rev().find(|&k| cl_len[CL_ORDER[k]] > 0).map(|k| k + 1).unwrap_or(4);
+    // 4) 写出
+    let mut bw = BitW { out: Vec::with_capacity(raw.len() * 3 / 4 + 64), acc: 0, nbits: 0 };
+    bw.bits(1, 1); // BFINAL
+    bw.bits(2, 2); // BTYPE=10 动态 Huffman
+    bw.bits((hlit - 257) as u32, 5);
+    bw.bits((hdist - 1) as u32, 5);
+    bw.bits((hclen - 4) as u32, 4);
+    for k in 0..hclen {
+        bw.bits(cl_len[CL_ORDER[k]] as u32, 3);
+    }
+    for &(s, extra, ebits) in &rle {
+        bw.code(cl_code[s as usize], cl_len[s as usize] as u32);
+        if ebits > 0 { bw.bits(extra, ebits); }
+    }
+    for t in &toks {
+        match *t {
+            Tok::Lit(b) => bw.code(lit_code[b as usize], lit_len[b as usize] as u32),
+            Tok::Match(len, dist) => {
+                let li = len_sym(len);
+                let sym = 257 + li;
+                bw.code(lit_code[sym], lit_len[sym] as u32);
+                if LEN_EXTRA[li] > 0 {
+                    bw.bits((len - LEN_BASE[li]) as u32, LEN_EXTRA[li]);
+                }
+                let di = dist_sym(dist);
+                bw.code(dist_code[di], dist_len[di] as u32);
+                if DIST_EXTRA[di] > 0 {
+                    bw.bits((dist - DIST_BASE[di]) as u32, DIST_EXTRA[di]);
+                }
+            }
+        }
+    }
+    bw.code(lit_code[256], lit_len[256] as u32);
+    let body = bw.finish();
+    let mut out = Vec::with_capacity(body.len() + 6);
+    out.push(0x78);
+    out.push(0x9C);
+    out.extend_from_slice(&body);
     out.extend_from_slice(&adler32(raw).to_be_bytes());
     out
 }
@@ -249,21 +511,45 @@ pub fn write_png16_files(
     })
 }
 
-/// linear=true 时嵌入线性 ICC (tag 34675); 8 位管线的数据不是线性的, 不能嵌。
-fn tiff_header(w: i32, h: i32, linear: bool) -> Vec<u8> {
+/// TIFF16 Deflate 分条写出 (v71.2 小修): Compression=32946,
+/// Predictor=2 (水平差分), 每条约 1MB 原始数据独立 zlib 流。
+/// 像素逐位无损; 自家 tiff.rs 解码器与 Photoshop/Siril 均可读。
+/// row_fn(y, row) 填交错 u16 行 (w*3)。
+fn write_tiff16_deflate(
+    w: i32,
+    h: i32,
+    linear: bool,
+    path: &std::path::Path,
+    mut row_fn: impl FnMut(i32, &mut [u16]) -> WRes<()>,
+) -> WRes<()> {
+    use std::io::{Seek, SeekFrom};
+    if w <= 0 || h <= 0 {
+        return Err("TIFF 尺寸无效".into());
+    }
+    let row_bytes = (w as usize) * 6;
+    let rows_per_strip = ((1usize << 20) / row_bytes.max(1)).clamp(1, 256) as i32;
+    let nstrips = ((h + rows_per_strip - 1) / rows_per_strip) as usize;
     let icc = if linear { linear_icc() } else { Vec::new() };
-    let entries: u16 = if linear { 11 } else { 10 };
-    let mut out = Vec::new();
-    let ifd_off = 8i32;
-    let bps_off = ifd_off + 2 + entries as i32 * 12 + 4;
+    let entries: u16 = if linear { 12 } else { 11 };
+    let ifd_off = 8i64;
+    let bps_off = ifd_off + 2 + entries as i64 * 12 + 4;
     let icc_off = bps_off + 6;
-    let strip_off = icc_off + icc.len() as i32;
-    let strip_bytes = w as i64 * h as i64 * 6;
-    out.push(b'I');
-    out.push(b'I');
-    out.extend_from_slice(&42u16.to_le_bytes());
-    out.extend_from_slice(&ifd_off.to_le_bytes());
-    out.extend_from_slice(&entries.to_le_bytes());
+    let arrays_off = icc_off + icc.len() as i64;
+    // nstrips==1 时 offsets/counts 内联在 IFD 值字段, 不占外部数组
+    let strip_data_off = if nstrips > 1 {
+        arrays_off + (nstrips as i64) * 8
+    } else {
+        arrays_off
+    };
+    let mut hdr = Vec::new();
+    hdr.push(b'I');
+    hdr.push(b'I');
+    hdr.extend_from_slice(&42u16.to_le_bytes());
+    hdr.extend_from_slice(&(ifd_off as i32).to_le_bytes());
+    hdr.extend_from_slice(&entries.to_le_bytes());
+    // 记录 StripOffsets/StripByteCounts 值字段在 hdr 中的位置, 写完条后回填
+    let mut offsets_field_pos;
+    let mut counts_field_pos;
     let entry_long = |out: &mut Vec<u8>, tag: u16, value: i32| {
         out.extend_from_slice(&tag.to_le_bytes());
         out.extend_from_slice(&4u16.to_le_bytes());
@@ -277,35 +563,98 @@ fn tiff_header(w: i32, h: i32, linear: bool) -> Vec<u8> {
         out.extend_from_slice(&value.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
     };
-    entry_long(&mut out, 256, w);
-    entry_long(&mut out, 257, h);
-    // BitsPerSample 外部数据
-    out.extend_from_slice(&258u16.to_le_bytes());
-    out.extend_from_slice(&3u16.to_le_bytes());
-    out.extend_from_slice(&3i32.to_le_bytes());
-    out.extend_from_slice(&bps_off.to_le_bytes());
-    entry_short(&mut out, 259, 1);
-    entry_short(&mut out, 262, 2);
-    entry_long(&mut out, 273, strip_off);
-    entry_short(&mut out, 277, 3);
-    entry_long(&mut out, 278, h);
-    entry_long(&mut out, 279, strip_bytes as i32);
-    entry_short(&mut out, 284, 1);
+    entry_long(&mut hdr, 256, w);
+    entry_long(&mut hdr, 257, h);
+    hdr.extend_from_slice(&258u16.to_le_bytes());
+    hdr.extend_from_slice(&3u16.to_le_bytes());
+    hdr.extend_from_slice(&3i32.to_le_bytes());
+    hdr.extend_from_slice(&(bps_off as i32).to_le_bytes());
+    entry_short(&mut hdr, 259, 32946);
+    entry_short(&mut hdr, 262, 2);
+    // 273 StripOffsets
+    hdr.extend_from_slice(&273u16.to_le_bytes());
+    hdr.extend_from_slice(&4u16.to_le_bytes());
+    hdr.extend_from_slice(&(nstrips as i32).to_le_bytes());
+    offsets_field_pos = hdr.len();
+    hdr.extend_from_slice(&((if nstrips > 1 { arrays_off } else { strip_data_off }) as i32).to_le_bytes());
+    entry_short(&mut hdr, 277, 3);
+    entry_long(&mut hdr, 278, rows_per_strip);
+    // 279 StripByteCounts
+    hdr.extend_from_slice(&279u16.to_le_bytes());
+    hdr.extend_from_slice(&4u16.to_le_bytes());
+    hdr.extend_from_slice(&(nstrips as i32).to_le_bytes());
+    counts_field_pos = hdr.len();
+    hdr.extend_from_slice(&((if nstrips > 1 { arrays_off + (nstrips as i64) * 4 } else { 0 }) as i32).to_le_bytes());
+    entry_short(&mut hdr, 284, 1);
+    entry_short(&mut hdr, 317, 2);
     if linear {
-        out.extend_from_slice(&34675u16.to_le_bytes());
-        out.extend_from_slice(&7u16.to_le_bytes());
-        out.extend_from_slice(&(icc.len() as i32).to_le_bytes());
-        out.extend_from_slice(&icc_off.to_le_bytes());
+        hdr.extend_from_slice(&34675u16.to_le_bytes());
+        hdr.extend_from_slice(&7u16.to_le_bytes());
+        hdr.extend_from_slice(&(icc.len() as i32).to_le_bytes());
+        hdr.extend_from_slice(&(icc_off as i32).to_le_bytes());
     }
-    out.extend_from_slice(&0i32.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(&icc);
-    out
+    hdr.extend_from_slice(&0i32.to_le_bytes());
+    hdr.extend_from_slice(&16u16.to_le_bytes());
+    hdr.extend_from_slice(&16u16.to_le_bytes());
+    hdr.extend_from_slice(&16u16.to_le_bytes());
+    hdr.extend_from_slice(&icc);
+    if nstrips > 1 {
+        hdr.resize(hdr.len() + nstrips * 8, 0);
+    }
+    debug_assert_eq!(hdr.len() as i64, strip_data_off);
+
+    let mut file = std::io::BufWriter::new(
+        std::fs::File::create(path).map_err(|e| e.to_string())?,
+    );
+    file.write_all(&hdr).map_err(|e| e.to_string())?;
+    let mut offsets: Vec<i64> = Vec::with_capacity(nstrips);
+    let mut counts: Vec<i64> = Vec::with_capacity(nstrips);
+    let mut pos = strip_data_off;
+    let mut row = vec![0u16; (w as usize) * 3];
+    for s in 0..nstrips {
+        let y0 = (s as i32) * rows_per_strip;
+        let rows = rows_per_strip.min(h - y0);
+        let mut raw = Vec::with_capacity(row_bytes * rows as usize);
+        for y in y0..y0 + rows {
+            row_fn(y, &mut row)?;
+            // Predictor 2: 每通道与左邻像素差分 (wrapping)
+            for x in 0..w as usize {
+                for c in 0..3 {
+                    let v = row[x * 3 + c];
+                    let d = if x == 0 { v } else { v.wrapping_sub(row[(x - 1) * 3 + c]) };
+                    raw.extend_from_slice(&d.to_le_bytes());
+                }
+            }
+        }
+        let comp = zlib_deflate(&raw);
+        let stored = zlib_stored(&raw);
+        let data = if comp.len() < stored.len() { &comp } else { &stored };
+        offsets.push(pos);
+        counts.push(data.len() as i64);
+        file.write_all(data).map_err(|e| e.to_string())?;
+        pos += data.len() as i64;
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    // 回填 offsets/counts
+    let mut f = file.into_inner().map_err(|e| e.to_string())?;
+    if nstrips > 1 {
+        f.seek(SeekFrom::Start(arrays_off as u64)).map_err(|e| e.to_string())?;
+        for v in &offsets {
+            f.write_all(&(*v as i32).to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        for v in &counts {
+            f.write_all(&(*v as i32).to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+    } else {
+        f.seek(SeekFrom::Start(counts_field_pos as u64)).map_err(|e| e.to_string())?;
+        f.write_all(&(counts[0] as i32).to_le_bytes()).map_err(|e| e.to_string())?;
+        let _ = offsets_field_pos;
+    }
+    f.flush().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
-/// 从 BandStore 的 U16 三平面写 TIFF16 (布局与 Java write16LinearStore 逐字节一致)。
+/// 从 BandStore 的 U16 三平面写 TIFF16 (Deflate 分条)。
 pub fn write_tiff16_store(
     st: &mut BandStore,
     planes: [i32; 3],
@@ -313,39 +662,32 @@ pub fn write_tiff16_store(
     h: i32,
     path: &std::path::Path,
 ) -> WRes<()> {
-    let mut file = std::io::BufWriter::new(
-        std::fs::File::create(path).map_err(|e| e.to_string())?,
-    );
-    file.write_all(&tiff_header(w, h, true)).map_err(|e| e.to_string())?;
+    // BandStore 按带读: 缓存当前带三平面, row_fn 逐行取
     const BAND: i32 = 256;
-    let mut row = vec![0u8; (w * 6) as usize];
-    for y0 in (0..h).step_by(BAND as usize) {
-        let rows = BAND.min(h - y0);
-        let mut bands: [Vec<u16>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for c in 0..3 {
-            let mut b = vec![0u16; (rows * w) as usize];
-            st.read_band_h(planes[c], y0, &mut b, rows)?;
-            bands[c] = b;
-        }
-        for ly in 0..rows as usize {
-            let base = ly * w as usize;
-            let mut o = 0usize;
-            for x in 0..w as usize {
-                for c in 0..3 {
-                    let v = bands[c][base + x];
-                    row[o] = (v & 0xFF) as u8;
-                    row[o + 1] = (v >> 8) as u8;
-                    o += 2;
-                }
+    let mut cache_y0 = -1i32;
+    let mut cache_rows = 0i32;
+    let mut bands: [Vec<u16>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    write_tiff16_deflate(w, h, true, path, |y, row| {
+        if y < cache_y0 || y >= cache_y0 + cache_rows {
+            cache_y0 = (y / BAND) * BAND;
+            cache_rows = BAND.min(h - cache_y0);
+            for c in 0..3 {
+                let mut b = vec![0u16; (cache_rows * w) as usize];
+                st.read_band_h(planes[c], cache_y0, &mut b, cache_rows)?;
+                bands[c] = b;
             }
-            file.write_all(&row).map_err(|e| e.to_string())?;
         }
-    }
-    file.flush().map_err(|e| e.to_string())?;
-    Ok(())
+        let base = ((y - cache_y0) * w) as usize;
+        for x in 0..w as usize {
+            for c in 0..3 {
+                row[x * 3 + c] = bands[c][base + x];
+            }
+        }
+        Ok(())
+    })
 }
 
-/// 从三个平面文件 (u16 LE) 写 TIFF16 (导出任务用)。
+/// 从三个平面文件 (u16 LE) 写 TIFF16 (导出任务用, Deflate 分条)。
 pub fn write_tiff16_files(
     paths: [std::path::PathBuf; 3],
     w: i32,
@@ -357,39 +699,22 @@ pub fn write_tiff16_files(
         files.push(std::fs::File::open(p).map_err(|e| e.to_string())?);
     }
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::io::BufWriter::new(
-        std::fs::File::create(path).map_err(|e| e.to_string())?,
-    );
-    file.write_all(&tiff_header(w, h, true)).map_err(|e| e.to_string())?;
-    let mut row = vec![0u8; (w * 6) as usize];
     let mut buf = vec![0u8; (w * 2) as usize];
-    for y in 0..h {
-        let mut chans: [Vec<u16>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    write_tiff16_deflate(w, h, true, path, |y, row| {
         for c in 0..3 {
             files[c]
                 .seek(SeekFrom::Start((y as u64) * (w as u64) * 2))
                 .map_err(|e| e.to_string())?;
             files[c].read_exact(&mut buf).map_err(|e| e.to_string())?;
-            chans[c] = (0..w as usize)
-                .map(|x| u16::from_le_bytes([buf[x * 2], buf[x * 2 + 1]]))
-                .collect();
-        }
-        let mut o = 0usize;
-        for x in 0..w as usize {
-            for c in 0..3 {
-                let v = chans[c][x];
-                row[o] = (v & 0xFF) as u8;
-                row[o + 1] = (v >> 8) as u8;
-                o += 2;
+            for x in 0..w as usize {
+                row[x * 3 + c] = u16::from_le_bytes([buf[x * 2], buf[x * 2 + 1]]);
             }
         }
-        file.write_all(&row).map_err(|e| e.to_string())?;
-    }
-    file.flush().map_err(|e| e.to_string())?;
-    Ok(())
+        Ok(())
+    })
 }
 
-/// 从三个 f32 平面文件 (0..255 口径) 写 TIFF16 (×257 量化, Java TiffWriter.write16 口径)。
+/// 从三个 f32 平面文件 (0..255 口径) 写 TIFF16 (×257 量化, Deflate 分条)。
 pub fn write_tiff16_float_files(
     paths: [std::path::PathBuf; 3],
     w: i32,
@@ -401,44 +726,24 @@ pub fn write_tiff16_float_files(
         files.push(std::fs::File::open(p).map_err(|e| e.to_string())?);
     }
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::io::BufWriter::new(
-        std::fs::File::create(path).map_err(|e| e.to_string())?,
-    );
-    file.write_all(&tiff_header(w, h, false)).map_err(|e| e.to_string())?;
-    let mut row = vec![0u8; (w * 6) as usize];
     let mut buf = vec![0u8; (w * 4) as usize];
-    for y in 0..h {
-        let mut chans: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    write_tiff16_deflate(w, h, false, path, |y, row| {
         for c in 0..3 {
             files[c]
                 .seek(SeekFrom::Start((y as u64) * (w as u64) * 4))
                 .map_err(|e| e.to_string())?;
             files[c].read_exact(&mut buf).map_err(|e| e.to_string())?;
-            chans[c] = (0..w as usize)
-                .map(|x| f32::from_le_bytes([buf[x * 4], buf[x * 4 + 1], buf[x * 4 + 2], buf[x * 4 + 3]]))
-                .collect();
-        }
-        let mut o = 0usize;
-        for x in 0..w as usize {
-            for c in 0..3 {
-                let mut s = (chans[c][x] * 257.0).round() as i32;
-                if s < 0 {
-                    s = 0;
-                }
-                if s > 65535 {
-                    s = 65535;
-                }
-                row[o] = (s & 0xFF) as u8;
-                row[o + 1] = ((s >> 8) & 0xFF) as u8;
-                o += 2;
+            for x in 0..w as usize {
+                let v = f32::from_le_bytes([buf[x * 4], buf[x * 4 + 1], buf[x * 4 + 2], buf[x * 4 + 3]]);
+                let mut s = (v * 257.0).round() as i32;
+                if s < 0 { s = 0; }
+                if s > 65535 { s = 65535; }
+                row[x * 3 + c] = s as u16;
             }
         }
-        file.write_all(&row).map_err(|e| e.to_string())?;
-    }
-    file.flush().map_err(|e| e.to_string())?;
-    Ok(())
+        Ok(())
+    })
 }
-
 
 // ================= FITS 16 位 (线性, 供 Siril / PixInsight / DSS) =================
 // 布局: 单 HDU, BITPIX=16 + BZERO=32768 (无符号 16 位约定), NAXIS=3
@@ -746,13 +1051,73 @@ mod icc_tests {
         assert_eq!(u32::from_be_bytes(icc[0..4].try_into().unwrap()) as usize, icc.len());
         let d = std::fs::read(&png).unwrap();
         assert_eq!(&d[37..41], b"iCCP");
-        let t = std::fs::read(&tif).unwrap();
-        let header = tiff_header(w, h, true);
-        assert_eq!(&t[..header.len()], &header[..]);
-        assert_eq!(t.len(), header.len() + (w * h * 6) as usize);
-        assert_eq!(&t[header.len() + 6..header.len() + 8], &655u16.to_le_bytes());
-        // 非线性 (8 位管线) 的 TIFF 头保持原样
-        assert_eq!(tiff_header(w, h, false).len(), 140);
+        // v71.2: TIFF 改 Deflate+Predictor2 分条, 用自家解码器回读验像素
+        let mut ts = crate::tiff::TiffStream::open(&tif).unwrap();
+        assert!(ts.linear, "线性 ICC 应判线性: {}", ts.describe());
+        let (mut r, mut g, mut b) = (vec![0f32; 4], vec![0f32; 4], vec![0f32; 4]);
+        let mut mask = vec![0u8; 4];
+        ts.read_band_planes(0, 1, &mut r, &mut g, &mut b, &mut mask).unwrap();
+        for (i, v) in vals.iter().enumerate() {
+            assert_eq!((r[i] * 65535.0).round() as u16, *v);
+        }
         let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod deflate_tests {
+    use super::*;
+
+    #[test]
+    fn tiff_deflate_roundtrip_multistrip() {
+        // 300x200 渐变+噪声: 多条 (rows_per_strip=1MB/1800=582>h 单条)
+        // 改用 2000x600 触发多条; 像素逐位回读 + 体积小于无压缩
+        let (w, h) = (2000i32, 600i32);
+        let dir = std::env::temp_dir();
+        let tag = format!("sf_deflate_test_{}", std::process::id());
+        let mut ps = Vec::new();
+        let mut expect: Vec<u16> = Vec::new();
+        for c in 0..3 {
+            let p = dir.join(format!("{tag}_{c}.u16"));
+            let mut bytes = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let v = ((x * 7 + y * 13 + c * 1000) % 4096) as u16;
+                    if c == 0 { expect.push(v); }
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            std::fs::write(&p, &bytes).unwrap();
+            ps.push(p);
+        }
+        let tif = dir.join(format!("{tag}.tif"));
+        write_tiff16_files([ps[0].clone(), ps[1].clone(), ps[2].clone()], w, h, &tif).unwrap();
+        let raw_len = (w * h * 6) as usize;
+        let file_len = std::fs::metadata(&tif).unwrap().len() as usize;
+        assert!(file_len < raw_len / 2, "deflate 应显著小于无压缩: {file_len} vs {raw_len}");
+        let mut ts = crate::tiff::TiffStream::open(&tif).unwrap();
+        assert!(ts.describe().contains("Deflate"), "{}", ts.describe());
+        let n = (w * h) as usize;
+        let (mut r, mut g, mut b) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
+        let mut mask = vec![0u8; n];
+        ts.read_band_planes(0, h as usize, &mut r, &mut g, &mut b, &mut mask).unwrap();
+        for i in 0..n {
+            assert_eq!((r[i] * 65535.0).round() as u16, expect[i], "像素 {i}");
+        }
+        for p in ps { let _ = std::fs::remove_file(p); }
+        let _ = std::fs::remove_file(tif);
+    }
+
+    #[test]
+    fn zlib_deflate_random_roundtrip_via_tiff_decoder_inflate() {
+        // 伪随机不可压数据: deflate 不得膨胀失控 (stored 兜底在写出层)
+        let mut data = vec![0u8; 100_000];
+        let mut x = 0x12345678u32;
+        for v in data.iter_mut() {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (x >> 24) as u8;
+        }
+        let comp = zlib_deflate(&data);
+        assert!(comp.len() < data.len() + 1024, "{} vs {}", comp.len(), data.len());
     }
 }

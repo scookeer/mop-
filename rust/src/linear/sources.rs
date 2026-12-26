@@ -79,6 +79,13 @@ pub trait LinearSource: Send + Sync {
     /// sRGB 直编码 (后者把线性 >1 硬截断, HDR 高光全失且
     /// tone_deepsky 静默不生效)。默认 false (argb 已成像帧)。
     fn is_linear_data(&self, _index: i32) -> bool { false }
+    /// diag frame_sources 标签: 按真实输入 kind, 不得用 is_linear_data
+    /// 推断格式 (TIFF 线性帧曾被误标 FITS, v71.1 真机 diag 抓到)。
+    fn source_label(&self, index: i32) -> &'static str {
+        if self.is_raw(index) { "RAW" }
+        else if self.is_linear_data(index) { "FITS" }
+        else { "预览" }
+    }
     fn begin_frame(&mut self, index: i32) -> LRes<()>;
     fn begin_band_frame(&mut self, index: i32, y0: i32, y1: i32) -> LRes<()>;
     fn read_band(
@@ -857,6 +864,7 @@ impl LinearSource for TiffLinSource {
     fn height(&self) -> i32 { self.h }
     fn is_raw(&self, _index: i32) -> bool { false }
     fn is_linear_data(&self, _index: i32) -> bool { self.linear }
+    fn source_label(&self, _index: i32) -> &'static str { "TIFF" }
     fn begin_frame(&mut self, index: i32) -> LRes<()> {
         let path = self.paths.get(index as usize).ok_or_else(|| format!("TIFF 帧索引越界：{}", index))?;
         self.stream = Some(crate::tiff::TiffStream::open_with_domain(path, self.domain)?);

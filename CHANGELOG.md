@@ -1,3 +1,9 @@
+## v71.2.0 (versionCode 449, crate 6.14.1)
+- 打包分享按所选格式出主文件 (修此前 shareRun 写死 PNG16+_view.jpg, 所选 FITS/TIFF 只对保存到相册生效, 真机抓到): 主文件走与保存相同的 writeByFormat(resultFormat), FITS 无 16 位平面时同保存降级 PNG; 保留 _view.jpg 预览 (选 JPG 时不重复) + summary/selfcheck/diag; 选 PNG16 时主文件即 PNG16 一份。
+- diag frame_sources 标签修正: 按真实输入 kind 输出 (TIFF 线性帧此前误标 FITS), 线性+星轨两处统一; 附带 CalibSource 委托 is_linear_data/source_label (校准包裹的 FITS/TIFF 此前被当已成像帧的静默错口径一并修正)。
+- TIFF16 导出 Deflate 无损压缩 (Compression=32946+Predictor=2, 手写动态 Huffman DEFLATE 零外部 crate, 不小于存储块自动退存储): M20 真实像素 16.6MB->10.7MB (0.647x), 回读像素 maxdiff=0, libtiff 可开; 线性 ICC 照旧。
+- 验证: cargo 两档 lib 351+synthetic 11、Kotlin 类型检查 0 error、JUnit 108、锚回归与 v71.1 逐字节见交付 REPORT.md。真机打包各格式/TIFF 导出耗时/Photoshop 打开与既有欠账按 CHECKLIST.md 验。
+
 ## v71.1.0 (versionCode 448, crate 6.14.0)
 - TIFF 输入全链新增 (零外部 crate 手写 LZW/DEFLATE): 经典 TIFF 大小端、8/16 位整数/16 位半浮点与有符号/32 位浮点、灰度/RGB/RGBA、无压缩/LZW/Deflate、Predictor 1/2/3、strip/tile、chunky/planar、Orientation 1-8、多页取第一页明示; BigTIFF/JPEG 压缩/调色板/CMYK/32 位整数等明确报错不静默降级。
 - TIFF 数值口径自动判定+手动覆盖 (Siril 线性 TIFF16 挂 sRGB ICC 实测靠 ICC 分不出来): 浮点/ICC Linear->线性; 天文软件 (Siril/PixInsight/Sequator 等) 16 位->线性; 8 位与修图软件 16 位->已成像 sRGB (EOTF 线性化); 判不准 16 位默认线性。参数页 TIFF 整组时出现「TIFF 口径 自动/线性/已成像 sRGB」(默认自动、持久化、预览即时反映), spec 恒写 tiff_domain, diag 恒写 requested/effective/rule+software。Siril 真实线性样本中间调 0.18 保住 (旧判定压至 0.027)。

@@ -788,8 +788,9 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * v3.1.6 线三 (§4): 一键打包分享本趟。后台线程: 产物 (PNG16 +
-     * _view.jpg, 未导出时先走既有 export 路径写到 cache/share/)
+     * v3.1.6 线三 (§4): 一键打包分享本趟。后台线程: 产物 (按用户所选
+     * resultFormat 出主文件 + _view.jpg 预览; v71.2 前写死 PNG16,
+     * 选 FITS/TIFF 打包里仍是 PNG, 真机抓到)
      * + summary.txt (引擎摘要+自检段) + selfcheck.json + diag.txt
      * 打成 STORED zip; 先试 MediaStore 落 Download/, 分享通道走
      * DiagFileProvider (share_ 前缀, MIUI 上可靠)。
@@ -809,20 +810,32 @@ class MainActivity : ComponentActivity() {
                 shareDir.mkdirs()
                 val files = ArrayList<File>()
                 val names = ArrayList<String>()
-                val workDir = File(cacheDir, "starfield-v3")
-                // 产物: PNG16 (线性趟) + _view.jpg
-                if (res.lin16R != null) {
-                    val png = File(shareDir, "starfield_$runId.png")
-                    if (!png.exists()) {
-                        NativeEngine.export16(workDir, true, res, png)
-                    }
-                    if (png.exists()) {
-                        files.add(png)
-                        names.add(png.name)
+                // 产物: 按所选格式出主文件 (与保存到相册同一 exporter
+                // 路径; FITS 无 16 位平面时同 doSave 降级 PNG)。
+                // 选 PNG16 时主文件即 PNG16, 不再重复塞一份。
+                val fmt = if (resultFormat == FMT_FITS && res.lin16R == null) {
+                    FMT_PNG
+                } else {
+                    resultFormat
+                }
+                val ext = when (fmt) {
+                    FMT_TIFF -> ".tif"
+                    FMT_JPG -> ".jpg"
+                    FMT_FITS -> ".fits"
+                    else -> ".png"
+                }
+                val main = File(shareDir, "starfield_$runId$ext")
+                if (!main.exists()) {
+                    java.io.FileOutputStream(main).use { os ->
+                        exporter.writeByFormat(os, fmt, resultBitmap, res)
                     }
                 }
+                if (main.exists() && main.length() > 0) {
+                    files.add(main)
+                    names.add(main.name)
+                }
                 val argb = res.argbFile
-                if (argb != null && File(argb).exists()) {
+                if (fmt != FMT_JPG && argb != null && File(argb).exists()) {
                     val view = File(shareDir, "starfield_${runId}_view.jpg")
                     if (!view.exists()) {
                         java.io.FileOutputStream(view).use { os ->

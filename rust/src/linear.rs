@@ -1016,17 +1016,7 @@ fn stack_aligned(
     } else {
         opt.interp_kernel.name().to_string()
     };
-    r.frame_sources = (0..n)
-        .map(|i| {
-            if src.is_raw(i) {
-                "RAW".to_string()
-            } else if src.is_linear_data(i) {
-                "FITS".to_string()
-            } else {
-                "预览".to_string()
-            }
-        })
-        .collect();
+    r.frame_sources = (0..n).map(|i| src.source_label(i).to_string()).collect();
     r.rendered_input = (0..n).all(|i| !src.is_raw(i) && !src.is_linear_data(i));
     let mut sum = String::new();
     sum.push_str(&format!("线性堆栈: {} 张 · {}×{}\n", n, w, h));

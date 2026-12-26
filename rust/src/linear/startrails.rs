@@ -90,9 +90,7 @@ pub(super) fn stack_trails(
     let mut r = LinResult::default();
     r.w = w;
     r.h = h;
-    r.frame_sources = (0..n)
-        .map(|i| if src.is_raw(i) { "RAW".to_string() } else { "预览".to_string() })
-        .collect();
+    r.frame_sources = (0..n).map(|i| src.source_label(i).to_string()).collect();
     r.rendered_input = (0..n).all(|i| !src.is_raw(i));
     r.valid_frames = n;
     // v3.1.4-diag 计时 (星轨: 仅解码/导出/总计)
