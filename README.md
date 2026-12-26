@@ -8,7 +8,7 @@
 
 下载（GitHub Release，APK + 源码 zip）：
 
-https://github.com/scookeer/mop-/releases/tag/build-169-v71.0.0
+https://github.com/scookeer/mop-/releases/tag/build-171-v71.0.0
 
 > 状态如实标注：v71.0.0 已通过主机验证矩阵与 GitHub Actions #169
 > 全绿构建；**真机验证进行中**，欢迎反馈真机问题（见文末模板）。
