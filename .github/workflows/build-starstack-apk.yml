@@ -17,7 +17,7 @@ name: Build StarStack APK
 on:
   push:
     branches: [ main, master ]
-    paths-ignore: [ '**.zip', 'README.md' ]
+    paths-ignore: [ '**.zip', '**.md' ]
   workflow_dispatch:
 
 permissions:
