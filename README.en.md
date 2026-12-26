@@ -5,15 +5,16 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v71.1.0** (versionCode 448 / crate 6.14.0)
+Current version: **v71.2.0** (versionCode 449 / crate 6.14.1)
 
 Download (GitHub Release, APK + source zip):
 
-https://github.com/scookeer/mop-/releases/tag/build-172-v71.1.0
+https://github.com/scookeer/mop-/releases/tag/build-173-v71.2.0
 
-> Status, stated plainly: v71.1.0 passed the host validation matrix
-> and a fully green GitHub Actions build (#172); **on-device
-> verification is still in progress** (including v71 leftovers).
+> Status, stated plainly: v71.2.0 passed the host validation matrix
+> and a fully green GitHub Actions build (#173); FITS Bayer and TIFF
+> domain detection from v71.1.0 are device-verified, the rest of
+> **on-device verification is still in progress** (including v71 leftovers).
 > Device reports are welcome (template at the end).
 
 ## Why
@@ -103,6 +104,21 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## What changed in v71.2.0
+
+- **Share package follows the chosen format**: the share bundle used
+  to hardcode PNG16 (choosing FITS/TIFF only affected save-to-gallery);
+  the bundle's main file is now the selected format, plus a _view.jpg
+  preview.
+- **TIFF16 export uses lossless Deflate**: about 35% smaller (0.647x
+  measured on real pixels), pixel-identical, linear ICC unchanged;
+  TIFF 16-bit is the recommended everyday save format.
+- **diag label fix**: frame_sources now reports the real input format
+  (TIFF was mislabelled FITS).
+- **Validation**: cargo both tiers lib 351 + synthetic 11, JUnit 108,
+  landscape/deep-sky anchors byte-identical to v71.1, GitHub Actions
+  #173 fully green. On-device share formats / TIFF export timing TBD.
 
 ## What changed in v71.1.0
 
