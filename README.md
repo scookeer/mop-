@@ -4,14 +4,15 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v71.1.0**（versionCode 448 / crate 6.14.0）
+当前版本：**v71.2.0**（versionCode 449 / crate 6.14.1）
 
 下载（GitHub Release，APK + 源码 zip）：
 
-https://github.com/scookeer/mop-/releases/tag/build-172-v71.1.0
+https://github.com/scookeer/mop-/releases/tag/build-173-v71.2.0
 
-> 状态如实标注：v71.1.0 已通过主机验证矩阵与 GitHub Actions #172
-> 全绿构建；**真机验证进行中**（含 v71 遗留项），欢迎反馈真机问题（见文末模板）。
+> 状态如实标注：v71.2.0 已通过主机验证矩阵与 GitHub Actions #173
+> 全绿构建；v71.1.0 的 FITS Bayer 与 TIFF 口径判定已真机对账通过，
+> 其余**真机验证进行中**（含 v71 遗留项），欢迎反馈真机问题（见文末模板）。
 
 ## 为什么做这个
 
@@ -76,6 +77,18 @@ https://github.com/scookeer/mop-/releases/tag/build-172-v71.1.0
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v71.2.0 更新要点
+
+- **打包分享按所选格式**：此前打包分享写死 PNG16，选 FITS/TIFF
+  只对保存到相册生效；现打包主文件即所选格式，附 _view.jpg 预览。
+- **TIFF16 导出 Deflate 无损压缩**：体积约降 35%（真实像素实测
+  0.647×），像素逐位不变，线性 ICC 照旧；日常保存推荐 TIFF 16 位。
+- **diag 标签修正**：frame_sources 按真实输入格式输出
+  （TIFF 此前误标 FITS）。
+- **验证**：cargo 两档 lib 351 + synthetic 11 全过，JUnit 108 过，
+  地景/深空锚与 v71.1 逐字节一致，GitHub Actions #173 全绿。
+  真机打包各格式/TIFF 导出耗时待验。
 
 ## v71.1.0 更新要点
 
