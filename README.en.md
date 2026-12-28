@@ -5,17 +5,18 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v71.2.0** (versionCode 449 / crate 6.14.1)
+Current version: **v72.0.0** (versionCode 450 / crate 6.15.0)
 
 Download (GitHub Release, APK + source zip):
 
-https://github.com/scookeer/mop-/releases/tag/build-173-v71.2.0
+https://github.com/scookeer/mop-/releases/tag/build-174-v72.0.0
 
-> Status, stated plainly: v71.2.0 passed the host validation matrix
-> and a fully green GitHub Actions build (#173); FITS Bayer and TIFF
-> domain detection from v71.1.0 are device-verified, the rest of
-> **on-device verification is still in progress** (including v71 leftovers).
-> Device reports are welcome (template at the end).
+> Status, stated plainly: v72.0.0 passed the host validation matrix
+> and a fully green GitHub Actions build (#174); FITS Bayer and TIFF
+> domain detection from v71.1.0 are device-verified, while the new
+> meteor/star-trail videos, photo-selection changes and weak-meteor
+> retention fix are **still being verified on device** (including v71
+> leftovers). Device reports are welcome (template at the end).
 
 ## Why
 
@@ -40,9 +41,13 @@ auxiliary; the finished image decides.
 - **Pure sky / deep sky**: full-frame alignment, light-pollution
   removal and deep-sky tone; Lanczos-3 resampling; star-colour
   calibration (SPCC route, see limits).
-- **Star trails**: maximum stacking with frame-join handling.
+- **Star trails**: maximum stacking with frame-join handling; since
+  v72 the result page can render a frame-by-frame star-trail growth
+  video ending on the finished image.
 - **Meteors**: noise-reduced stack that keeps meteor trails, with a
-  per-trail keep/drop list.
+  per-trail keep/drop list; since v72 the result page can render a
+  real-time meteor-shower video (real meteors flashing across a clean
+  base in frame order, trails fading away).
 - **Comet**: alignment entry following the comet's motion.
 - **Panorama**: same-camera, same-focal-length frames stitched after
   star-based focal/orientation estimation; background keepalive.
@@ -104,6 +109,38 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## What changed in v72.0.0
+
+- **Real-time meteor-shower video**: generated from the meteor-mode
+  result page without re-running the stack; the clean base stays
+  fixed while extracted real meteors appear in real frame order, draw
+  out quickly and fade, keeping their source-pixel colours.
+  Aircraft/satellite trails are excluded; no usable meteors is an
+  explicit error. Short/weak meteors may not pass the trail-length
+  gate and will not enter the video; the trail-removed base may keep
+  a very faint residual shadow.
+- **Star-trail growth video**: frame-by-frame reveal from the
+  star-trail result page, ending held on the finished image; fewer
+  than 10 frames is an explicit prompt, no video. Video generation
+  runs with foreground-service keepalive.
+- **Photo selection**: batch accumulation with de-duplication breaks
+  the system picker's 100-photo cap; single-layer folder import
+  (subfolders/non-photos/duplicates counted and disclosed); format
+  filter All/JPG/DNG/RAW/TIFF/FITS by file extension, with the
+  filtered-out count shown — pick only one format without tapping
+  through every frame.
+- **Weak-meteor retention fix (on by default)**: widened short-trail
+  gate plus collinear-fragment bridging; summary now reports
+  detected/removed/retained separately. On the host truth set a short
+  meteor recovered from 0.70 to 0.92 coverage, with zero added false
+  retention on real sequences. Extremely weak meteors can still be
+  missed.
+- **New icon**: meteor over a frozen ridge.
+- **Validation**: cargo both tiers lib 353 + synthetic 11, JUnit 117,
+  deep-sky anchor byte-identical to v71.2.0, GitHub Actions #174
+  fully green. On-device video encoding/direction/residual shadow,
+  selection changes and weak-meteor re-stack still to be verified.
 
 ## What changed in v71.2.0
 
@@ -174,6 +211,10 @@ Two major versions since the last public release, v68.35.1:
 - HDR still needs real bracketed sequences for final validation
   (current validation is semi-synthetic).
 - Drizzle is experimental and off by default; net gain unproven.
+- v72 videos are not yet device-verified: encoding time, direction
+  appearance, base residual shadow and screen-off keepalive await
+  device reports; short/weak meteors may not enter the meteor video,
+  and extremely weak meteors can still be missed.
 - Verified on device (Xiaomi 17, previous public release): Canon
   EOS 60D 40 CR2 pure sky valid 40/40, median residual 0.49px;
   Nikon 10 NEF landscape valid 9/10, median residual 0.65px;
