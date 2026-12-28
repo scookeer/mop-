@@ -95,6 +95,45 @@ class WizardLogicTest {
         assertEquals(listOf("a"), none.merged)
     }
 
+    @Test fun batchAccumulateBeyondPickerLimit() {
+        // 分批累积突破单次 100 张: 100 + 100 + 11, 跨批重复去重
+        var cur = (0 until 100).map { "u$it" }
+        cur = SelectionMerge.append(cur, (90 until 190).map { "u$it" }).merged
+        assertEquals(190, cur.size)
+        val r = SelectionMerge.append(cur, (190 until 201).map { "u$it" })
+        assertEquals(201, r.merged.size)
+        assertEquals(11, r.added)
+    }
+
+    @Test fun mixedGroupRejectedAcrossBatches() {
+        assertEquals(null, SelectionMerge.mixedGroupError(listOf("a.tif", "b.TIFF")))
+        assertEquals(null, SelectionMerge.mixedGroupError(listOf("a.fit", "b.fits")))
+        assertEquals(null, SelectionMerge.mixedGroupError(listOf("a.dng", "b.jpg")))
+        assertTrue(SelectionMerge.mixedGroupError(listOf("a.tif", "b.jpg")) != null)
+        assertTrue(SelectionMerge.mixedGroupError(listOf("a.fit", "b.tif")) != null)
+        assertTrue(SelectionMerge.mixedGroupError(listOf("a.jpg", "b.fits")) != null)
+    }
+
+    @Test fun formatFilterJpgDngMixedFolder() {
+        // JPG+DNG 混拍目录样本: 只选 DNG / 只选 JPG / RAW 含 DNG
+        val names = listOf(
+            "IMG_001.jpg", "IMG_001.dng", "IMG_002.JPG", "IMG_002.DNG",
+            "IMG_003.arw", "notes.txt", "IMG_004.tif", ".nomedia")
+        val dng = PhotoFormatFilter.filterFolder(names, 2)
+        assertEquals(listOf("IMG_001.dng", "IMG_002.DNG"), dng.kept)
+        assertEquals(2, dng.skippedNonPhoto)
+        assertEquals(4, dng.filteredOut)
+        val jpg = PhotoFormatFilter.filterFolder(names, 1)
+        assertEquals(listOf("IMG_001.jpg", "IMG_002.JPG"), jpg.kept)
+        val raw = PhotoFormatFilter.filterFolder(names, 3)
+        assertEquals(listOf("IMG_001.dng", "IMG_002.DNG", "IMG_003.arw"), raw.kept)
+        val all = PhotoFormatFilter.filterFolder(names, 0)
+        assertEquals(6, all.kept.size)
+        assertEquals(0, all.filteredOut)
+        assertTrue(PhotoFormatFilter.matches("a.fits", 5))
+        assertTrue(!PhotoFormatFilter.matches("a.dng", 1))
+    }
+
     @Test fun removeAtSingleAndOutOfRange() {
         assertEquals(listOf("a", "c"), SelectionMerge.removeAt(listOf("a", "b", "c"), 1))
         assertEquals(listOf("a"), SelectionMerge.removeAt(listOf("a"), 5))

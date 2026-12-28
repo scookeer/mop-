@@ -1,6 +1,7 @@
 package com.muse.starfieldstacker.ui
 
 import com.muse.starfieldstacker.PhotographyMode
+import com.muse.starfieldstacker.PhotoFormatFilter
 import com.muse.starfieldstacker.PreflightChip
 import com.muse.starfieldstacker.PanoRules
 import com.muse.starfieldstacker.PanoStage
@@ -71,6 +72,8 @@ import androidx.compose.ui.unit.dp
 data class StarStackComposeUiState(
     val versionText: String = "星野堆栈",
     val selectedCount: Int = 0,
+    /** 选图格式筛选 0全部 1JPG 2DNG 3RAW 4TIFF 5FITS。 */
+    val formatFilter: Int = 0,
     val selectedSummary: String = "尚未选择照片",
     val mode: Int = 0,
     val horizon: Float = 0.5f,
@@ -100,6 +103,11 @@ data class StarStackComposeUiState(
     val canShare: Boolean = false,
     val trailCount: Int = 0,
     val trailsBusy: Boolean = false,
+    /** 非飞行器流星条数 (>0 显示流星雨视频入口) / 星轨生长帧数 (>=10 显示星轨视频入口)。 */
+    val meteorVideoCount: Int = 0,
+    val starTrailVideoFrames: Int = 0,
+    val videoBusy: Boolean = false,
+    val videoStatus: String = "",
     val excludeEditorBitmap: Bitmap? = null,
     val excludeEditorCircles: List<List<Float>> = emptyList(),
     /** v70 第②期选图页: 全部已选照片 (选择顺序), 与 photoNames 一一对应。 */
@@ -267,6 +275,10 @@ fun StarStackComposeScreen(
     onSaveTimelapse: () -> Unit = {},
     onShareTimelapse: () -> Unit = {},
     onPlayTimelapse: () -> Unit = {},
+    onMeteorVideo: () -> Unit = {},
+    onStarTrailVideo: () -> Unit = {},
+    onPickFolder: () -> Unit = {},
+    onFormatFilter: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var screenName by rememberSaveable { mutableStateOf(TopScreen.HOME.name) }
@@ -388,6 +400,8 @@ fun StarStackComposeScreen(
                         onClearCalibrationType = onClearCalibrationType,
                         onEditExclusions = onEditExclusions, onPreset = onPreset,
                         onSave = onSave, onShare = onShare, onTrails = onTrails,
+                        onMeteorVideo = onMeteorVideo, onStarTrailVideo = onStarTrailVideo,
+                        onPickFolder = onPickFolder, onFormatFilter = onFormatFilter,
                         onOpenViewer = onOpenViewer, onOpenViewerAt = onOpenViewerAt,
                         onCancelTask = onCancelTask, onExportDiag = onExportDiag,
                         onShowDiag = onDiagnostics,
@@ -729,6 +743,8 @@ private fun WizardContent(
     onOpenViewer: () -> Unit, onOpenViewerAt: (Float) -> Unit,
     onCancelTask: () -> Unit, onExportDiag: () -> Unit, onShowDiag: () -> Unit,
     onEditMask: () -> Unit, onMaskPaintClear: () -> Unit,
+    onMeteorVideo: () -> Unit = {}, onStarTrailVideo: () -> Unit = {},
+    onPickFolder: () -> Unit = {}, onFormatFilter: (Int) -> Unit = {},
     onSavePano: (Boolean) -> Unit = {},
     onSaveTimelapse: () -> Unit = {},
     onShareTimelapse: () -> Unit = {},
@@ -772,6 +788,7 @@ private fun WizardContent(
     when (step) {
         0 -> PickStepContent(state, locked, onPickPhotos, onAppendPhotos, onRemovePhoto,
             onClearPhotos, onPickCalibration, onClearCalibration, onClearCalibrationType,
+            onPickFolder, onFormatFilter,
             isPano = isPano, isTimelapse = isTimelapse)
         1 -> when {
             isPano -> PanoParamsContent(state, locked)
@@ -788,6 +805,7 @@ private fun WizardContent(
                 onCancelTask, onRerunParams = { onStep(1) })
             else -> ResultStepContent(state, onSave, onShare, onTrails, onOpenViewer,
                 onOpenViewerAt, onCancelTask, onExportDiag, onShowDiag,
+                onMeteorVideo, onStarTrailVideo,
                 onRerunParams = { onStep(1) })
         }
     }
@@ -801,6 +819,8 @@ private fun PickStepContent(
     onRemovePhoto: (Int) -> Unit, onClearPhotos: () -> Unit,
     onPickCalibration: (String) -> Unit, onClearCalibration: () -> Unit,
     onClearCalibrationType: (String) -> Unit,
+    onPickFolder: () -> Unit = {},
+    onFormatFilter: (Int) -> Unit = {},
     isPano: Boolean = false,
     isTimelapse: Boolean = false
 ) {
@@ -813,6 +833,30 @@ private fun PickStepContent(
             color = if (state.selectedCount > 0) StarPalette.Text else StarPalette.Muted)
         if (state.selectionNotice.isNotBlank()) {
             Text(state.selectionNotice, style = MaterialTheme.typography.bodySmall, color = StarPalette.Amber)
+        }
+        Text("格式筛选（JPG+DNG 混拍时只选一种；作用于选图追加与文件夹导入）",
+            style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            PhotoFormatFilter.LABELS.forEachIndexed { idx, label ->
+                val sel = state.formatFilter == idx
+                Box(
+                    Modifier.clip(RoundedCornerShape(50))
+                        .background(if (sel) StarPalette.Accent else StarPalette.Surface2)
+                        .border(1.dp, if (sel) StarPalette.Accent else StarPalette.Border,
+                            RoundedCornerShape(50))
+                        .clickable(enabled = !locked) { onFormatFilter(idx) }
+                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                ) {
+                    Text(label, style = MaterialTheme.typography.labelLarge,
+                        color = if (sel) StarPalette.OnAccent else StarPalette.Text)
+                }
+            }
+        }
+        OutlinedButton(onClick = onPickFolder, enabled = !locked,
+            shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, StarPalette.Border),
+            modifier = Modifier.fillMaxWidth()) {
+            Text("导入文件夹（整层累积，突破单次 100 张）")
         }
         // 体检芯片: 分项显示, 警告异色
         if (state.preflightChips.isNotEmpty()) {
@@ -1747,13 +1791,15 @@ private fun ResultStepContent(
     state: StarStackComposeUiState,
     onSave: () -> Unit, onShare: () -> Unit, onTrails: () -> Unit, onOpenViewer: () -> Unit,
     onOpenViewerAt: (Float) -> Unit, onCancelTask: () -> Unit,
-    onExportDiag: () -> Unit, onShowDiag: () -> Unit, onRerunParams: () -> Unit
+    onExportDiag: () -> Unit, onShowDiag: () -> Unit,
+    onMeteorVideo: () -> Unit = {}, onStarTrailVideo: () -> Unit = {},
+    onRerunParams: () -> Unit
 ) {
     when {
         state.isBusy -> ProgressCard(state, onCancelTask)
         state.resultBitmap != null -> ResultContent(
             state, onSave, onShare, onTrails, onOpenViewer, onOpenViewerAt,
-            onExportDiag, onShowDiag, onRerunParams
+            onExportDiag, onShowDiag, onMeteorVideo, onStarTrailVideo, onRerunParams
         )
         else -> {
             SectionCard("处理") {
@@ -1952,6 +1998,7 @@ private fun ResultContent(
     state: StarStackComposeUiState,
     onSave: () -> Unit, onShare: () -> Unit, onTrails: () -> Unit, onOpenViewer: () -> Unit,
     onOpenViewerAt: (Float) -> Unit, onExportDiag: () -> Unit, onShowDiag: () -> Unit,
+    onMeteorVideo: () -> Unit = {}, onStarTrailVideo: () -> Unit = {},
     onRerunParams: () -> Unit
 ) {
     val result = state.resultBitmap ?: return
@@ -2040,6 +2087,27 @@ private fun ResultContent(
                 shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                 Text("轨迹清单（${state.trailCount} 条）：选择保留/去掉")
             }
+        }
+        if (state.meteorVideoCount > 0) {
+            OutlinedButton(onClick = onMeteorVideo,
+                enabled = !state.videoBusy && !state.isBusy && !state.trailsBusy,
+                shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Text("生成流星雨视频（${state.meteorVideoCount} 条流星，飞行器已排除）")
+            }
+            Text("流星按真实帧序划过、余迹衰减消退；短弱流星低于轨迹长度门不进视频。",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+        }
+        if (state.starTrailVideoFrames >= 10) {
+            OutlinedButton(onClick = onStarTrailVideo,
+                enabled = !state.videoBusy && !state.isBusy,
+                shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Text("生成星轨视频（${state.starTrailVideoFrames} 帧生长）")
+            }
+            Text("星轨随时间逐帧生长延长，结尾定格完整星轨成图。",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+        }
+        if (state.videoStatus.isNotBlank()) {
+            Text(state.videoStatus, style = MaterialTheme.typography.bodySmall)
         }
         Button(onClick = onSave, enabled = state.canSave, shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth().height(48.dp)) { Text("保存到相册") }

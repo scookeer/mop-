@@ -1442,6 +1442,7 @@ fn lin_options(spec: &Spec) -> LinOptions {
     }
     opt.corr_grid = spec.get_bool("corr_grid", false);
     opt.trail_fade = spec.get_i32("trail_fade", 0);
+    opt.trail_growth = spec.get_bool("trail_growth", false);
     opt.trail_gap_fill = spec.get_i32("trail_gap_fill", 0).clamp(0, 3);
     opt.clip_chroma_guard = spec.get_bool("clip_chroma_guard", true);
     // 手动排除区: excl_disc=fx,fy,fr (归一化, 可多行); excl_aspect = 预览 宽/高
@@ -3780,14 +3781,33 @@ fn finish_linear(
         let path = format!("{}.trails", out_prefix);
         std::fs::write(&path, &r.trail_patch).map_err(|e| format!("写轨迹补丁失败: {}", e))?;
         result.set("trail_patch", &path);
-        // 每行: 序号 \t 是否飞机卫星 \t 依据 \t 长度 \t 照片
+        // 每行: 序号 \t 是否飞机卫星 \t 依据 \t 长度 \t 照片 \t 帧号 \t
+        // p0x \t p0y \t p1x \t p1y \t head(0/1/-1) \t head_ratio
         let list: Vec<String> = r
             .trails
             .iter()
             .enumerate()
-            .map(|(k, t)| format!("{}\t{}\t{}\t{:.0}\t{}", k, t.craft as i32, t.why, t.len, t.name))
+            .map(|(k, t)| format!(
+                "{}\t{}\t{}\t{:.0}\t{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{}\t{:.2}",
+                k, t.craft as i32, t.why, t.len, t.name, t.frame,
+                t.p0.0, t.p0.1, t.p1.0, t.p1.1, t.head, t.head_ratio))
             .collect();
         result.set("trails_b64", &b64_encode(list.join("\n").as_bytes()));
+        let meteor_n = r.trails.iter().filter(|t| !t.craft).count();
+        let head_known = r.trails.iter().filter(|t| !t.craft && t.head >= 0).count();
+        result.set("meteor_video_trails", &meteor_n.to_string());
+        result.set("meteor_video_head_known", &head_known.to_string());
+        result.set("meteor_video_craft_excluded",
+            &(r.trails.len() - meteor_n).to_string());
+    }
+    if r.growth_plane >= 0 && r.growth_base_plane >= 0 {
+        let gp = format!("{}.growth", out_prefix);
+        copy_plane_h(store, r.growth_plane, w, h, Path::new(&gp))?;
+        result.set("growth_file", &gp);
+        let bp = format!("{}.growthbase", out_prefix);
+        copy_plane_i(store, r.growth_base_plane, w, h, Path::new(&bp))?;
+        result.set("growth_base_file", &bp);
+        result.set("growth_frames", &r.valid_frames.to_string());
     }
     if r.lin16_planes[0] >= 0 {
         let names = ["lin16r", "lin16g", "lin16b"];
@@ -4414,9 +4434,10 @@ fn job_trails(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
         Ok(s)
     };
     let u32le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    if take(8)? != b"SFTR1\0\0\0" {
-        return Err("轨迹补丁格式不支持".into());
-    }
+    let magic = take(8)?;
+    let v2 = if magic == b"SFTR2\0\0\0" { true }
+        else if magic == b"SFTR1\0\0\0" { false }
+        else { return Err("轨迹补丁格式不支持".into()); };
     let w = u32le(take(4)?) as u64;
     let h = u32le(take(4)?) as u64;
     let count = u32le(take(4)?);
@@ -4439,6 +4460,7 @@ fn job_trails(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
     let rec = if has16 { 36 } else { 12 };
     let mut trails = Vec::new();
     for _ in 0..count {
+        if v2 { take(28)?; } // frame/p0/p1/head_ratio/head 元数据
         let n = u32le(take(4)?) as usize;
         trails.push(take(n.checked_mul(rec).ok_or("轨迹补丁长度溢出")?)?);
     }

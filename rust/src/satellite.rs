@@ -217,6 +217,38 @@ impl Trail {
     }
 }
 
+/// 流星头尾方向判定: 沿轨两端 (t<0.2 / t>0.8) 增量亮度均值比。
+/// 返回 (head, ratio): head=0 头在 p0 端, 1 头在 p1 端, -1 未知
+/// (比值 <1.15、样本不足或轨迹贴画幅边截断时不编造方向, 渲染端
+/// 整条快速淡入)。阈值/贴边守卫由真实轨迹验证定版: 英仙座未贴边
+/// 13 条判出 9 全对 0 反, 判反的 2 条均为贴边截断 (见副本
+/// direction-validation.md)。
+pub fn head_direction(t: &Trail, w: i32, h: i32) -> (i32, f32) {
+    if t.px.len() < 20 || t.delta.len() != t.px.len() || w <= 0 || h <= 0 {
+        return (-1, 1.0);
+    }
+    let edge = |p: (f32, f32)| p.0 <= 2.0 || p.1 <= 2.0
+        || p.0 >= (w - 3) as f32 || p.1 >= (h - 3) as f32;
+    if edge(t.p0) || edge(t.p1) {
+        return (-1, 1.0);
+    }
+    let axis = t.axis();
+    let len = t.len().max(1.0);
+    let (mut s0, mut n0, mut s1, mut n1) = (0f64, 0u32, 0f64, 0u32);
+    for (&i, d) in t.px.iter().zip(&t.delta) {
+        let p = ((i % w as u32) as f32, (i / w as u32) as f32);
+        let tt = project(axis, p).0 / len;
+        let lum = (0.299 * d[0] + 0.587 * d[1] + 0.114 * d[2]).max(0.0) as f64;
+        if tt < 0.2 { s0 += lum; n0 += 1; }
+        else if tt > 0.8 { s1 += lum; n1 += 1; }
+    }
+    if n0 < 5 || n1 < 5 { return (-1, 1.0); }
+    let (m0, m1) = (s0 / n0 as f64, s1 / n1 as f64);
+    if m0 <= 0.0 || m1 <= 0.0 { return (-1, 1.0); }
+    let ratio = (m0.max(m1) / m0.min(m1)) as f32;
+    if ratio < 1.15 { (-1, ratio) } else if m0 > m1 { (0, ratio) } else { (1, ratio) }
+}
+
 /// 点到直线的 (沿线坐标, 垂距)。
 fn project(axis: ((f32, f32), (f32, f32)), p: (f32, f32)) -> (f32, f32) {
     let ((ox, oy), (ux, uy)) = axis;
@@ -446,13 +478,95 @@ pub struct Kept {
 const TRAIL_DENSITY: f32 = 0.5;
 const BLOB_MIN_LEN: f32 = 60.0;
 const BLOB_MIN_ASPECT: f32 = 6.0;
+/// A (弱流星保留): blob 门放宽 60→40px、长宽比 6→4.5,
+/// 默认开, SF_BLOB_A=0 关 (用户 2026-12-28 拍板 A+B+D 默认全开)。
+/// 依据: 本机四臂 A 在审计集零增益零误留 (M4 碎块长 24/33px 仍不过
+/// 40, 靠 B 桥接救回); yanglei 合成完整短迹档 A 多救 50–65px 五条
+/// 零新增误留; cd li 真实集只 A 成片与 baseline 逐字节一致。
+fn blob_a_enabled() -> bool {
+    !std::env::var("SF_BLOB_A").map(|v| v == "0").unwrap_or(false)
+}
+fn blob_gate() -> (f32, f32) {
+    if blob_a_enabled() {
+        (40.0, 4.5)
+    } else {
+        (BLOB_MIN_LEN, BLOB_MIN_ASPECT)
+    }
+}
+/// 弱流星 A/B 状态 (diag/summary 明示 requested/effective, 不静默):
+/// (A 开, B 开, blob 门长, blob 门长宽比)。env 为唯一请求源,
+/// requested 与 effective 同源同值。
+pub fn blob_ab_state() -> (bool, bool, f32, f32) {
+    let (min_len, min_aspect) = blob_gate();
+    (blob_a_enabled(), blob_bridge_enabled(), min_len, min_aspect)
+}
+/// B (弱流星四臂验证): 注入保连通 = 共线碎片桥接, 默认开,
+/// SF_BLOB_BRIDGE=0 关。实测 M4 注入像素碎成两块细长碎片
+/// (长 24/33px、长宽比 4.0/5.1), 沿轨迹共线、轴向断口约 5px
+/// (星点否决圆盘/支撑门挖洞形态), 单块均不过 blob 门整条被撤销。
+/// 桥接只合并分组、不新增注入像素、不降注入门: 碎片须细长
+/// (长>=15px、长宽比>=3、n>=20), 合并后仍须整体过 blob 门;
+/// 圆 blob/孤立噪声进不了碎片池, 不会被桥接保留。
+fn blob_bridge_enabled() -> bool {
+    !std::env::var("SF_BLOB_BRIDGE").map(|v| v == "0").unwrap_or(false)
+}
 const CORRIDOR: f32 = 8.0;
 const END_EXTEND: f32 = 40.0;
 
+/// 连通块主轴统计: (中心, 主轴单位向量, 轴向 lo/hi, 长, 长宽比)
+fn comp_axis(comp: &[(i32, i32)]) -> ((f64, f64), (f64, f64), f64, f64, f32, f32) {
+    let n = comp.len() as f64;
+    let mx = comp.iter().map(|p| p.0 as f64).sum::<f64>() / n;
+    let my = comp.iter().map(|p| p.1 as f64).sum::<f64>() / n;
+    let (mut xx, mut yy, mut xy) = (0f64, 0f64, 0f64);
+    for &(x, y) in comp {
+        let (dx, dy) = (x as f64 - mx, y as f64 - my);
+        xx += dx * dx / n;
+        yy += dy * dy / n;
+        xy += dx * dy / n;
+    }
+    let th = 0.5 * (2.0 * xy).atan2(xx - yy);
+    let (c, s) = (th.cos(), th.sin());
+    let (mut lo, mut hi, mut wide) = (0f64, 0f64, 0f64);
+    for &(x, y) in comp {
+        let (dx, dy) = (x as f64 - mx, y as f64 - my);
+        let t = dx * c + dy * s;
+        lo = lo.min(t);
+        hi = hi.max(t);
+        wide = wide.max((-dx * s + dy * c).abs());
+    }
+    let len = (hi - lo) as f32;
+    let aspect = len / (2.0 * wide as f32 + 1.0);
+    ((mx, my), (c, s), lo, hi, len, aspect)
+}
+
 /// 细长连通块 (短流星) -> 两端点。
-fn blob_segments(pts: &[(i32, i32)]) -> Vec<((f32, f32), (f32, f32))> {
+fn blob_segments(frame: usize, pts: &[(i32, i32)]) -> Vec<((f32, f32), (f32, f32))> {
+    let (min_len, min_aspect) = blob_gate();
+    blob_segments_with(frame, pts, min_len, min_aspect, blob_bridge_enabled(),
+        std::env::var_os("SF_BLOB_DEBUG").is_some())
+}
+
+fn blob_segments_with(
+    frame: usize,
+    pts: &[(i32, i32)],
+    min_len: f32,
+    min_aspect: f32,
+    bridge: bool,
+    debug: bool,
+) -> Vec<((f32, f32), (f32, f32))> {
     let mut left: std::collections::BTreeSet<(i32, i32)> = pts.iter().copied().collect();
-    let mut out = Vec::new();
+    // 候选块: 过门块 + (bridge 时) 细长碎片; 其余直接丢弃
+    struct Cand {
+        comp: Vec<(i32, i32)>,
+        center: (f64, f64),
+        axis: (f64, f64),
+        lo: f64,
+        hi: f64,
+        len: f32,
+        pass: bool,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
     while let Some(seed) = left.pop_first() {
         let mut comp = vec![seed];
         let mut k = 0;
@@ -467,32 +581,100 @@ fn blob_segments(pts: &[(i32, i32)]) -> Vec<((f32, f32), (f32, f32))> {
                 }
             }
         }
-        if comp.len() < BLOB_MIN_LEN as usize {
+        if comp.len() < 20 {
+            if debug && comp.len() >= 8 {
+                let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+                for &(x, y) in &comp {
+                    x0 = x0.min(x); x1 = x1.max(x); y0 = y0.min(y); y1 = y1.max(y);
+                }
+                eprintln!("[blob-debug] frame={frame} small comp n={} bbox=({x0},{y0})-({x1},{y1})", comp.len());
+            }
             continue;
         }
-        let n = comp.len() as f64;
-        let mx = comp.iter().map(|p| p.0 as f64).sum::<f64>() / n;
-        let my = comp.iter().map(|p| p.1 as f64).sum::<f64>() / n;
-        let (mut xx, mut yy, mut xy) = (0f64, 0f64, 0f64);
-        for &(x, y) in &comp {
-            let (dx, dy) = (x as f64 - mx, y as f64 - my);
-            xx += dx * dx / n;
-            yy += dy * dy / n;
-            xy += dx * dy / n;
+        let (center, axis, lo, hi, len, aspect) = comp_axis(&comp);
+        let pass = comp.len() >= min_len as usize && len >= min_len && aspect >= min_aspect;
+        if debug {
+            let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+            for &(x, y) in &comp {
+                x0 = x0.min(x); x1 = x1.max(x); y0 = y0.min(y); y1 = y1.max(y);
+            }
+            eprintln!(
+                "[blob-debug] frame={frame} comp n={} len={:.0} aspect={:.1} bbox=({x0},{y0})-({x1},{y1}) pass={}",
+                comp.len(), len, aspect, pass
+            );
         }
-        let th = 0.5 * (2.0 * xy).atan2(xx - yy);
-        let (c, s) = (th.cos(), th.sin());
-        let (mut lo, mut hi, mut wide) = (0f64, 0f64, 0f64);
-        for &(x, y) in &comp {
-            let (dx, dy) = (x as f64 - mx, y as f64 - my);
-            let t = dx * c + dy * s;
-            lo = lo.min(t);
-            hi = hi.max(t);
-            wide = wide.max((-dx * s + dy * c).abs());
+        // 碎片池门槛: 细长但未过 blob 门 (过门块也入池, 可与碎片合并延长)
+        if pass || (bridge && len >= 15.0 && aspect >= 3.0) {
+            cands.push(Cand { comp, center, axis, lo, hi, len, pass });
         }
-        let len = (hi - lo) as f32;
-        if len >= BLOB_MIN_LEN && len / (2.0 * wide as f32 + 1.0) >= BLOB_MIN_ASPECT {
-            let at = |t: f64| ((mx + t * c) as f32, (my + t * s) as f32);
+    }
+    // B: 共线碎片桥接 (并查集)。只合并至少一块未过门的组合,
+    // 两块都过门时 merge_segments 已在轨迹层合并, 不重复处理。
+    let mut parent: Vec<usize> = (0..cands.len()).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    if bridge {
+        for i in 0..cands.len() {
+            for j in i + 1..cands.len() {
+                let (a, b) = (&cands[i], &cands[j]);
+                if a.pass && b.pass {
+                    continue;
+                }
+                // 主轴夹角 <=12°
+                let cos = (a.axis.0 * b.axis.0 + a.axis.1 * b.axis.1).abs();
+                if cos < 12f64.to_radians().cos() {
+                    continue;
+                }
+                // 垂距: 两中心到对方主轴线均 <=6px
+                let perp = |c: &Cand, p: (f64, f64)| {
+                    let (dx, dy) = (p.0 - c.center.0, p.1 - c.center.1);
+                    (-dx * c.axis.1 + dy * c.axis.0).abs()
+                };
+                if perp(a, b.center) > 6.0 || perp(b, a.center) > 6.0 {
+                    continue;
+                }
+                // 轴向断口 <=16px (投影到 a 轴, 含中心偏移)
+                let proj = |c: &Cand, p: (f64, f64)| {
+                    (p.0 - c.center.0) * c.axis.0 + (p.1 - c.center.1) * c.axis.1
+                };
+                let bc = proj(a, b.center);
+                let (blo, bhi) = if bc + b.lo <= bc + b.hi {
+                    (bc + b.lo, bc + b.hi)
+                } else {
+                    (bc + b.hi, bc + b.lo)
+                };
+                let gap = (blo - a.hi).max(a.lo - bhi);
+                if gap > 16.0 {
+                    continue;
+                }
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[ri] = rj;
+                    if debug {
+                        eprintln!(
+                            "[blob-debug] frame={frame} bridge merge len={:.0}+{:.0} gap={:.0}",
+                            a.len, b.len, gap
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut groups: std::collections::BTreeMap<usize, Vec<(i32, i32)>> = Default::default();
+    for (i, c) in cands.into_iter().enumerate() {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().extend(c.comp);
+    }
+    let mut out = Vec::new();
+    for (_, comp) in groups {
+        let (center, axis, lo, hi, len, aspect) = comp_axis(&comp);
+        if comp.len() >= min_len as usize && len >= min_len && aspect >= min_aspect {
+            let at = |t: f64| ((center.0 + t * axis.0) as f32, (center.1 + t * axis.1) as f32);
             out.push((at(lo), at(hi)));
         }
     }
@@ -553,7 +735,7 @@ pub fn keep_trails(
                 segs[f].push((l.p0, l.p1));
             }
         }
-        segs[f].extend(blob_segments(pts));
+        segs[f].extend(blob_segments(f, pts));
         for t in merge_segments(f as u16, &segs[f]) {
             of_frame[f].push(list.len());
             list.push(t);
@@ -820,6 +1002,30 @@ mod tests {
     use super::*;
     use crate::store::{F32, U8};
 
+    fn mk_trail(bright_at_p1: bool, flat: bool) -> Trail {
+        let w = 400i32;
+        let mut px = Vec::new();
+        let mut delta = Vec::new();
+        for x in 50..350 {
+            px.push((100 * w + x) as u32);
+            let t = (x - 50) as f32 / 300.0;
+            let v = if flat { 0.1 } else if bright_at_p1 { 0.02 + 0.2 * t } else { 0.22 - 0.2 * t };
+            delta.push([v, v, v]);
+        }
+        Trail { frame: 3, p0: (50.0, 100.0), p1: (350.0, 100.0),
+            craft: false, why: "", px, delta, cov: Vec::new(), before: Vec::new() }
+    }
+
+    #[test]
+    fn head_direction_bright_end_and_unknown() {
+        assert_eq!(head_direction(&mk_trail(true, false), 400, 300).0, 1);
+        assert_eq!(head_direction(&mk_trail(false, false), 400, 300).0, 0);
+        assert_eq!(head_direction(&mk_trail(true, true), 400, 300).0, -1);
+        let mut few = mk_trail(true, false);
+        few.px.truncate(10); few.delta.truncate(10);
+        assert_eq!(head_direction(&few, 400, 300).0, -1);
+    }
+
     fn lcg(seed: &mut u64) -> u32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (*seed >> 33) as u32
@@ -997,10 +1203,50 @@ mod tests {
         for i in 0..40 {
             pts.push((i * 17, i * 29 % 500));
         }
-        let segs = blob_segments(&pts);
+        let segs = blob_segments(0, &pts);
         assert_eq!(segs.len(), 1);
         assert!(near_segment((250.0, 318.0), segs[0].0, segs[0].1));
         assert!(!near_segment((605.0, 605.0), segs[0].0, segs[0].1));
+    }
+
+    #[test]
+    fn blob_gate_a_and_bridge_b_rescue_fragmented_short_streak() {
+        // 45px 细长迹 (宽 3): 旧门 len>=60 拒, A 门 len>=40 收。
+        let mut pts: Vec<(i32, i32)> = Vec::new();
+        for x in 0..45 {
+            for y in 0..3 {
+                pts.push((200 + x, 300 + x / 4 + y));
+            }
+        }
+        assert!(blob_segments_with(0, &pts, 60.0, 6.0, false, false).is_empty());
+        assert_eq!(blob_segments_with(0, &pts, 40.0, 4.5, false, false).len(), 1);
+        // M4 型: 78px 迹中间约 5px 轴向断口碎成两块细长碎片,
+        // 无桥接两块均不过旧门, B 共线桥接合并后过旧门;
+        // 孤立散点不因桥接被保留。
+        let mut frag: Vec<(i32, i32)> = Vec::new();
+        for x in (0..36).chain(42..78) {
+            for y in 0..3 {
+                frag.push((200 + x, 300 + x / 4 + y));
+            }
+        }
+        for i in 0..40 {
+            frag.push((i * 17, 600 + i * 29 % 500));
+        }
+        assert!(blob_segments_with(0, &frag, 60.0, 6.0, false, false).is_empty());
+        assert_eq!(blob_segments_with(0, &frag, 60.0, 6.0, true, false).len(), 1);
+        // 非共线碎片不桥接: 第二段垂距 30px
+        let mut off: Vec<(i32, i32)> = Vec::new();
+        for x in 0..36 {
+            for y in 0..3 {
+                off.push((200 + x, 300 + x / 4 + y));
+            }
+        }
+        for x in 42..78 {
+            for y in 0..3 {
+                off.push((200 + x, 330 + x / 4 + y));
+            }
+        }
+        assert!(blob_segments_with(0, &off, 60.0, 6.0, true, false).is_empty());
     }
 
     #[test]

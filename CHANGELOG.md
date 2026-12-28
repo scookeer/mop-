@@ -1,3 +1,12 @@
+## v72.0.0 (versionCode 450, crate 6.15.0)
+- 实时流星雨视频: 流星模式结果页生成 (不重跑堆栈), 干净底图+真实轨迹按帧序出现、0.32 秒画出、余迹衰减消退, 方向判定带贴边守卫, 飞行器排除, 无可用流星明确报错; diag 记 requested/effective/条数/方向统计。轨迹补丁 SFTR2 (兼容 SFTR1 读取)。
+- 星轨生长视频: 星轨模式结果页生成, 逐像素增长帧号揭示成图、结尾定格与成图逐像素一致, 帧数 <10 明确提示不生成。
+- 视频生成保活: 复用 StackService 前台服务+部分唤醒锁 (与全景/延时同口径), 进度同步通知, 启动失败记日志不静默。
+- 选图突破 100 张: 分批累积去重 (校准帧同口径) + 文件夹单层导入 (子文件夹/非照片/重复计数明示) + 格式筛选芯片 (全部/JPG/DNG/RAW/TIFF/FITS, 按扩展名判定, 默认全部); 跨批 TIFF/FITS 混选拦截、延时超 600 明示。
+- 弱流星保留 A+B+D 默认全开 (用户 2026-12-28 拍板): A blob 门 60→40px/长宽比 6→4.5 (SF_BLOB_A=0 关), B 共线碎片桥接保连通 (SF_BLOB_BRIDGE=0 关), D summary 分类前/剔除/分类后保留分开写; diag 明示 A/B requested/effective。四臂实测 M4 覆盖 0.70→0.92、中位增量 15→124 入名单, 真实组零误留。
+- 图标 A 流星山脊: 前景矢量+背景 #0B1B3D (自适应图标安全区缩放)。
+- 验证与未验项见交付 REPORT.md / CHECKLIST.md (真机闭环由用户按清单做)。
+
 ## v71.2.0 (versionCode 449, crate 6.14.1)
 - 打包分享按所选格式出主文件 (修此前 shareRun 写死 PNG16+_view.jpg, 所选 FITS/TIFF 只对保存到相册生效, 真机抓到): 主文件走与保存相同的 writeByFormat(resultFormat), FITS 无 16 位平面时同保存降级 PNG; 保留 _view.jpg 预览 (选 JPG 时不重复) + summary/selfcheck/diag; 选 PNG16 时主文件即 PNG16 一份。
 - diag frame_sources 标签修正: 按真实输入 kind 输出 (TIFF 线性帧此前误标 FITS), 线性+星轨两处统一; 附带 CalibSource 委托 is_linear_data/source_label (校准包裹的 FITS/TIFF 此前被当已成像帧的静默错口径一并修正)。

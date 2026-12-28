@@ -99,9 +99,81 @@ object SelectionMerge {
         return SelectionAppendResult(merged, added, skipped)
     }
 
+    /**
+     * TIFF/FITS 整组校验 (跨批累积后同样生效): 组内含 FITS 则须全为
+     * FITS, 含 TIFF 则须全为 TIFF。返回拦截文案, 合法返回 null。
+     * 按文件名扩展名判定 (与 StackViewModel 分发口径一致)。
+     */
+    fun mixedGroupError(names: List<String>): String? {
+        fun kind(name: String): Int {
+            val ext = name.substringAfterLast('.', "").lowercase()
+            return when (ext) {
+                "fit", "fits", "fts" -> 1
+                "tif", "tiff" -> 2
+                else -> 0
+            }
+        }
+        val kinds = names.map { kind(it) }.toSet()
+        return when {
+            1 in kinds && kinds.size > 1 ->
+                "FITS 须整组使用，不能与 RAW/JPEG/PNG/TIFF 混合；本批未加入，请分组处理。"
+            2 in kinds && kinds.size > 1 ->
+                "TIFF 须整组使用，不能与 RAW/JPEG/PNG/FITS 混合；本批未加入，请分组处理。"
+            else -> null
+        }
+    }
+
     /** 单删: 下标越界返回原列表 (调用方据此不做失效处理)。 */
     fun removeAt(existing: List<String>, index: Int): List<String> =
         if (index in existing.indices) existing.filterIndexed { i, _ -> i != index } else existing
+}
+
+/**
+ * 选图格式筛选 (JPG+DNG 混拍只选一种): 按文件名扩展名判定,
+ * 不依赖 MIME (小米上 DNG 的 MIME 可能报 octet-stream, 按 MIME
+ * 筛会把 DNG 筛没)。filter: 0全部 1JPG 2DNG 3RAW(含DNG) 4TIFF 5FITS。
+ */
+object PhotoFormatFilter {
+    val LABELS = listOf("全部", "JPG", "DNG", "RAW", "TIFF", "FITS")
+    private val RAW_EXT = setOf(
+        "dng", "arw", "nef", "cr2", "cr3", "raf", "orf", "rw2", "pef")
+    private val PHOTO_EXT = RAW_EXT + setOf(
+        "jpg", "jpeg", "png", "tif", "tiff", "fit", "fits", "fts")
+
+    fun extOf(name: String): String =
+        name.substringAfterLast('.', "").lowercase()
+
+    fun isPhoto(name: String): Boolean = extOf(name) in PHOTO_EXT
+
+    fun matches(name: String, filter: Int): Boolean {
+        val ext = extOf(name)
+        return when (filter) {
+            1 -> ext == "jpg" || ext == "jpeg"
+            2 -> ext == "dng"
+            3 -> ext in RAW_EXT
+            4 -> ext == "tif" || ext == "tiff"
+            5 -> ext == "fit" || ext == "fits" || ext == "fts"
+            else -> true
+        }
+    }
+
+    /** 文件夹导入过滤结果: 保留/非照片跳过/格式筛掉 分开计数明示。 */
+    data class FolderFilterResult(
+        val kept: List<String>, val skippedNonPhoto: Int, val filteredOut: Int)
+
+    fun filterFolder(names: List<String>, filter: Int): FolderFilterResult {
+        val kept = ArrayList<String>()
+        var nonPhoto = 0
+        var filtered = 0
+        for (name in names) {
+            when {
+                !isPhoto(name) -> nonPhoto++
+                !matches(name, filter) -> filtered++
+                else -> kept.add(name)
+            }
+        }
+        return FolderFilterResult(kept, nonPhoto, filtered)
+    }
 }
 
 /** 体检芯片: 一项一芯片, 警告异色, 不再拼一段文本。 */

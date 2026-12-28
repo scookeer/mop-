@@ -16,6 +16,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -66,6 +67,7 @@ class MainActivity : ComponentActivity() {
         const val REQ_CALIB_FLAT = 1006
         const val REQ_PERM_PANO = 1008 // 全景保存 (API<29) 存储权限; 选图已并入向导共用 REQ_PICK
         const val REQ_PERM_TL = 1009 // 延时保存 (API<29) 存储权限
+        const val REQ_PICK_FOLDER = 1010 // 文件夹导入 (OPEN_DOCUMENT_TREE)
 
         // v1.4 输出格式: 与结果绑定的保存状态 (格式在堆栈时确定, TIFF
         // 需要堆栈期导出浮点数据; 保存时按 resultFormat 写出并回报大小)
@@ -78,6 +80,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private val selected = ArrayList<Uri>()
+    /** 选图格式筛选 0全部 1JPG 2DNG 3RAW 4TIFF 5FITS (持久化)。 */
+    private var formatFilter = 0
     // 校正帧 (可选): 暗场 / 偏置 / 平场
     private val calibDark = ArrayList<Uri>()
     private val calibBias = ArrayList<Uri>()
@@ -192,6 +196,9 @@ class MainActivity : ComponentActivity() {
 
     private var resultFormat = FMT_JPG
     private var editingTrails = false
+    private var videoBusy = false
+    private var videoStatus = ""
+    @Volatile private var videoCancelled = false
     private var lastResult: NativeEngine.Result? = null   // 产物文件 (argb/lin16/float) 在缓存目录, 保存时按格式导出
     private var lastSummary = ""
     // v3.1.6 线三: 自检段与本趟 run_id (打包分享用)
@@ -371,6 +378,18 @@ class MainActivity : ComponentActivity() {
                 onStartOrCancel = { onStackButtonClick(); refreshComposeUi() },
                 onSave = { saveResult() },
                 onTrails = { showTrailDialog() },
+                onPickFolder = { pickFolder() },
+                onFormatFilter = { f ->
+                    formatFilter = f.coerceIn(0, 5)
+                    getSharedPreferences(PARAMS_PREFS, Context.MODE_PRIVATE).edit()
+                        .putInt("format_filter", formatFilter).apply()
+                    selectionNotice = if (formatFilter == 0) "格式筛选：全部"
+                        else "格式筛选：只选 ${PhotoFormatFilter.LABELS[formatFilter]}，" +
+                            "下次选图/文件夹导入时生效，已选照片不自动删除。"
+                    refreshComposeUi()
+                },
+                onMeteorVideo = { generateTrailVideo(meteor = true) },
+                onStarTrailVideo = { generateTrailVideo(meteor = false) },
                 onShare = { shareRun() },
                 onRecommended = { applyRecommended(); refreshComposeUi() },
                 onSavePano = { png -> savePano(png) },
@@ -428,6 +447,8 @@ class MainActivity : ComponentActivity() {
         // 旋转/进程重建：恢复选图、完整参数、校正帧与排除区。
         try {
             val saved = savedInstanceState?.getStringArrayList("sel_uris")
+            formatFilter = getSharedPreferences(PARAMS_PREFS, Context.MODE_PRIVATE)
+                .getInt("format_filter", 0).coerceIn(0, 5)
             if (saved != null && selected.isEmpty()) {
                 for (u in saved) selected.add(Uri.parse(u))
             }
@@ -1004,6 +1025,98 @@ class MainActivity : ComponentActivity() {
         }, "starfield-trails").start()
     }
 
+    /**
+     * 流星雨/星轨视频: 结果页入口, 不重跑堆栈。生成后直接存相册
+     * (Movies/StarField), diag 记 requested/effective/条数/参数;
+     * 失败明示不静默。连跑安全: 每次独立读 lastResult 产物,
+     * 不写任何跨趟全局状态。
+     */
+    private fun generateTrailVideo(meteor: Boolean) {
+        val res = lastResult ?: return
+        if (videoBusy || editingTrails || stackVm.isBusy) return
+        videoBusy = true
+        videoCancelled = false
+        val label = if (meteor) "流星雨视频" else "星轨视频"
+        videoStatus = "正在生成$label…"
+        refreshComposeUi()
+        // 保活: 复用 StackService 前台服务 + 部分唤醒锁 (与全景/延时同口径),
+        // 防息屏生成被冻结; 与堆栈互斥已由上方 isBusy 守卫保证。
+        // 启动失败不静默: 记 CrashLog 后继续生成 (前台生成不受影响)。
+        var videoWakeLock: PowerManager.WakeLock? = null
+        try {
+            StackService.start(this, "星野堆栈 · 正在生成$label", "正在编码…")
+        } catch (t: Throwable) {
+            CrashLog.mark("$label 保活服务启动失败（继续生成）: $t")
+        }
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null) {
+                val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "starfield:trail-video")
+                wl.setReferenceCounted(false)
+                wl.acquire(30L * 60 * 1000) // 30 分钟兜底, 正常终态提前释放
+                videoWakeLock = wl
+            }
+        } catch (t: Throwable) {
+            CrashLog.mark("$label 唤醒锁获取失败（继续生成）: $t")
+        }
+        Thread(null, Runnable {
+            var msg: String
+            try {
+                val dir = File(cacheDir, "starfield-v3").apply { mkdirs() }
+                val stamp = java.text.SimpleDateFormat(
+                    "yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                val name = (if (meteor) "meteor_shower_" else "star_trails_") + stamp + ".mp4"
+                val out = File(dir, name)
+                val outcome = if (meteor) {
+                    TrailVideoGenerator.generateMeteorVideo(res, out,
+                        { videoCancelled }) { done, total ->
+                        if (done % 30 == 0 || done == total) {
+                            StackService.updateProgress(this, done, total,
+                                "正在生成$label：$done / $total 帧")
+                            runOnUiThread {
+                                videoStatus = "正在生成$label：$done / $total 帧"
+                                refreshComposeUi()
+                            }
+                        }
+                    }
+                } else {
+                    TrailVideoGenerator.generateStarTrailVideo(res, out,
+                        { videoCancelled }) { done, total ->
+                        if (done % 30 == 0 || done == total) {
+                            StackService.updateProgress(this, done, total,
+                                "正在生成$label：$done / $total 帧")
+                            runOnUiThread {
+                                videoStatus = "正在生成$label：$done / $total 帧"
+                                refreshComposeUi()
+                            }
+                        }
+                    }
+                }
+                CrashLog.mark("$label 生成完成 " + outcome.diag)
+                val bytes = exporter.saveVideoFile(name, outcome.file)
+                msg = "$label 已保存到相册 Movies/StarField/$name（${bytes / 1024} KB）"
+            } catch (t: Throwable) {
+                CrashLog.mark("$label 生成失败：$t")
+                msg = "$label 生成失败：" + (t.message ?: t.toString())
+            }
+            try {
+                val wl = videoWakeLock
+                if (wl != null && wl.isHeld) wl.release()
+            } catch (ignored: Throwable) {
+            }
+            try {
+                StackService.stop(this)
+            } catch (ignored: Throwable) {
+            }
+            runOnUiThread {
+                videoBusy = false
+                if (lastResult === res) videoStatus = msg
+                refreshComposeUi()
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+        }, "starfield-trail-video", 32L * 1024 * 1024).start()
+    }
+
     // ---------- 查看成片 / 手动涂抹蒙版 ----------
 
     private fun openViewer(focusY: Float? = null) {
@@ -1148,6 +1261,7 @@ class MainActivity : ComponentActivity() {
         composeUiState.value = composeUiState.value.copy(
             versionText = nativeStatusText,
             selectedCount = selected.size,
+            formatFilter = formatFilter,
             photoUris = selected.toList(),
             photoNames = photoNamesCache,
             referenceIndex = referenceIndex,
@@ -1211,6 +1325,11 @@ class MainActivity : ComponentActivity() {
             canShare = canShareRun,
             trailCount = if (canSaveResult) lastResult?.trails?.size ?: 0 else 0,
             trailsBusy = editingTrails,
+            meteorVideoCount = if (canSaveResult)
+                lastResult?.trails?.count { !it.craft } ?: 0 else 0,
+            starTrailVideoFrames = if (canSaveResult) lastResult?.growthFrames ?: 0 else 0,
+            videoBusy = videoBusy,
+            videoStatus = videoStatus,
             hasPaint = maskPaint.file != null,
             // v70 第④期全景投影 (向导第③步进度/结果页)
             panoStatus = if (::panoVm.isInitialized) panoVm.state.value?.status ?: "" else "",
@@ -1397,22 +1516,147 @@ class MainActivity : ComponentActivity() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
         intent.addCategory(Intent.CATEGORY_OPENABLE)
                 intent.type = "*/*"
-        intent.putExtra(
-            Intent.EXTRA_MIME_TYPES,
-            arrayOf(
+        // 格式筛选的 MIME 侧: JPG/TIFF/FITS 可安全收窄; DNG/RAW 的
+        // MIME 在小米上可能报 octet-stream, 收窄会筛没, 故保持宽口径
+        // 并在返回后按扩展名过滤 (筛掉张数明示)。
+        val mimeTypes = when (formatFilter) {
+            1 -> arrayOf("image/jpeg")
+            4 -> arrayOf("image/tiff", "image/x-tiff")
+            5 -> arrayOf("image/fits", "application/fits", "application/x-fits")
+            else -> arrayOf(
                 "image/*", "image/x-adobe-dng", "image/x-sony-arw",
                 "image/x-nikon-nef", "image/x-canon-cr2", "image/x-canon-cr3",
                 "image/x-fuji-raf", "image/x-olympus-orf",
                 "image/x-panasonic-rw2", "image/x-pentax-pef",
                 "image/fits", "application/fits", "application/x-fits", "image/tiff", "image/x-tiff"
             )
-        )
+        }
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         intent.addFlags(
             Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
         )
         startActivityForResult(intent, REQ_PICK)
+    }
+
+    /** 文件夹导入: 单层 (子文件夹明示跳过数, 不递归), 与追加选图
+     *  同口径累积去重 + 格式筛选 + TIFF/FITS 整组校验。 */
+    private fun pickFolder() {
+        if (paramsLocked()) {
+            Toast.makeText(this, "运行中选图已锁定，本趟结束后可调整", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        )
+        startActivityForResult(intent, REQ_PICK_FOLDER)
+    }
+
+    private fun onFolderPicked(treeUri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(
+                treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: Exception) {}
+        Thread(null, Runnable {
+            var error: String? = null
+            val names = ArrayList<String>()
+            val uris = ArrayList<Uri>()
+            var subFolders = 0
+            try {
+                val docId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+                val childrenUri = android.provider.DocumentsContract
+                    .buildChildDocumentsUriUsingTree(treeUri, docId)
+                contentResolver.query(
+                    childrenUri,
+                    arrayOf(
+                        android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE
+                    ), null, null, null
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0) ?: continue
+                        val name = c.getString(1) ?: continue
+                        val mime = c.getString(2) ?: ""
+                        if (mime == android.provider.DocumentsContract
+                                .Document.MIME_TYPE_DIR) {
+                            subFolders++
+                            continue
+                        }
+                        names.add(name)
+                        uris.add(android.provider.DocumentsContract
+                            .buildDocumentUriUsingTree(treeUri, id))
+                    }
+                } ?: throw java.io.IOException("无法读取文件夹内容")
+            } catch (t: Throwable) {
+                error = t.message ?: t.toString()
+            }
+            runOnUiThread {
+                if (error != null) {
+                    selectionNotice = "文件夹导入失败：$error"
+                    Toast.makeText(this, selectionNotice, Toast.LENGTH_LONG).show()
+                    refreshComposeUi()
+                    return@runOnUiThread
+                }
+                val filtered = PhotoFormatFilter.filterFolder(names, formatFilter)
+                val keptUris = uris.filterIndexed { i, _ ->
+                    PhotoFormatFilter.isPhoto(names[i]) &&
+                        PhotoFormatFilter.matches(names[i], formatFilter)
+                }
+                val groupNames = selected.map {
+                    queryDisplayName(it) ?: it.toString()
+                } + filtered.kept
+                SelectionMerge.mixedGroupError(groupNames)?.let { err ->
+                    selectionNotice = err
+                    Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                    refreshComposeUi()
+                    return@runOnUiThread
+                }
+                if (keptUris.isEmpty()) {
+                    selectionNotice = "文件夹内没有符合条件的照片" +
+                        "（非照片跳过 ${filtered.skippedNonPhoto} 个" +
+                        (if (filtered.filteredOut > 0)
+                            "，格式筛选筛掉 ${filtered.filteredOut} 张" else "") +
+                        (if (subFolders > 0) "，子文件夹 $subFolders 个未递归" else "") + "）。"
+                    Toast.makeText(this, selectionNotice, Toast.LENGTH_LONG).show()
+                    refreshComposeUi()
+                    return@runOnUiThread
+                }
+                val byString = HashMap<String, Uri>()
+                selected.forEach { byString[it.toString()] = it }
+                keptUris.forEach { byString.putIfAbsent(it.toString(), it) }
+                val result = SelectionMerge.append(
+                    selected.map { it.toString() }, keptUris.map { it.toString() })
+                val hadResult = lastResult != null || canSaveResult
+                val hadPaint = maskPaint.file != null
+                selected.clear()
+                result.merged.forEach { uriText -> byString[uriText]?.let { addUri(it) } }
+                warnIfCameraRaw()
+                onSelectionChanged(buildString {
+                    append("文件夹导入：新增 ${result.added} 张，共 ${selected.size} 张")
+                    if (result.skippedDuplicates > 0) {
+                        append("，重复 ${result.skippedDuplicates} 张已跳过")
+                    }
+                    if (filtered.skippedNonPhoto > 0) {
+                        append("，非照片文件跳过 ${filtered.skippedNonPhoto} 个")
+                    }
+                    if (filtered.filteredOut > 0) {
+                        append("，格式筛选筛掉 ${filtered.filteredOut} 张")
+                    }
+                    if (subFolders > 0) append("，子文件夹 $subFolders 个未递归导入")
+                    append("。")
+                    if (hadPaint && !isPanoMode()) append("手动涂抹已保留；若基准帧变化请在参数页复核蒙版。")
+                    if (hadResult) append("上一趟结果已失效，不能再保存。")
+                    if (isTimelapseMode() && selected.size > TimelapseRules.MAX_FRAMES) {
+                        append("注意：延时上限 ${TimelapseRules.MAX_FRAMES} 张，当前 ${selected.size} 张，超出将明确报错，请删减。")
+                    }
+                }, clearPaint = false)
+                CrashLog.mark("文件夹导入：新增 ${result.added}，共 ${selected.size} 张")
+            }
+        }, "starfield-folder", 32L * 1024 * 1024).start()
     }
 
     private fun applyRecommended() = applyPreset(QuickPreset.STANDARD, "已恢复推荐设置")
@@ -1489,6 +1733,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_FOLDER) {
+            if (resultCode == RESULT_OK) data?.data?.let { onFolderPicked(it) }
+            return
+        }
         if (requestCode == REQ_CALIB_DARK || requestCode == REQ_CALIB_BIAS || requestCode == REQ_CALIB_FLAT) {
             if (resultCode != RESULT_OK || data == null) return
             val target = when (requestCode) {
@@ -1496,15 +1744,24 @@ class MainActivity : ComponentActivity() {
                 REQ_CALIB_BIAS -> calibBias
                 else -> calibFlat
             }
-            target.clear()
+            // 校准帧同样分批累积 + 按 URI 去重 (突破单次 100 张上限);
+            // 清空走校准区「清除」按钮, 选图不再整组替换。
+            val before = target.size
+            val seen = target.map { it.toString() }.toMutableSet()
             val cd = data.clipData
+            val pickedCalib = ArrayList<Uri>()
             if (cd != null) {
-                for (i in 0 until cd.itemCount) addCalibUri(target, cd.getItemAt(i).uri)
+                for (i in 0 until cd.itemCount) pickedCalib.add(cd.getItemAt(i).uri)
             } else {
-                val u = data.data
-                if (u != null) addCalibUri(target, u)
+                data.data?.let { pickedCalib.add(it) }
+            }
+            for (u in pickedCalib) {
+                if (seen.add(u.toString())) addCalibUri(target, u)
             }
             updateCalibText()
+            Toast.makeText(this,
+                "校准帧已累积 ${target.size} 张（新增 ${target.size - before}，重复已跳过）",
+                Toast.LENGTH_SHORT).show()
             CrashLog.mark("校正帧选择返回：暗场 ${calibDark.size} / 偏置 ${calibBias.size} / 平场 ${calibFlat.size}")
             return
         }
@@ -1517,6 +1774,33 @@ class MainActivity : ComponentActivity() {
             data.data?.let { picked.add(it) }
         }
         if (picked.isEmpty()) return
+        // 格式筛选 (按扩展名): 筛掉的张数明示, 不静默丢弃
+        var filteredOut = 0
+        if (formatFilter != 0) {
+            val kept = picked.filter {
+                PhotoFormatFilter.matches(queryDisplayName(it) ?: it.toString(), formatFilter)
+            }
+            filteredOut = picked.size - kept.size
+            if (kept.isEmpty()) {
+                selectionNotice = "本批 ${picked.size} 张均不符合格式筛选" +
+                    "（只选 ${PhotoFormatFilter.LABELS[formatFilter]}），未加入任何照片。"
+                Toast.makeText(this, selectionNotice, Toast.LENGTH_LONG).show()
+                refreshComposeUi()
+                return
+            }
+            picked.clear(); picked.addAll(kept)
+        }
+        // 跨批混选拦截: 累积后的整组做 TIFF/FITS 整组校验, 不合法整批不加入
+        val pickedNames = picked.map { queryDisplayName(it) ?: it.toString() }
+        val groupNames = if (pickAppend && selected.isNotEmpty()) {
+            selected.map { queryDisplayName(it) ?: it.toString() } + pickedNames
+        } else pickedNames
+        SelectionMerge.mixedGroupError(groupNames)?.let { err ->
+            selectionNotice = err
+            Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+            refreshComposeUi()
+            return
+        }
         if (pickAppend && selected.isNotEmpty()) {
             // 追加: 按 URI 去重接在末尾; 涂抹保留并明示, 旧结果失效并明示。
             val byString = HashMap<String, Uri>()
@@ -1538,10 +1822,14 @@ class MainActivity : ComponentActivity() {
             warnIfCameraRaw()
             onSelectionChanged(buildString {
                 append("已追加 ${result.added} 张")
+                if (filteredOut > 0) append("，格式筛选筛掉 $filteredOut 张")
                 if (result.skippedDuplicates > 0) append("，重复 ${result.skippedDuplicates} 张已跳过")
                 append("。")
                 if (hadPaint && !isPanoMode()) append("手动涂抹已保留；若基准帧变化请在参数页复核蒙版。")
                 if (hadResult) append("上一趟结果已失效，不能再保存。")
+                if (isTimelapseMode() && selected.size > TimelapseRules.MAX_FRAMES) {
+                    append("注意：延时上限 ${TimelapseRules.MAX_FRAMES} 张，当前 ${selected.size} 张，超出部分处理时将明确报错，请删减。")
+                }
             }, clearPaint = false)
             CrashLog.mark("追加选图返回：新增 ${result.added}，共 ${selected.size} 张")
             return
@@ -1556,6 +1844,7 @@ class MainActivity : ComponentActivity() {
         warnIfCameraRaw()
         onSelectionChanged(buildString {
             append("已重新选择 ${selected.size} 张。")
+            if (filteredOut > 0) append("格式筛选筛掉 $filteredOut 张。")
             if (hadPaint) append("底图已变，手动涂抹已清除。")
             if (hadResult) append("上一趟结果已失效，不能再保存。")
         }, clearPaint = true)
@@ -2431,6 +2720,7 @@ class MainActivity : ComponentActivity() {
         opt.partialMode = effective.partialMode
         opt.fastMode = parameterState.options["fast"] ?: false
         opt.trailFade = effective.trailFade
+        opt.trailGrowth = opt.mode == NativeEngine.MODE_TRAILS
         opt.trailGapFill = effective.trailGapFill
         opt.clipChromaGuard = effective.clipChromaGuard
         opt.excludeCircles = ArrayList(excludeCircles)

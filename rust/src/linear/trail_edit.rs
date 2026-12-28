@@ -9,6 +9,13 @@ pub struct TrailInfo {
     pub why: String,
     pub name: String,
     pub len: f32,
+    /// 引擎帧序与几何端点 (流星雨视频时间线用)。
+    pub frame: u16,
+    pub p0: (f32, f32),
+    pub p1: (f32, f32),
+    /// 头端: 0=p0, 1=p1, -1=未知 (见 satellite::head_direction)。
+    pub head: i32,
+    pub head_ratio: f32,
 }
 
 /// 事后去除轨迹用的补丁: 把 "扣掉全部轨迹增量" 的画面走一遍同样的调性,
@@ -87,9 +94,10 @@ pub(super) fn inpaint_trails(
 }
 
 /// 记录各轨迹周围像素在保留/去除两种状态下的成品值。
-/// 格式 (小端): "SFTR1\0\0\0", w, h, 轨迹数, 是否含 16 位; 每条轨迹:
-/// 像素数, 随后每像素 idx u32, argb 保留/去除 u32x2, 含 16 位时再跟
-/// lin16 保留/去除、disp16 保留/去除各 3xu16。
+/// 格式 (小端): "SFTR2\0\0\0", w, h, 轨迹数, 是否含 16 位; 每条轨迹:
+/// frame u32, p0/p1 f32x4, head i32, head_ratio f32, 像素数, 随后每像素
+/// idx u32, argb 保留/去除 u32x2, 含 16 位时再跟 lin16 保留/去除、
+/// disp16 保留/去除各 3xu16。旧 SFTR1 (无轨迹元数据) 读取端仍兼容。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_trail_patch(
     store: &mut BandStore,
@@ -118,7 +126,7 @@ pub(super) fn build_trail_patch(
     let has16 = opt.export_float && keep_lin[0] >= 0 && keep_disp[0] >= 0;
 
     let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(b"SFTR1\0\0\0");
+    out.extend_from_slice(b"SFTR2\0\0\0");
     for v in [w as u32, h as u32, trails.len() as u32, has16 as u32] {
         out.extend_from_slice(&v.to_le_bytes());
     }
@@ -165,6 +173,12 @@ pub(super) fn build_trail_patch(
                 }
             }
         }
+        let (head, head_ratio) = satellite::head_direction(t, w, h);
+        out.extend_from_slice(&(t.frame as u32).to_le_bytes());
+        for v in [t.p0.0, t.p0.1, t.p1.0, t.p1.1, head_ratio] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&head.to_le_bytes());
         out.extend_from_slice(&(idx.len() as u32).to_le_bytes());
         for (k, &i) in idx.iter().enumerate() {
             out.extend_from_slice(&i.to_le_bytes());

@@ -371,6 +371,8 @@ class NativeEngine {
             sb.append("denoise_level=").append(o.denoiseLevel.coerceIn(0, 2)).append('\n')
             if (o.fastMode) sb.append("fast=1\n")
             if (o.trailFade > 0) sb.append("trail_fade=").append(o.trailFade).append('\n')
+            // 星轨生长数据恒写 0/1 (防连跑残留): 星轨模式开, 其余关
+            sb.append("trail_growth=").append(if (o.trailGrowth) 1 else 0).append('\n')
             if (o.trailGapFill > 0) sb.append("trail_gap_fill=").append(o.trailGapFill.coerceIn(0, 3)).append('\n')
             if (!o.clipChromaGuard) sb.append("clip_chroma_guard=0\n")
             for (c in o.excludeCircles) {
@@ -435,12 +437,17 @@ class NativeEngine {
             r.linearPipeline = true
             r.trailPatch = kv["trail_patch"]
             r.trails = parseTrails(decodeB64(kv["trails_b64"]))
+            r.growthFile = kv["growth_file"]
+            r.growthBaseFile = kv["growth_base_file"]
+            r.growthFrames = parseInt(kv["growth_frames"])
             r.validFrames = parseInt(kv["valid"])
             r.skippedFrames = parseInt(kv["skipped"])
             r.skippedReasons = decodeB64(kv["skipped_reasons_b64"]) ?: ""
             r.checkpointUnavailable = decodeB64(kv["checkpoint_unavailable_b64"]) ?: ""
             collectTemp(r, r.argbFile)
             collectTemp(r, r.trailPatch)
+            collectTemp(r, r.growthFile)
+            collectTemp(r, r.growthBaseFile)
             collectTemp(r, r.lin16R)
             collectTemp(r, r.lin16G)
             collectTemp(r, r.lin16B)
@@ -598,10 +605,19 @@ class NativeEngine {
         private fun parseTrails(text: String?): List<Trail> {
             if (text.isNullOrBlank()) return emptyList()
             return text.split('\n').mapNotNull { line ->
-                val p = line.split('\t', limit = 5)
+                val p = line.split('\t')
                 val index = p.getOrNull(0)?.toIntOrNull()
                 if (p.size < 5 || index == null) null
-                else Trail(index, p[1] == "1", p[2], p[3].toIntOrNull() ?: 0, p[4])
+                else Trail(
+                    index, p[1] == "1", p[2], p[3].toIntOrNull() ?: 0, p[4],
+                    frame = p.getOrNull(5)?.toIntOrNull() ?: -1,
+                    p0x = p.getOrNull(6)?.toFloatOrNull() ?: 0f,
+                    p0y = p.getOrNull(7)?.toFloatOrNull() ?: 0f,
+                    p1x = p.getOrNull(8)?.toFloatOrNull() ?: 0f,
+                    p1y = p.getOrNull(9)?.toFloatOrNull() ?: 0f,
+                    head = p.getOrNull(10)?.toIntOrNull() ?: -1,
+                    headRatio = p.getOrNull(11)?.toFloatOrNull() ?: 1f
+                )
             }
         }
 
@@ -762,6 +778,8 @@ class NativeEngine {
         @JvmField var fastMode: Boolean = false
         /** 星轨渐隐尾迹: 0 关; 1/2/3 = 长/中/短尾 (仅星轨模式)。 */
         @JvmField var trailFade: Int = 0
+        /** 星轨生长视频数据记录; 星轨模式由 MainActivity 置 true, 其余恒 false。 */
+        @JvmField var trailGrowth: Boolean = false
         /** R34 星轨缺口填补: 0 关; 1/2/3 = 轻/中/强 (仅星轨模式)。 */
         @JvmField var trailGapFill: Int = 0
         /** R34 Pass-B 单通道色度离群保护 (默认开): 防止彩色频闪/热噪点绕过亮度裁剪。 */
@@ -802,11 +820,23 @@ class NativeEngine {
         @JvmField val craft: Boolean,
         @JvmField val why: String,
         @JvmField val length: Int,
-        @JvmField val photo: String
+        @JvmField val photo: String,
+        /** 引擎帧序/端点/头端 (0=p0,1=p1,-1=未知), 流星雨视频用。 */
+        @JvmField val frame: Int = -1,
+        @JvmField val p0x: Float = 0f,
+        @JvmField val p0y: Float = 0f,
+        @JvmField val p1x: Float = 0f,
+        @JvmField val p1y: Float = 0f,
+        @JvmField val head: Int = -1,
+        @JvmField val headRatio: Float = 1f
     )
 
     class Result {
         @JvmField var trailPatch: String? = null
+        /** 星轨生长视频数据文件 (增长帧号/首帧底图) 与帧数; 无则 null/0。 */
+        @JvmField var growthFile: String? = null
+        @JvmField var growthBaseFile: String? = null
+        @JvmField var growthFrames: Int = 0
         @JvmField var trails: List<Trail> = emptyList()
         @JvmField var trailsOff: Set<Int> = emptySet()
         @JvmField var w: Int = 0

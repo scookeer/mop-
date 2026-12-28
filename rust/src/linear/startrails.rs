@@ -115,6 +115,13 @@ pub(super) fn stack_trails(
             store.alloc_zeroed(F32)?,
             store.alloc_zeroed(F32)?,
         ];
+        // 星轨生长视频数据 (opt-in): 逐像素最后显著增长帧号 + 首帧线性底图。
+        // 只记录不参与累积决策, 成图数值不变。
+        let growth = opt.trail_growth && n >= 2;
+        let p_growth = if growth { store.alloc_zeroed(U16)? } else { -1 };
+        let p_base = if growth {
+            [store.alloc_zeroed(F32)?, store.alloc_zeroed(F32)?, store.alloc_zeroed(F32)?]
+        } else { [-1; 3] };
         let mut band_r = vec![0f32; (BAND_READ * w) as usize];
         let mut band_g = vec![0f32; (BAND_READ * w) as usize];
         let mut band_b = vec![0f32; (BAND_READ * w) as usize];
@@ -129,14 +136,35 @@ pub(super) fn stack_trails(
                     let rows = y1 - y0;
                     let bn = (rows * w) as usize;
                     src.read_band(y0, y1, &mut band_r[..bn], &mut band_g[..bn], &mut band_b[..bn])?;
+                    if growth && i == 0 {
+                        for c in 0..3 {
+                            store.write_band_f(p_base[c], y0, [&band_r, &band_g, &band_b][c], rows)?;
+                        }
+                    }
+                    let mut imgs = [
+                        posts::band_f(&mut store, p_img[0], w, y0, rows)?,
+                        posts::band_f(&mut store, p_img[1], w, y0, rows)?,
+                        posts::band_f(&mut store, p_img[2], w, y0, rows)?,
+                    ];
+                    if growth && i > 0 {
+                        let mut grow = vec![0u16; bn];
+                        store.read_band_h(p_growth, y0, &mut grow, rows)?;
+                        for j in 0..bn {
+                            let prev = 0.299 * imgs[0][j] + 0.587 * imgs[1][j] + 0.114 * imgs[2][j];
+                            let cur = 0.299 * band_r[j] + 0.587 * band_g[j] + 0.114 * band_b[j];
+                            if cur.is_finite() && cur > prev * fade_k * 1.02 + 0.002 {
+                                grow[j] = i.min(u16::MAX as i32) as u16;
+                            }
+                        }
+                        store.write_band_h(p_growth, y0, &grow, rows)?;
+                    }
                     for c in 0..3 {
-                        let mut img = posts::band_f(&mut store, p_img[c], w, y0, rows)?;
                         let srcb = [&band_r, &band_g, &band_b][c];
                         for j in 0..bn {
                             input_diag.observe(srcb[j]);
-                            img[j] = trail_accumulate_value(img[j], srcb[j], fade_k);
+                            imgs[c][j] = trail_accumulate_value(imgs[c][j], srcb[j], fade_k);
                         }
-                        store.write_band_f(p_img[c], y0, &img, rows)?;
+                        store.write_band_f(p_img[c], y0, &imgs[c], rows)?;
                     }
                 }
                 Ok(())
@@ -172,6 +200,21 @@ pub(super) fn stack_trails(
             posts::apply_chroma16(&mut store, p_argb, d, w, h)?;
             r.disp16_planes = d;
         }
+        if growth {
+            // 首帧底图走同一末端调色, 与成图同口径 (地面冻结在首帧)
+            let p_base_argb = store.alloc(U32)?;
+            if r.rendered_input {
+                posts::encode_srgb_s(&mut store, p_base, p_base_argb, w, h, None, -1)?;
+            } else {
+                posts::tone_map16_s(&mut store, p_base, p_base_argb, w, h, opt.enhance_mode, par_threads(opt), None)?;
+            }
+            posts::chroma_smooth_s(&mut store, p_base_argb, w, h)?;
+            r.growth_plane = p_growth;
+            r.growth_base_plane = p_base_argb;
+            for c in 0..3 {
+                store.free_plane(p_base[c]);
+            }
+        }
         for c in 0..3 {
             store.free_plane(p_img[c]);
         }
@@ -181,6 +224,13 @@ pub(super) fn stack_trails(
         Ok(p_argb) => {
             r.argb_plane = p_argb;
             sum.push_str("最大值合成完成 (线性域), 已做末端调色\n");
+            if opt.trail_growth {
+                if r.growth_plane >= 0 {
+                    sum.push_str(&format!("星轨生长视频数据: 已记录 ({} 帧增长帧号 + 首帧底图)\n", n));
+                } else {
+                    sum.push_str("星轨生长视频数据: 未记录 (帧数不足)\n");
+                }
+            }
             if input_diag.invalid_samples > 0 {
                 sum.push_str(&format!(
                     "星轨输入保护: 已将 {} 个 NaN/Infinity 样本按 0 忽略\n",

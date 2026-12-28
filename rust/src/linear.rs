@@ -107,6 +107,8 @@ pub struct LinOptions {
     /// v36.22 实验: 星点圆化 (沿天空漂移方向反卷积曝光拖尾), 默认关。
     /// 星轨渐隐尾迹 (仅星轨模式): 0 关; 1/2/3 = 尾长约 总帧数的 1/2 / 1/4 / 1/8。
     pub trail_fade: i32,
+    /// 星轨生长视频数据 (逐像素增长帧号 + 首帧底图); 默认关不改变成图。
+    pub trail_growth: bool,
     /// R34 星轨缺口填补 (仅星轨模式): 0 关; 1/2/3 = 轻度/中度/强力桥接短时断轨。
     pub trail_gap_fill: i32,
     /// R34 Pass-B 单通道色度离群保护 (默认开): 防止纯色热噪点或彩色频闪灯绕过亮度级 σ 裁剪。
@@ -242,6 +244,7 @@ impl Default for LinOptions {
             // 按"有证据才合入"原则默认关闭; 代码与门控保留备查。
             corr_grid: false,
             trail_fade: 0,
+            trail_growth: false,
             trail_gap_fill: 0,
             clip_chroma_guard: true,
             fast: false,
@@ -602,6 +605,9 @@ pub struct LinResult {
     /// 保留下来的轨迹与事后去除补丁 (见 build_trail_patch)。
     pub trails: Vec<TrailInfo>,
     pub trail_patch: Vec<u8>,
+    /// 星轨生长: 逐像素最后显著增长帧号 U16 平面 / 首帧底图 ARGB 平面; -1=无。
+    pub growth_plane: i32,
+    pub growth_base_plane: i32,
     pub w: i32,
     pub h: i32,
     pub store: Option<BandStore>,
@@ -746,6 +752,8 @@ impl Default for LinResult {
             store: None,
             trails: Vec::new(),
             trail_patch: Vec::new(),
+            growth_plane: -1,
+            growth_base_plane: -1,
             argb_plane: -1,
             lin16_planes: [-1; 3],
             lin32_planes: [-1; 3],
@@ -2866,8 +2874,16 @@ fn stack_aligned_inner(
             let min_len = 0.12 * (w.min(h) as f32);
             let t = satellite::keep_trails(store, p_img, before, p_meteor, p_weak, acc.p_arg, w, h, min_len)?;
             r.line_diag.push_str(&format!(
-                "流星融合只保留轨迹: {} 条, 主档 {} px / 弱信号 {} px, 其余已撤销\n",
+                "流星融合轨迹检出（分类前）: {} 条, 主档 {} px / 弱信号 {} px, 其余已撤销\n",
                 t.list.len(), t.main_px, t.weak_px
+            ));
+            // 弱流星 A/B 状态明示 (默认全开, env 可关; 不静默)
+            let (blob_a, blob_b, blob_len, blob_aspect) = satellite::blob_ab_state();
+            r.line_diag.push_str(&format!(
+                "弱流星保留: A(blob门{:.0}px/{:.1}) requested={} effective={}; B(共线碎片桥接) requested={} effective={}\n",
+                blob_len, blob_aspect,
+                if blob_a { "on" } else { "off" }, if blob_a { "on" } else { "off" },
+                if blob_b { "on" } else { "off" }, if blob_b { "on" } else { "off" }
             ));
             changed[0] = t.main_px;
             changed[1] = t.weak_px;
@@ -2895,6 +2911,15 @@ fn stack_aligned_inner(
             }
             satellite::record_delta(store, p_img, before, &mut trails, w)?;
             satellite::record_before(store, before, &mut trails, w, h)?;
+            // D: 分类后保留口径与分类前检出数分开写, 避免「只保留 N 条」
+            // 实际含待剔除飞行器的误读 (真机 116 DNG 趟 5 vs 4)。
+            let n_craft = trails.iter().filter(|t| t.craft).count();
+            r.line_diag.push_str(&format!(
+                "分类后保留轨迹: {} 条（流星 {} 条 / 疑似飞机/卫星 {} 条）\n",
+                trails.len(),
+                trails.len() - n_craft,
+                n_craft
+            ));
             for (k, t) in trails.iter().enumerate() {
                 r.line_diag.push_str(&format!(
                     "  轨迹 {}: {} · {} · 长 {:.0} px\n",
@@ -3462,11 +3487,19 @@ fn stack_aligned_inner(
         r.trail_patch = build_trail_patch(store, p_img, p_argb, &trails, opt, prog, n, w, h, r)?;
         r.trails = trails
             .iter()
-            .map(|t| TrailInfo {
-                craft: t.craft,
-                why: t.why.to_string(),
-                name: frame_name(t.frame as i32, opt),
-                len: t.len(),
+            .map(|t| {
+                let (head, head_ratio) = satellite::head_direction(t, w, h);
+                TrailInfo {
+                    craft: t.craft,
+                    why: t.why.to_string(),
+                    name: frame_name(t.frame as i32, opt),
+                    len: t.len(),
+                    frame: t.frame,
+                    p0: t.p0,
+                    p1: t.p1,
+                    head,
+                    head_ratio,
+                }
             })
             .collect();
     }
