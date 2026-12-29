@@ -1,3 +1,8 @@
+## v72.2.1 (versionCode 453, crate 6.16.1)
+- 筛片灾难误排修: 筛片 landscape 口径含流星地景 mode3; gradient 硬门须相对基线显著异常 (spread_excess>0.25), spread 惩罚相对组内基线; 单一原因排除占比>30% 整组降级降权提示 (多类硬坏不降级)。真机 117 DNG 误排 116 修后同渐变组 keep117。
+- 存储残留修: diag 新增 storage_usage 用量行 (11 类+total); share/selfcheck zip 只留最近 1 个不等 24h; 终态删 checkpoint/result 留 1 趟/512MiB 上限保留, 跑完目标 <150MB 待真机复测。
+- 自动反馈: 设置/关于+结果页「反馈问题」入口, 默认打包 diag+summary+崩溃日志+版本/设备/存储+一句话描述 (硬上限 256KB, 成图可选默认不带) 系统分享; 自动上传客户端 HTTPS POST 占位端点只排队不联网, 点上传才传, 失败退避/离线排队/限频/2MB 上限, 无密钥, 正式端点另拍。
+
 ## v72.2.0 (versionCode 452, crate 6.16.0)
 - 筛片评分 (加强第2项): 相对高分位基线评分 (星数/FWHM/背景/椭圆度分项+权重明示), 保留/降权/排除三动作, 硬坏才排除, 薄云与 gradient_light 只降权不排除, 参考/流星/地景帧保护, 默认不自动删 (只评分标记 screen=1/screen_apply=0), 结果页一键排除/撤销下一趟应用; 原因标签签名优先+加权缺额归因, 不确定带 _approximate 明示近似; diag frame_score/frame_action/exclude_reason/score_baseline/screen_counts。
 - 流星加强: 仅可信轨迹 (置信=SNR+长度+孤立度, 硬门长>=90px/SNR>=6/conf>=0.60, 共线/craft 不加强), 分档增益弱2.8/中2.0/强1.5x 羽化源增量等比不硬染, 开关关闭/仅弱/全部默认关带说明, spec meteor_enhance 恒写防残留, diag requested/effective/条数/增益分布; 静态图与流星视频共用增量。

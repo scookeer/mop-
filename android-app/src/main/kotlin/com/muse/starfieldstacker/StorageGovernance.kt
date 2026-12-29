@@ -147,6 +147,14 @@ object StorageGovernance {
                 }
             // result 临时产物只留最近 1 趟
             freed += purgeResultTemps(cacheDir, keepRuns = 1)
+            // share 打包只留最近 1 个 (单包可达 75MB, 不等 24h)
+            val shareDirs = File(cacheDir, "share").listFiles()
+                ?.sortedByDescending { it.lastModified() } ?: emptyList()
+            shareDirs.drop(1).forEach { freed += deleteTree(it) }
+            val selfZips = File(cacheDir, "selfcheck").listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".zip") }
+                ?.sortedByDescending { it.lastModified() } ?: emptyList()
+            selfZips.drop(1).forEach { f -> val l = f.length(); if (f.delete()) freed += l }
             // 总量上限触发: 中间产物超限时连最近 checkpoint/result 一并清
             val intermediate = usage(cacheDir, filesDir)
                 .filter { it.name !in setOf("spcc", "skyseg_ncnn") }

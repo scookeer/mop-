@@ -880,7 +880,7 @@ pub fn screen(q: &[FrameQuality], o: &ScreenOptions) -> ScreenPlan {
         let s_trail = ((2.4 - elong) / 1.4).clamp(0.0, 1.0);
         let flux_r = if b_flux > 0.0 && x.star_flux > 0.0 { x.star_flux / b_flux } else { 1.0 };
         // 云遮: 星流量下降 + 背景空间展宽; 地景展宽含地面, 只用流量。
-        let spread_pen = if o.landscape { 0.0 } else { (x.bg_spread - 0.25).max(0.0) };
+        let spread_pen = if o.landscape { 0.0 } else { (x.bg_spread - b_spread.max(0.25)).max(0.0) };
         let s_cloud = (flux_r.clamp(0.0, 1.0) - spread_pen * 0.5).clamp(0.0, 1.0);
         let parts = [s_stars, s_sharp, s_bg, s_noise, s_trail, s_cloud];
         let total: f32 = parts.iter().zip(SCREEN_WEIGHTS.iter()).map(|(a, w)| a * w).sum();
@@ -898,7 +898,7 @@ pub fn screen(q: &[FrameQuality], o: &ScreenOptions) -> ScreenPlan {
         if elong > 2.2 { hard_hits.push(ExcludeReason::Trail); }
         if nr > 12.0 { hard_hits.push(ExcludeReason::Noise); }
         if !o.hdr && bg_ratio > 3.0 { hard_hits.push(ExcludeReason::Overexposure); }
-        if !o.landscape && x.bg_spread > 0.6 && flux_r >= 0.85 { hard_hits.push(ExcludeReason::Gradient); }
+        if !o.landscape && x.bg_spread > 0.6 && spread_excess > 0.25 && flux_r >= 0.85 { hard_hits.push(ExcludeReason::Gradient); }
         if flux_r < 0.4 && sr < 0.75 { hard_hits.push(ExcludeReason::Cloud); }
         let mut hard_approx = hard_hits.len() > 1;
         let mut hard: Option<ExcludeReason> = if hard_hits.contains(&ExcludeReason::Cloud) {
@@ -957,6 +957,28 @@ pub fn screen(q: &[FrameQuality], o: &ScreenOptions) -> ScreenPlan {
             ScreenAction::Exclude => plan.counts.2 += 1,
         }
         plan.scores.push(FrameScore { total, parts, action, reason, reason_approx, protected });
+    }
+    // 整组同特征防灾难误排: 排除占比 >30% 时降级为仅降权提示
+    // (整组同渐变/同地景是场景特征不是坏帧), 手动排除不受影响。
+    // 只针对单一原因整组误排 (同特征), 多类硬坏各占少数不降级
+    let dominant = [ExcludeReason::Cloud, ExcludeReason::Trail, ExcludeReason::Defocus,
+        ExcludeReason::Overexposure, ExcludeReason::Noise, ExcludeReason::Gradient,
+        ExcludeReason::StarLoss].into_iter().max_by_key(|r|
+        plan.scores.iter().filter(|sc| sc.action == ScreenAction::Exclude && sc.reason == *r).count());
+    let dominant_count = dominant.map(|r| plan.scores.iter()
+        .filter(|sc| sc.action == ScreenAction::Exclude && sc.reason == r).count()).unwrap_or(0);
+    if n >= 8 && dominant_count as f32 > 0.3 * n as f32 {
+        let mut downgraded = 0usize;
+        for sc in plan.scores.iter_mut() {
+            if sc.action == ScreenAction::Exclude && Some(sc.reason) == dominant {
+                sc.action = ScreenAction::Downweight;
+                sc.reason_approx = true;
+                downgraded += 1;
+            }
+        }
+        plan.counts.1 += downgraded;
+        plan.counts.2 -= downgraded;
+        plan.baseline.push_str(&format!(",group_guard_downgraded={}", downgraded));
     }
     plan.note = format!(
         "筛片评分: 保留 {} / 降权 {} / 建议排除 {} (权重 星数.25 锐度.20 背景.15 噪声.15 拖线.15 云遮.10; {})\n",
@@ -1367,5 +1389,18 @@ mod tests {
         let p = screen(&q, &screen_opts());
         assert_eq!(p.counts, (20, 0, 0));
         eprintln!("DIAG zhenan_like counts={} reasons={}", p.diag_counts(), p.diag_exclude_reason());
+    }
+
+    #[test]
+    fn screen_uniform_gradient_group_not_mass_excluded() {
+        // 真机复现: 117 张地景同渐变 spread0.89 总分高, 不得全排除
+        let q: Vec<FrameQuality> = (0..117).map(|_| sq(200, 3.0, 1.0, 0.02, 100.0, 1.05, 0.89)).collect();
+        let p = screen(&q, &screen_opts());
+        assert_eq!(p.counts, (117, 0, 0), "同渐变组误排须为 0: {:?}", p.counts);
+        eprintln!("DIAG uniform_gradient counts={} baseline={}", p.diag_counts(), p.baseline);
+        // 地景口径同组全 keep
+        let mut o = screen_opts(); o.landscape = true;
+        let p2 = screen(&q, &o);
+        assert_eq!(p2.counts, (117, 0, 0));
     }
 }

@@ -429,6 +429,7 @@ class MainActivity : ComponentActivity() {
                     refreshComposeUi()
                 },
                 onExportDiag = { shareDiag() },
+                onFeedback = { showFeedbackDialog() },
                 onHistoryRerun = { runId -> rerunFromHistory(runId) },
                 onHistoryDelete = { runId ->
                     if (stackVm.deleteHistory(runId)) {
@@ -813,6 +814,109 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+
+    /** 反馈问题：明示包内容，成图默认不带；邮件预填收件人/主题/附件，无邮件应用降级系统分享。 */
+    private fun showFeedbackDialog() {
+        val layout = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val desc = android.widget.EditText(this).apply {
+            hint = "一句话描述问题（可选）"
+            setSingleLine(true)
+            filters = arrayOf(android.text.InputFilter.LengthFilter(
+                FeedbackLogic.MAX_DESCRIPTION_CHARS))
+        }
+        val includeImage = android.widget.CheckBox(this).apply {
+            text = "附带成图缩略图（默认不带）"
+            isChecked = false
+            isEnabled = resultBitmap != null
+        }
+        val note = TextView(this).apply {
+            text = "反馈包默认包含：diag、summary、崩溃日志尾部、应用版本、设备型号、" +
+"Android 版本与存储余量，约 150KB。不会自动发送：点「邮件发送」打开邮件应用" +
+                "（收件人/主题/附件已预填，确认后发送）；无邮件应用时降级系统分享并明示。"
+            setTextSize(12f)
+        }
+        layout.addView(desc); layout.addView(includeImage); layout.addView(note)
+        AlertDialog.Builder(this)
+            .setTitle("反馈问题")
+            .setView(layout)
+            .setPositiveButton("分享反馈包") { _, _ ->
+                Thread {
+                    try {
+                        val f = FeedbackClient.buildAndSaveForShare(
+                            this, desc.text.toString(), lastSummary,
+                            includeImage.isChecked, resultBitmap)
+                        runOnUiThread {
+                            val uri = DiagFileProvider.uriFor(f.name)
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = "application/zip"
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                clipData = ClipData.newRawUri("反馈包", uri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            startActivity(Intent.createChooser(share, "分享反馈包"))
+                        }
+                    } catch (t: Throwable) {
+                        runOnUiThread { Toast.makeText(this,
+                            "打包失败：${t.message}", Toast.LENGTH_LONG).show() }
+                    }
+                }.start()
+            }
+            .setNeutralButton("邮件发送") { _, _ ->
+                Thread {
+                    try {
+                        val f = FeedbackClient.buildAndSaveForShare(
+                            this, desc.text.toString(), lastSummary,
+                            includeImage.isChecked, resultBitmap)
+                        runOnUiThread { sendFeedbackEmail(f, desc.text.toString()) }
+                    } catch (t: Throwable) {
+                        runOnUiThread { Toast.makeText(this,
+                            "打包失败：${t.message}", Toast.LENGTH_LONG).show() }
+                    }
+                }.start()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** ACTION_SEND 邮件 Intent（selector 限定邮件应用）；无邮件应用降级系统分享并明示。 */
+    private fun sendFeedbackEmail(file: File, description: String) {
+        val uri = DiagFileProvider.uriFor(file.name)
+        val mailSelector = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:"))
+        val hasMailApp = try {
+            packageManager.queryIntentActivities(mailSelector, 0).isNotEmpty()
+        } catch (_: Throwable) { false }
+        if (hasMailApp) {
+            try {
+                val mail = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/zip"
+                    selector = mailSelector
+                    putExtra(Intent.EXTRA_EMAIL, arrayOf(FeedbackLogic.FEEDBACK_EMAIL))
+                    putExtra(Intent.EXTRA_SUBJECT, FeedbackClient.emailSubject(description))
+                    putExtra(Intent.EXTRA_TEXT, FeedbackClient.emailBody(description))
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newRawUri("反馈包", uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(mail, "邮件发送反馈"))
+                return
+            } catch (_: Throwable) { /* 落入降级 */ }
+        }
+        Toast.makeText(this,
+            "未找到邮件应用，已改为系统分享；请手动发送至 ${FeedbackLogic.FEEDBACK_EMAIL}",
+            Toast.LENGTH_LONG).show()
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_SUBJECT, FeedbackClient.emailSubject(description))
+            putExtra(Intent.EXTRA_TEXT, FeedbackClient.emailBody(description))
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri("反馈包", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(share, "分享反馈包"))
+    }
 
     /**
      * v3.1.7 小修①: 屏显文本的单一拼接口径 —— 引擎摘要 + 自检段

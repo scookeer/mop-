@@ -154,6 +154,16 @@ object DiagDump {
                 if (!resultText.endsWith("\n")) builder.append('\n')
             }
 
+            // storage 用量行 (终态残留逐项量, 供占用审计)
+            try {
+                val ctx = appCtx
+                if (ctx != null) {
+                    val usage = StorageGovernance.usage(ctx.cacheDir, ctx.filesDir)
+                    builder.append("\nstorage_usage: ")
+                        .append(usage.joinToString(";") { "${it.name}=${it.bytes}B/${it.files}" })
+                        .append(";total=").append(usage.sumOf { it.bytes }).append("B\n")
+                }
+            } catch (_: Throwable) { }
             val completeText = builder.toString()
             lastText = completeText
             val content = completeText.toByteArray(StandardCharsets.UTF_8)

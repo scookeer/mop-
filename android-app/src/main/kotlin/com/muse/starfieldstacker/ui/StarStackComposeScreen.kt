@@ -303,6 +303,7 @@ fun StarStackComposeScreen(
     onScreenExcludeBad: (List<Int>) -> Unit = {},
     onScreenUndoExclude: () -> Unit = {},
     onResetDefaults: () -> Unit = {},
+    onFeedback: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var screenName by rememberSaveable { mutableStateOf(TopScreen.HOME.name) }
@@ -437,7 +438,7 @@ fun StarStackComposeScreen(
                         onShareTimelapse = onShareTimelapse,
                         onPlayTimelapse = onPlayTimelapse,
                         onScreenExcludeBad = onScreenExcludeBad,
-                        onScreenUndoExclude = onScreenUndoExclude)
+                        onScreenUndoExclude = onScreenUndoExclude, onFeedback = onFeedback)
                     TopScreen.HISTORY -> HistoryContent(state, locked,
                         onOpenCurrentResult = { card ->
                             // 本次成片可能与当前模式不同 (如全景): 先切到该趟入口再看结果页
@@ -457,7 +458,7 @@ fun StarStackComposeScreen(
                         onRerun = { runId -> if (onHistoryRerun(runId)) goWizard(1) },
                         onDelete = onHistoryDelete)
                     TopScreen.MINE -> MineContent(state, locked, currentEntry.title,
-                        onRecommended, onAbout, onDiagnostics, onExportDiag)
+                        onRecommended, onAbout, onDiagnostics, onExportDiag, onFeedback)
                 }
                 Spacer(Modifier.height(8.dp))
             }
@@ -778,7 +779,8 @@ private fun WizardContent(
     onPlayTimelapse: () -> Unit = {},
     onScreenExcludeBad: (List<Int>) -> Unit = {},
     onScreenUndoExclude: () -> Unit = {},
-    onResetDefaults: () -> Unit = {}
+    onResetDefaults: () -> Unit = {},
+    onFeedback: () -> Unit = {}
 ) {
     // 步进指示: ①选图 → ②参数 → ③处理, 点按可跳 (运行中锁定编辑但可查看)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -839,6 +841,7 @@ private fun WizardContent(
                 onMeteorVideo, onStarTrailVideo,
                 onScreenExcludeBad = onScreenExcludeBad,
                 onScreenUndoExclude = onScreenUndoExclude,
+                onFeedback = onFeedback,
                 onRerunParams = { onStep(1) })
         }
     }
@@ -1850,6 +1853,7 @@ private fun ResultStepContent(
     onMeteorVideo: () -> Unit = {}, onStarTrailVideo: () -> Unit = {},
     onScreenExcludeBad: (List<Int>) -> Unit = {},
     onScreenUndoExclude: () -> Unit = {},
+    onFeedback: () -> Unit = {},
     onRerunParams: () -> Unit
 ) {
     when {
@@ -1859,6 +1863,7 @@ private fun ResultStepContent(
             onExportDiag, onShowDiag, onMeteorVideo, onStarTrailVideo,
             onScreenExcludeBad = onScreenExcludeBad,
             onScreenUndoExclude = onScreenUndoExclude,
+            onFeedback = onFeedback,
             onRerunParams = onRerunParams
         )
         else -> {
@@ -2061,6 +2066,7 @@ private fun ResultContent(
     onMeteorVideo: () -> Unit = {}, onStarTrailVideo: () -> Unit = {},
     onScreenExcludeBad: (List<Int>) -> Unit = {},
     onScreenUndoExclude: () -> Unit = {},
+    onFeedback: () -> Unit = {},
     onRerunParams: () -> Unit
 ) {
     val result = state.resultBitmap ?: return
@@ -2230,6 +2236,10 @@ private fun ResultContent(
             Text("本趟没有诊断记录可导出。", style = MaterialTheme.typography.bodySmall,
                 color = StarPalette.Muted)
         }
+        OutlinedButton(onClick = onFeedback, shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()) { Text("反馈问题") }
+        Text("一键打包 diag/summary/崩溃日志/版本与设备信息（约 150KB），成图默认不带；分享或点上传后才发送。",
+            style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
         if (state.shareStatus.isNotBlank()) {
             Text(state.shareStatus, style = MaterialTheme.typography.bodySmall)
         }
@@ -2544,7 +2554,7 @@ private fun HistoryContent(
 private fun MineContent(
     state: StarStackComposeUiState, locked: Boolean, currentEntryTitle: String,
     onRecommended: () -> Unit, onAbout: () -> Unit, onDiagnostics: () -> Unit,
-    onExportDiag: () -> Unit
+    onExportDiag: () -> Unit, onFeedback: () -> Unit = {}
 ) {
     SectionCard("设置") {
         Text("当前模式：$currentEntryTitle。模式与参数会自动保存，下次打开从「继续上次」恢复；" +
@@ -2578,6 +2588,10 @@ private fun MineContent(
         Text(state.versionText, style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
         OutlinedButton(onClick = onAbout, shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth()) { Text("关于 / 开源署名") }
+        OutlinedButton(onClick = onFeedback, shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()) { Text("反馈问题") }
+        Text("打包 diag/summary/崩溃日志/版本与设备信息（约 150KB），成图默认不带；分享或点上传后才发送。",
+            style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
     }
 }
 

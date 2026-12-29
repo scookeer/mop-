@@ -2246,7 +2246,8 @@ fn stack_aligned_inner(
         let so = quality::ScreenOptions {
             enabled: opt.screen,
             apply: opt.screen_apply,
-            landscape,
+            // 流星地景 (mode3) 筛片按地景口径: 地面渐变不是坏帧
+            landscape: landscape || opt.mode == MODE_METEOR,
             hdr: opt.hdr_bracket,
             downweight_score: opt.screen_downweight_score,
             exclude_score: opt.screen_exclude_score,
