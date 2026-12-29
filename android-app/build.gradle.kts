@@ -12,7 +12,7 @@ plugins {
 val crateVersion = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
     .find(rootProject.file("rust/Cargo.toml").readText())?.groupValues?.get(1)
     ?: error("rust/Cargo.toml 未找到 [package] version")
-val appVersion = "72.0.0"
+val appVersion = "72.2.0"
 
 android {
     namespace = "com.muse.starfieldstacker"
@@ -24,7 +24,7 @@ android {
         applicationId = "com.muse.starfieldstacker"
         minSdk = 26
         targetSdk = 34 // Keep current platform behavior during the migration.
-        versionCode = 450
+        versionCode = 452
         versionName = "$crateVersion-starstack-v$appVersion"
         buildConfigField("String", "ENGINE_CRATE_VERSION", "\"$crateVersion\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

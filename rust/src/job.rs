@@ -466,9 +466,17 @@ pub fn run_job(spec_path: &Path, result_path: &Path, prog: JobProg) -> i32 {
     };
     match outcome {
         Ok(()) => {
+            if matches!(job.as_str(), "stack" | "sho" | "comet") {
+                set_effective_triples(&spec, &mut result);
+            }
             result.set("ok", "1");
         }
         Err(e) => {
+            // 失败路径也补三件套 (如 drizzle 冲突明确报错时
+            // diag 仍可对账 requested/effective/reason)
+            if matches!(job.as_str(), "stack" | "sho" | "comet") {
+                set_effective_triples(&spec, &mut result);
+            }
             result.set("ok", "0");
             result.set("error_b64", &b64_encode(e.as_bytes()));
         }
@@ -479,6 +487,264 @@ pub fn run_job(spec_path: &Path, result_path: &Path, prog: JobProg) -> i32 {
         0
     } else {
         1
+    }
+}
+
+
+/// 静默失效防线 (v73 副本): stack 类任务出口统一补恒写三件套
+/// <feature>_requested/_effective/_reason。已有键不覆盖
+/// (spcc/hdr/calib/detect/reject 的 requested/effective 由
+/// finish_linear/set_calib_diag 写), 只补缺口: reason 枚举、
+/// drizzle/meteor/detect 三件套、tiff 非 TIFF 路径、video
+/// 计数恒写 (缺席不再表 0)。不改任何像素路径。
+fn set_effective_triples(spec: &Spec, result: &mut JobResult) {
+    fn get(result: &JobResult, k: &str) -> Option<String> {
+        result.kv.iter().rev().find(|(kk, _)| kk == k).map(|(_, v)| v.clone())
+    }
+    fn set_if_absent(result: &mut JobResult, k: &str, v: &str) {
+        if get(result, k).is_none() {
+            result.set(k, v);
+        }
+    }
+    let b = |v: bool| if v { "1" } else { "0" };
+    // SPCC reason
+    {
+        let req = get(result, "spcc_requested").unwrap_or_else(|| "0".into());
+        let eff = get(result, "spcc_effective").unwrap_or_else(|| "0".into());
+        set_if_absent(result, "spcc_requested", &req);
+        set_if_absent(result, "spcc_effective", &eff);
+        let reason = if req == "1" && eff != "1" {
+            get(result, "spcc_unavailable_reason")
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "not_solved".into())
+        } else {
+            String::new()
+        };
+        result.set("spcc_reason", &reason);
+    }
+    // HDR reason
+    {
+        let req = get(result, "hdr_requested").unwrap_or_else(|| b(spec.get_bool("hdr", false)).into());
+        let eff = get(result, "hdr_effective").unwrap_or_else(|| "0".into());
+        set_if_absent(result, "hdr_requested", &req);
+        set_if_absent(result, "hdr_effective", &eff);
+        result.set("hdr_reason", if req == "1" && eff != "1" { "no_bracket" } else { "" });
+    }
+    // 校准 reason (requested/effective 已恒写路径口径)
+    {
+        let counts: i64 = ["calib_dark_frames", "calib_bias_frames", "calib_flat_frames"]
+            .iter()
+            .map(|k| get(result, k).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0))
+            .sum();
+        let ui_req = spec.get_bool("calib_cfa_requested", spec.get_bool("calib_cfa", false));
+        let path = get(result, "calib_effective").unwrap_or_else(|| "none".into());
+        set_if_absent(result, "calib_requested", if ui_req { "cfa" } else { "legacy" });
+        set_if_absent(result, "calib_effective", &path);
+        // 校准帧在场但未生效时原因不得为空: 具体枚举区分
+        // 无帧 / 有帧未应用 / CFA 请求落 legacy 回退。
+        let reason = if path == "none" && counts > 0 {
+            "frames_present_not_applied"
+        } else if ui_req && path == "rgb-legacy" {
+            "cfa_not_applied_legacy_fallback"
+        } else if ui_req && counts == 0 {
+            "no_frames"
+        } else if path == "none" && ui_req {
+            "no_frames"
+        } else {
+            ""
+        };
+        result.set("calib_reason", reason);
+        set_if_absent(result, "calib_warning_count", "0");
+        set_if_absent(result, "calib_warnings_b64", "");
+    }
+    // 检测三件套
+    {
+        let path = get(result, "detect_path").unwrap_or_else(|| "unknown".into());
+        set_if_absent(result, "detect_path", &path);
+        // 星轨模式不做星点检测: 明示不适用, 不误报版本不匹配
+        let trails_mode = spec.get_i32("mode", 0) == 2;
+        result.set("detect_requested", if trails_mode { "0" } else { "1" });
+        result.set("detect_effective",
+            if trails_mode || path != "unknown" { if trails_mode { "0" } else { "1" } } else { "0" });
+        result.set("detect_reason",
+            if trails_mode { "not_applicable" }
+            else if path == "unknown" { "engine_version_mismatch" } else { "" });
+    }
+    // drizzle 三件套 + scale/pixfrac 恒写
+    {
+        // requested 只认本趟 spec, 不认 result 残留 scale:
+        // 上一趟/冲突路径残留的 drizzle_scale 不得冒充本趟
+        // requested/effective (假生效)。未生效时 scale 恒写
+        // 0.00 覆盖残留, diag 明示三件套。
+        let spec_scale = spec.get_f32("drizzle_scale", 0.0);
+        let eff_scale = get(result, "drizzle_scale")
+            .and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        let req = spec_scale > 1.0;
+        let eff = req && eff_scale > 1.0;
+        result.set("drizzle_requested", b(req));
+        result.set("drizzle_effective", b(eff));
+        let reason = if req && !eff {
+            if spec.get_bool("hdr", false) {
+                "conflict_hdr"
+            } else if spec.get_i32("partial_mode", 0) != 0 {
+                "conflict_partial"
+            } else {
+                "not_applied"
+            }
+        } else { "" };
+        result.set("drizzle_reason", reason);
+        if !eff {
+            result.set("drizzle_scale", "0.00");
+        }
+        set_if_absent(result, "drizzle_pixfrac",
+            &format!("{:.2}", spec.get_f32("drizzle_pixfrac", 0.0)));
+    }
+    // 流星融合三件套: effective = 真实输出计数 (注入像素
+    // meteor_changed + 弱信号 weak_changed), 不得恒等于
+    // requested。请求了但零输出明示 no_meteor_output。
+    {
+        let req = spec.get_bool("meteor", true);
+        let count: i64 = ["meteor_changed", "weak_changed"]
+            .iter()
+            .map(|k| get(result, k).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0))
+            .sum();
+        result.set("meteor_requested", b(req));
+        result.set("meteor_effective", &count.to_string());
+        result.set_i64("meteor_output_px", count);
+        result.set("meteor_reason",
+            if req && count == 0 { "no_meteor_output" } else { "" });
+    }
+    // TIFF 口径恒写 (非 TIFF 输入明示 not_applicable)
+    {
+        let req = spec.get("tiff_domain").unwrap_or("auto").to_string();
+        set_if_absent(result, "tiff_domain_requested", &req);
+        set_if_absent(result, "tiff_domain_effective", "not_applicable");
+        set_if_absent(result, "tiff_domain_rule", "not_tiff_input");
+        let eff = get(result, "tiff_domain_effective").unwrap_or_default();
+        result.set("tiff_domain_reason",
+            if eff == "not_applicable" { "" } else if req == "auto" { "auto_rule" } else { "" });
+    }
+    // 拒绝 reason + 背景归一化 effective (引擎默认恒开明示)
+    {
+        let req = spec.get_bool("reject_winsor", false);
+        let eff = get(result, "reject_effective").unwrap_or_else(|| "legacy".into());
+        set_if_absent(result, "reject_effective", &eff);
+        result.set("reject_reason",
+            if req && eff != "winsorized" { "conflict_disabled" } else { "" });
+        result.set("norm_bg_effective", b(spec.get_bool("norm_bg", true)));
+        result.set("norm_bg_reason",
+            if !spec.get_bool("norm_bg", false) && spec.get("norm_bg").is_none() {
+                "engine_default_always_on"
+            } else { "" });
+    }
+    // 视频数据计数恒写 (无轨迹/无生长数据写 0, 不靠缺键猜)
+    set_if_absent(result, "meteor_video_trails", "0");
+    set_if_absent(result, "meteor_video_craft_excluded", "0");
+    set_if_absent(result, "meteor_video_head_known", "0");
+    set_if_absent(result, "growth_frames", "0");
+}
+
+
+#[cfg(test)]
+mod effective_triples_tests {
+    use super::{parse_spec, set_effective_triples, JobResult};
+    fn run(spec_text: &str, preset: &[(&str, &str)]) -> JobResult {
+        let spec = parse_spec(spec_text);
+        let mut r = JobResult::new();
+        for (k, v) in preset { r.set(k, v); }
+        set_effective_triples(&spec, &mut r);
+        r
+    }
+    fn get(r: &JobResult, k: &str) -> String {
+        r.kv.iter().rev().find(|(kk, _)| kk == k).map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("缺键 {k}"))
+    }
+    #[test]
+    fn triples_all_groups_present_and_failures_named() {
+        // 五失败场景: SPCC无目录/HDR无包围/校准无帧/drizzle冲突 + detect未知
+        let r = run(
+            "job=stack\nspcc_requested=1\nhdr=1\ncalib_cfa=0\ncalib_cfa_requested=1\ndrizzle_scale=2.0\nmeteor=1\nreject_winsor=1\n",
+            &[("spcc_requested","1"),("spcc_effective","0"),
+              ("spcc_unavailable_reason","catalog_unavailable"),
+              ("hdr_requested","1"),("hdr_effective","0"),
+              ("calib_effective","none"),("calib_dark_frames","0"),
+              ("calib_bias_frames","0"),("calib_flat_frames","0"),
+              ("detect_path","gamma-proxy"),("reject_effective","legacy"),
+              ("meteor_changed","1234"),("weak_changed","56")]);
+        assert_eq!(get(&r,"spcc_reason"),"catalog_unavailable");
+        assert_eq!(get(&r,"hdr_reason"),"no_bracket");
+        assert_eq!(get(&r,"calib_reason"),"no_frames");
+        assert_eq!(get(&r,"drizzle_requested"),"1");
+        assert_eq!(get(&r,"drizzle_effective"),"0");
+        assert_eq!(get(&r,"drizzle_reason"),"conflict_hdr");
+        assert_eq!(get(&r,"drizzle_scale"),"0.00");
+        assert_eq!(get(&r,"detect_effective"),"1");
+        assert_eq!(get(&r,"meteor_effective"),"1290");
+        assert_eq!(get(&r,"meteor_output_px"),"1290");
+        assert_eq!(get(&r,"meteor_reason"),"");
+        assert_eq!(get(&r,"reject_reason"),"conflict_disabled");
+        assert_eq!(get(&r,"tiff_domain_effective"),"not_applicable");
+        assert_eq!(get(&r,"meteor_video_trails"),"0");
+        assert_eq!(get(&r,"growth_frames"),"0");
+        assert_eq!(get(&r,"norm_bg_effective"),"1");
+        assert_eq!(get(&r,"norm_bg_reason"),"engine_default_always_on");
+        // SPCC未解出
+        let r2 = run("job=stack\nspcc_requested=1\n",
+            &[("spcc_requested","1"),("spcc_effective","0"),
+              ("spcc_unavailable_reason","solve_failed")]);
+        assert_eq!(get(&r2,"spcc_reason"),"solve_failed");
+        // 全关: 三件套齐全且 reason 空
+        let r3 = run("job=stack\nhdr=0\ndrizzle_scale=0.0\nmeteor=0\n",
+            &[("spcc_requested","0"),("spcc_effective","0"),
+              ("hdr_requested","0"),("hdr_effective","0"),
+              ("calib_effective","none"),("detect_path","linear-hires"),
+              ("reject_effective","legacy")]);
+        for f in ["spcc","hdr","calib","detect","drizzle","meteor"] {
+            assert!(!get(&r3,&format!("{f}_reason")).is_empty() == false, "{f}");
+        }
+        assert_eq!(get(&r3,"meteor_requested"),"0");
+        assert_eq!(get(&r3,"meteor_effective"),"0");
+        assert_eq!(get(&r3,"drizzle_scale"),"0.00");
+        // 流星请求但零输出: effective=0 + 原因枚举
+        let r4 = run("job=stack\nmeteor=1\n",
+            &[("meteor_changed","0"),("weak_changed","0")]);
+        assert_eq!(get(&r4,"meteor_requested"),"1");
+        assert_eq!(get(&r4,"meteor_effective"),"0");
+        assert_eq!(get(&r4,"meteor_reason"),"no_meteor_output");
+        // drizzle 残留: spec 关但 result 残留 scale=2.00,
+        // 不得假 requested/effective, scale 覆盖回 0.00
+        let r5 = run("job=stack\ndrizzle_scale=0.0\nmeteor=0\n",
+            &[("drizzle_scale","2.00"),("drizzle_pixfrac","0.70")]);
+        assert_eq!(get(&r5,"drizzle_requested"),"0");
+        assert_eq!(get(&r5,"drizzle_effective"),"0");
+        assert_eq!(get(&r5,"drizzle_scale"),"0.00");
+        assert_eq!(get(&r5,"drizzle_reason"),"");
+        // drizzle 与 HDR 冲突原因枚举
+        let r6 = run("job=stack\ndrizzle_scale=2.0\nhdr=1\nmeteor=0\n", &[]);
+        assert_eq!(get(&r6,"drizzle_requested"),"1");
+        assert_eq!(get(&r6,"drizzle_effective"),"0");
+        assert_eq!(get(&r6,"drizzle_reason"),"conflict_hdr");
+        // 校准帧在场但未生效: 原因非空具体枚举
+        let r7 = run("job=stack\ncalib_cfa_requested=1\nmeteor=0\n",
+            &[("calib_effective","none"),("calib_dark_frames","5"),
+              ("calib_bias_frames","5"),("calib_flat_frames","0")]);
+        assert_eq!(get(&r7,"calib_reason"),"frames_present_not_applied");
+        // CFA 请求落 legacy 回退
+        let r8 = run("job=stack\ncalib_cfa_requested=1\nmeteor=0\n",
+            &[("calib_effective","rgb-legacy"),("calib_dark_frames","5"),
+              ("calib_bias_frames","0"),("calib_flat_frames","0")]);
+        assert_eq!(get(&r8,"calib_reason"),"cfa_not_applied_legacy_fallback");
+        // 场景 diag 原始行 (验收贴行证明)
+        for (tag, rr, keys) in [
+            ("meteor_count", &r, &["meteor_requested","meteor_effective","meteor_output_px","meteor_reason"][..]),
+            ("meteor_zero", &r4, &["meteor_requested","meteor_effective","meteor_reason"][..]),
+            ("drizzle_residue", &r5, &["drizzle_requested","drizzle_effective","drizzle_scale","drizzle_reason"][..]),
+            ("drizzle_hdr", &r6, &["drizzle_requested","drizzle_effective","drizzle_scale","drizzle_reason"][..]),
+            ("calib_frames", &r7, &["calib_requested","calib_effective","calib_reason"][..]),
+            ("calib_legacy", &r8, &["calib_requested","calib_effective","calib_reason"][..]),
+        ] {
+            for k in keys { eprintln!("DIAG {tag} {k}={}", get(rr, k)); }
+        }
     }
 }
 
@@ -1340,8 +1606,12 @@ fn lin_options(spec: &Spec) -> LinOptions {
     opt.mw_enhance = spec.get_i32("mw", 1);
     opt.sky_flatten = spec.get_bool("sky_flatten", true);
     opt.export_float = spec.get_bool("export_float", false);
-    opt.export_fits32 = spec.get_bool("export_fits32", false)
-        || std::env::var("SF_EXPORT_FITS32").map(|v| v == "1").unwrap_or(false);
+    // 静默防线: spec 显式给出时以 spec 为准 (壳恒写 0/1),
+    // env 仅 spec 缺键时主机 A/B 用, 防同进程 env 残留串趟。
+    opt.export_fits32 = match spec.get("export_fits32") {
+        Some(_) => spec.get_bool("export_fits32", false),
+        None => std::env::var("SF_EXPORT_FITS32").map(|v| v == "1").unwrap_or(false),
+    };
     opt.deepsky = spec.get_bool("tone_deepsky", false)
         || std::env::var("SF_TONE_DEEPSKY").map(|v| v == "1").unwrap_or(false);
     // v68.32 SPCC (opt-in): spcc=1 + spcc_catalog + hint 才启用;
@@ -1424,6 +1694,9 @@ fn lin_options(spec: &Spec) -> LinOptions {
     opt.denoise_level = spec.get_i32("denoise_level", 0).clamp(0, 2); // v68.24 默认轻档
     opt.meteor_star_veto = spec.get_bool("meteor_star_veto", true);
     opt.meteor_sky_strict = spec.get_bool("meteor_sky_strict", true);
+    opt.meteor_enhance = std::env::var("SF_METEOR_ENHANCE").ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| spec.get_i32("meteor_enhance", 0)).clamp(0, 2);
     opt.refine_centroid = spec.get_bool("refine_centroid", true);
     opt.chroma_manage = spec.get_bool("chroma_manage", true);
     // 逐帧低频色度归一化默认关 (spec chroma_frame=1 可开): v3.1.4
@@ -1482,15 +1755,19 @@ fn lin_options(spec: &Spec) -> LinOptions {
     // 默认关逐字节不变) + drizzle_pixfrac (默认 0.8, 钳 0.3..1)。
     // env SF_DRIZZLE_SCALE/SF_DRIZZLE_PIXFRAC 覆盖 (主机 A/B)。
     opt.drizzle_scale = spec.get_f32("drizzle_scale", 0.0);
-    if let Ok(v) = std::env::var("SF_DRIZZLE_SCALE") {
-        if let Ok(x) = v.trim().parse::<f32>() {
-            opt.drizzle_scale = x;
+    if spec.get("drizzle_scale").is_none() {
+        if let Ok(v) = std::env::var("SF_DRIZZLE_SCALE") {
+            if let Ok(x) = v.trim().parse::<f32>() {
+                opt.drizzle_scale = x;
+            }
         }
     }
     opt.drizzle_pixfrac = spec.get_f32("drizzle_pixfrac", 0.8).clamp(0.3, 1.0);
-    if let Ok(v) = std::env::var("SF_DRIZZLE_PIXFRAC") {
-        if let Ok(x) = v.trim().parse::<f32>() {
-            opt.drizzle_pixfrac = x.clamp(0.3, 1.0);
+    if spec.get("drizzle_pixfrac").is_none() {
+        if let Ok(v) = std::env::var("SF_DRIZZLE_PIXFRAC") {
+            if let Ok(x) = v.trim().parse::<f32>() {
+                opt.drizzle_pixfrac = x.clamp(0.3, 1.0);
+            }
         }
     }
     // drizzle 核替代 warp 重采样: interp_kernel 在 drizzle 下无作用
@@ -1500,6 +1777,18 @@ fn lin_options(spec: &Spec) -> LinOptions {
     // 帧质量: 剔帧 / 加权 / 逐帧背景归一化 (均默认关; 质量报告始终只读输出)。
     opt.quality_reject = spec.get_bool("q_reject", false);
     opt.quality_weight = spec.get_bool("q_weight", false);
+    // 筛片评分: 默认开只明示不自动删帧; screen_apply=1 应用降权/排除;
+    // 名单逗号分隔帧序 (protect=流星帧免疫, exclude=一键排除, undo=撤销)。
+    opt.screen = spec.get_bool("screen", true);
+    opt.screen_apply = spec.get_bool("screen_apply", false);
+    opt.screen_downweight_score = spec.get_f32("screen_downweight_score", 0.0);
+    opt.screen_exclude_score = spec.get_f32("screen_exclude_score", 0.0);
+    let parse_idx = |k: &str| -> Vec<i32> {
+        spec.get(k).map(|v| v.split(',').filter_map(|t| t.trim().parse::<i32>().ok()).filter(|i| *i >= 0).collect()).unwrap_or_default()
+    };
+    opt.screen_protect = parse_idx("screen_protect");
+    opt.screen_exclude = parse_idx("screen_exclude");
+    opt.screen_undo = parse_idx("screen_undo");
     // R57: 默认开启逐帧天空背景归一化 (norm_bg=0 可关闭)，消除大漂移晚拍帧边缘竖直拼缝。
     opt.normalize_bg = spec.get_bool("norm_bg", true);
     opt.exposure_match = spec.get_bool("exposure_match", false);
@@ -1507,9 +1796,11 @@ fn lin_options(spec: &Spec) -> LinOptions {
     // partial_rect/hdr; env SF_PARTIAL_MODE/SF_PARTIAL_RECT/SF_HDR 覆盖
     // (主机 A/B 口径, 与 SF_CHROMA_* 同例)。
     opt.partial_mode = spec.get_i32("partial_mode", 0).clamp(0, 2);
-    if let Ok(v) = std::env::var("SF_PARTIAL_MODE") {
-        if let Ok(m) = v.trim().parse::<i32>() {
-            opt.partial_mode = m.clamp(0, 2);
+    if spec.get("partial_mode").is_none() {
+        if let Ok(v) = std::env::var("SF_PARTIAL_MODE") {
+            if let Ok(m) = v.trim().parse::<i32>() {
+                opt.partial_mode = m.clamp(0, 2);
+            }
         }
     }
     if let Some(path) = spec.get("partial_mask_file") {
@@ -1528,8 +1819,10 @@ fn lin_options(spec: &Spec) -> LinOptions {
         }
     }
     opt.hdr_bracket = spec.get_bool("hdr", false);
-    if let Ok(v) = std::env::var("SF_HDR") {
-        opt.hdr_bracket = v == "1";
+    if spec.get("hdr").is_none() {
+        if let Ok(v) = std::env::var("SF_HDR") {
+            opt.hdr_bracket = v == "1";
+        }
     }
     // 逐帧 EXIF 有效曝光 EV 注入 (逗号分隔, 空段=未知): 壳层已读
     // EXIF 时经此传入; 缺省时 job_stack 对 raw/dng/fits 文件头自动读。
@@ -3632,6 +3925,13 @@ fn finish_linear(
     result.set_i64("detect_rejected_shape", r.detect_rejected_shape as i64);
     result.set_i64("detect_rejected_sat", r.detect_rejected_sat as i64);
     result.set_i64("detect_split_added", r.detect_split_added as i64);
+    // 筛片 diag 恒写 (screen=0 时 na, 不靠缺键猜)
+    result.set("frame_score", if r.frame_score.is_empty() { "na" } else { &r.frame_score });
+    result.set("frame_action", if r.frame_action.is_empty() { "na" } else { &r.frame_action });
+    result.set("exclude_reason", if r.exclude_reason.is_empty() { "na" } else { &r.exclude_reason });
+    result.set("score_baseline", if r.score_baseline.is_empty() { "na" } else { &r.score_baseline });
+    result.set("screen_counts", if r.screen_counts.is_empty() { "na" } else { &r.screen_counts });
+    result.set("screen_undo", &r.screen_undo_diag);
     result.set_i64("hdr_requested", if r.hdr_requested { 1 } else { 0 });
     result.set_i64("hdr_effective", if r.hdr_effective { 1 } else { 0 });
     result.set("hdr_groups_b64", &b64_encode(r.hdr_groups.as_bytes()));

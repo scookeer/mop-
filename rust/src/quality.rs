@@ -24,6 +24,13 @@ pub struct FrameQuality {
     /// 未饱和亮星的孔径光度中位数 (原始线性代理域, 未做背景归一化/伽马), 用于混合曝光匹配。
     pub star_flux: f32,
     pub cells: Vec<[f32; 3]>,
+    /// 筛片: 背景中位数 (格亮度中位, 线性域) / 背景空间展宽
+    /// (格亮度 p90-p10)/中位 (梯度/云遮) / 星点拉长比中位
+    /// (二阶矩长短轴比, 拖线) / 饱和像素占比。0 = 不可测。
+    pub bg_median: f32,
+    pub bg_spread: f32,
+    pub elong: f32,
+    pub sat_frac: f32,
 }
 
 fn median_f32(v: &mut [f32]) -> f32 {
@@ -238,6 +245,48 @@ fn aperture_flux(
     if flux.is_finite() && flux > 1e-10 { Some(flux as f32) } else { None }
 }
 
+/// 亮星二阶矩拉长比中位数 (长轴/短轴, 圆星≈1, 拖线>1.5)。
+/// 13×13 窗、环背景扣除后正部加权; 有效样本 <8 返回 0。
+fn measure_elong(gray: &[f32], pw: i32, ph: i32, stars: &[Star]) -> f32 {
+    const HALF: i32 = 6;
+    if pw < 20 || ph < 20 { return 0.0; }
+    let mut order: Vec<usize> = (0..stars.len()).collect();
+    order.sort_by(|&a, &b| stars[b].value.total_cmp(&stars[a].value));
+    let mut ratios: Vec<f32> = Vec::new();
+    for &si in order.iter() {
+        if ratios.len() >= 80 { break; }
+        let st = &stars[si];
+        if !st.x.is_finite() || !st.y.is_finite() || st.peak >= 250.0 { continue; }
+        let (ix, iy) = (st.x.round() as i32, st.y.round() as i32);
+        if ix < HALF + 2 || iy < HALF + 2 || ix >= pw - HALF - 2 || iy >= ph - HALF - 2 { continue; }
+        let mut ring: Vec<f32> = Vec::with_capacity(64);
+        for dy in -8i32..=8 { for dx in -8i32..=8 {
+            if dx.abs().max(dy.abs()) == 8 { ring.push(gray[((iy + dy) * pw + ix + dx) as usize]); }
+        }}
+        let bg = median_f32(&mut ring);
+        let (mut sw, mut sx, mut sy) = (0f64, 0f64, 0f64);
+        for dy in -HALF..=HALF { for dx in -HALF..=HALF {
+            let v = (gray[((iy + dy) * pw + ix + dx) as usize] - bg).max(0.0) as f64;
+            sw += v; sx += v * dx as f64; sy += v * dy as f64;
+        }}
+        if sw <= 1e-6 { continue; }
+        let (cx, cy) = (sx / sw, sy / sw);
+        let (mut mxx, mut myy, mut mxy) = (0f64, 0f64, 0f64);
+        for dy in -HALF..=HALF { for dx in -HALF..=HALF {
+            let v = (gray[((iy + dy) * pw + ix + dx) as usize] - bg).max(0.0) as f64;
+            let (rx, ry) = (dx as f64 - cx, dy as f64 - cy);
+            mxx += v * rx * rx; myy += v * ry * ry; mxy += v * rx * ry;
+        }}
+        mxx /= sw; myy /= sw; mxy /= sw;
+        let tr = mxx + myy;
+        let disc = ((mxx - myy) * (mxx - myy) / 4.0 + mxy * mxy).sqrt();
+        let (lmax, lmin) = (tr / 2.0 + disc, (tr / 2.0 - disc).max(1e-6));
+        let r = (lmax / lmin).sqrt() as f32;
+        if r.is_finite() && r >= 1.0 { ratios.push(r); }
+    }
+    if ratios.len() < 8 { 0.0 } else { median_f32(&mut ratios) }
+}
+
 /// 由显示代理、原始线性代理/星表/格背景组装一帧的质量度量。
 pub fn measure(
     gray: &[f32],
@@ -308,12 +357,32 @@ pub fn measure_masked(
     let star_flux = if fluxes.len() >= 8 && sat_frac <= 0.3 {
         median_f32(&mut fluxes)
     } else { 0.0 };
+    let (bg_median, bg_spread) = {
+        let mut lum: Vec<f32> = cells.iter()
+            .map(|c| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])
+            .filter(|v| v.is_finite() && *v >= 0.0).collect();
+        if lum.len() >= 8 {
+            lum.sort_by(|a, b| a.total_cmp(b));
+            let med = lum[lum.len() / 2];
+            let p10 = lum[lum.len() / 10];
+            let p90 = lum[lum.len() * 9 / 10];
+            (med, if med > 1e-9 { (p90 - p10) / med } else { 0.0 })
+        } else { (0.0, 0.0) }
+    };
+    let sat_frac_all = match linear_saturated {
+        Some(m) if !m.is_empty() => m.iter().filter(|&&v| v != 0).count() as f32 / m.len() as f32,
+        _ => 0.0,
+    };
     FrameQuality {
         stars: stars.len() as i32,
         fwhm: measure_fwhm_masked(gray, pw, ph, stars, valid),
         noise: sigma,
         star_flux,
         cells,
+        bg_median,
+        bg_spread,
+        elong: measure_elong(gray, pw, ph, stars),
+        sat_frac: sat_frac_all,
     }
 }
 
@@ -442,6 +511,10 @@ pub fn plan(
         fwhm: if x.fwhm.is_finite() && x.fwhm > 0.0 { x.fwhm } else { 0.0 },
         noise: if x.noise.is_finite() && x.noise >= 0.0 { x.noise } else { 0.0 },
         star_flux: if x.star_flux.is_finite() && x.star_flux > 0.0 { x.star_flux } else { 0.0 },
+        bg_median: if x.bg_median.is_finite() && x.bg_median > 0.0 { x.bg_median } else { 0.0 },
+        bg_spread: if x.bg_spread.is_finite() && x.bg_spread >= 0.0 { x.bg_spread } else { 0.0 },
+        elong: if x.elong.is_finite() && x.elong >= 1.0 { x.elong } else { 0.0 },
+        sat_frac: if x.sat_frac.is_finite() { x.sat_frac.clamp(0.0, 1.0) } else { 0.0 },
         cells: x.cells.iter().map(|c| [
             if c[0].is_finite() { c[0] } else { 0.0 },
             if c[1].is_finite() { c[1] } else { 0.0 },
@@ -684,12 +757,243 @@ pub fn plan(
     p
 }
 
+// ================= 筛片评分 (screen) =================
+// 逐帧相对评分: 基线取本组高分位 (星数/流量 p75, FWHM/噪声/拉长 p25,
+// 背景中位), 分项 0..1 分开记, 权重明示; 三档 keep/downweight/exclude,
+// 排除仅硬坏 (单项极端), 薄云只降权。默认只评分明示, 不自动删帧:
+// apply=false 时 action 仅为建议; 一键排除/撤销/流星帧免疫名单由调用方传入。
+// 参考帧 (0) 恒豁免; HDR 不用绝对/相对背景亮度判过曝; 地景口径背景
+// 展宽不判排除 (地面格污染), 星数门放宽。
+
+pub const SCREEN_WEIGHTS: [f32; 6] = [0.25, 0.20, 0.15, 0.15, 0.15, 0.10]; // stars,sharp,bg,noise,trail,cloud
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenAction { Keep, Downweight, Exclude }
+impl ScreenAction {
+    pub fn label(self) -> &'static str {
+        match self { Self::Keep => "keep", Self::Downweight => "downweight", Self::Exclude => "exclude" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExcludeReason { None, Cloud, Trail, Defocus, Overexposure, Noise, Gradient, StarLoss, Manual, Protected }
+impl ExcludeReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "none", Self::Cloud => "cloud", Self::Trail => "trail",
+            Self::Defocus => "defocus", Self::Overexposure => "overexposure",
+            Self::Noise => "noise", Self::Gradient => "gradient",
+            Self::StarLoss => "star_loss", Self::Manual => "manual",
+            Self::Protected => "protected",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FrameScore {
+    pub total: f32,
+    /// [stars, sharp, bg, noise, trail, cloud]
+    pub parts: [f32; 6],
+    pub action: ScreenAction,
+    pub reason: ExcludeReason,
+    /// 原因分不清 (多信号接近/冲突) 时明示近似, 不冒充确定原因;
+    /// diag 标签带 _approximate 后缀。
+    pub reason_approx: bool,
+    pub protected: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ScreenOptions {
+    pub enabled: bool,
+    /// 应用建议 (降权/排除进融合); 默认 false = 只明示不删帧。
+    pub apply: bool,
+    pub landscape: bool,
+    pub hdr: bool,
+    /// 降权线 / 排除参考线 (总分); 硬坏单项门独立于总分。
+    pub downweight_score: f32,
+    pub exclude_score: f32,
+    pub protect: Vec<i32>,
+    pub manual_exclude: Vec<i32>,
+    pub undo: Vec<i32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ScreenPlan {
+    pub scores: Vec<FrameScore>,
+    pub baseline: String,
+    pub counts: (usize, usize, usize), // keep, downweight, exclude
+    pub undo_applied: Vec<i32>,
+    pub note: String,
+}
+
+fn percentile(v: &[f32], q: f32) -> f32 {
+    let mut x: Vec<f32> = v.iter().copied().filter(|a| a.is_finite() && *a > 0.0).collect();
+    if x.is_empty() { return 0.0; }
+    x.sort_by(|a, b| a.total_cmp(b));
+    let i = ((x.len() - 1) as f32 * q).round() as usize;
+    x[i.min(x.len() - 1)]
+}
+
+pub fn screen(q: &[FrameQuality], o: &ScreenOptions) -> ScreenPlan {
+    let n = q.len();
+    let mut plan = ScreenPlan::default();
+    if n == 0 || !o.enabled { return plan; }
+    let down_line = if o.downweight_score > 0.0 { o.downweight_score } else { 0.85 };
+    let excl_line = if o.exclude_score > 0.0 { o.exclude_score } else { 0.45 };
+    let b_stars = percentile(&q.iter().map(|x| x.stars as f32).collect::<Vec<_>>(), 0.75).max(1.0);
+    let b_fwhm = percentile(&q.iter().map(|x| x.fwhm).collect::<Vec<_>>(), 0.25);
+    let b_noise = percentile(&q.iter().map(|x| x.noise).collect::<Vec<_>>(), 0.25);
+    let b_bg = percentile(&q.iter().map(|x| x.bg_median).collect::<Vec<_>>(), 0.5);
+    let b_flux = {
+        // 好帧子集流量中位: 过曝/噪声帧流量虚高污染全组分位。
+        let good: Vec<f32> = q.iter().filter(|x| {
+            x.star_flux > 0.0 && x.stars as f32 >= 0.8 * b_stars
+                && (b_bg <= 0.0 || x.bg_median <= 0.0 || (0.67..=1.5).contains(&(x.bg_median / b_bg)))
+                && (b_noise <= 0.0 || x.noise <= 3.0 * b_noise)
+                && (x.elong < 1.0 || x.elong <= 1.5)
+        }).map(|x| x.star_flux).collect();
+        if good.len() >= 2 { percentile(&good, 0.5) }
+        else { percentile(&q.iter().map(|x| x.star_flux).collect::<Vec<_>>(), 0.5) }
+    };
+    let b_elong = percentile(&q.iter().map(|x| x.elong).collect::<Vec<_>>(), 0.25);
+    // 背景展宽组内基线 (暗角常态全组一致): 梯度判相对超出量,
+    // 不用绝对值误伤真实暗角 (镇安类好帧)。
+    let b_spread = percentile(&q.iter().map(|x| x.bg_spread).collect::<Vec<_>>(), 0.25);
+    plan.baseline = format!(
+        "stars_p75={:.0},fwhm_p25={:.2},noise_p25={:.4},bg_med={:.5},flux_med={:.3},elong_p25={:.2},weights=0.25/0.20/0.15/0.15/0.15/0.10,downweight<{:.2},exclude<{:.2}",
+        b_stars, b_fwhm, b_noise, b_bg, b_flux, b_elong, down_line, excl_line);
+    let star_hard = if o.landscape { 0.25 } else { 0.35 };
+    for i in 0..n {
+        let x = &q[i];
+        let sr = x.stars as f32 / b_stars;
+        let s_stars = sr.clamp(0.0, 1.0);
+        let fr = if b_fwhm > 0.0 && x.fwhm > 0.0 { x.fwhm / b_fwhm } else { 1.0 };
+        let s_sharp = if x.fwhm > 0.0 { (1.0 / fr).clamp(0.0, 1.0) } else { 0.5 };
+        let bg_ratio = if b_bg > 0.0 && x.bg_median > 0.0 { x.bg_median / b_bg } else { 1.0 };
+        // 过曝看背景/中位数相对抬升; HDR 包围不用亮度判 (曝光差是设计)。
+        let s_bg = if o.hdr { 1.0 }
+            else if bg_ratio <= 1.5 { 1.0 }
+            else { (1.5 / bg_ratio).clamp(0.0, 1.0) };
+        let nr = if b_noise > 0.0 && x.noise > 0.0 { x.noise / b_noise } else { 1.0 };
+        let s_noise = (1.0 / nr.max(1.0)).clamp(0.0, 1.0);
+        let elong = if x.elong >= 1.0 { x.elong } else { 1.0 };
+        let s_trail = ((2.4 - elong) / 1.4).clamp(0.0, 1.0);
+        let flux_r = if b_flux > 0.0 && x.star_flux > 0.0 { x.star_flux / b_flux } else { 1.0 };
+        // 云遮: 星流量下降 + 背景空间展宽; 地景展宽含地面, 只用流量。
+        let spread_pen = if o.landscape { 0.0 } else { (x.bg_spread - 0.25).max(0.0) };
+        let s_cloud = (flux_r.clamp(0.0, 1.0) - spread_pen * 0.5).clamp(0.0, 1.0);
+        let parts = [s_stars, s_sharp, s_bg, s_noise, s_trail, s_cloud];
+        let total: f32 = parts.iter().zip(SCREEN_WEIGHTS.iter()).map(|(a, w)| a * w).sum();
+        // 原因签名: 云遮 = 流量下降 (+展宽/星数下降); 梯度 =
+        // 展宽相对组内基线超出且流量正常。签名优先于固定优先级链,
+        // 防 cloud 被伴随的 noise/gradient 信号抢标。
+        let spread_excess = if o.landscape { 0.0 } else { (x.bg_spread - b_spread).max(0.0) };
+        let cloud_sig = flux_r < 0.85 && (spread_pen > 0.05 || sr < 0.9);
+        let gradient_sig = !o.landscape && spread_excess > 0.15 && x.bg_spread > 0.3 && flux_r >= 0.85;
+        // 硬坏单项门 (排除仅限于此; 总分低但无硬坏只降权):
+        // 收集全部命中, 多命中分不清时标 approximate。
+        let mut hard_hits: Vec<ExcludeReason> = Vec::new();
+        if sr < star_hard { hard_hits.push(ExcludeReason::StarLoss); }
+        if fr > 1.9 { hard_hits.push(ExcludeReason::Defocus); }
+        if elong > 2.2 { hard_hits.push(ExcludeReason::Trail); }
+        if nr > 12.0 { hard_hits.push(ExcludeReason::Noise); }
+        if !o.hdr && bg_ratio > 3.0 { hard_hits.push(ExcludeReason::Overexposure); }
+        if !o.landscape && x.bg_spread > 0.6 && flux_r >= 0.85 { hard_hits.push(ExcludeReason::Gradient); }
+        if flux_r < 0.4 && sr < 0.75 { hard_hits.push(ExcludeReason::Cloud); }
+        let mut hard_approx = hard_hits.len() > 1;
+        let mut hard: Option<ExcludeReason> = if hard_hits.contains(&ExcludeReason::Cloud) {
+            Some(ExcludeReason::Cloud)
+        } else { hard_hits.first().copied() };
+        // 薄云防线: 仅云遮信号 (流量/展宽) 而星数未崩、其余项正常 -> 只降权。
+        let cloud_only = hard == Some(ExcludeReason::Gradient)
+            && sr >= 0.75 && fr <= 1.6 && elong <= 1.8 && nr <= 3.0 && x.bg_spread <= 1.2 && (bg_ratio < 0.8 || flux_r < 0.85);
+        if cloud_only { hard = None; hard_approx = false; }
+        let protected = i == 0 || o.protect.contains(&(i as i32));
+        // gradient_light 与薄云同口径: 只降权不排除 (相对基线
+        // 展宽超出即触发, 不等绝对 spread_pen>0.35)。
+        let gradient_light = gradient_sig && x.bg_spread <= 0.6;
+        let (mut action, mut reason, mut reason_approx) = if protected {
+            (ScreenAction::Keep, ExcludeReason::Protected, false)
+        } else if o.manual_exclude.contains(&(i as i32)) {
+            (ScreenAction::Exclude, ExcludeReason::Manual, false)
+        } else if let Some(r) = hard {
+            (ScreenAction::Exclude, r, hard_approx)
+        } else if total < down_line || s_cloud < 0.65 || spread_pen > 0.35 || s_bg < 0.8 || gradient_light {
+            // 按分项加权缺额如实归因; 云/梯度签名优先;
+            // 前两名接近或签名与噪声冲突 -> approximate。
+            let deficits = [
+                (ExcludeReason::StarLoss, SCREEN_WEIGHTS[0] * (1.0 - s_stars)),
+                (ExcludeReason::Defocus, SCREEN_WEIGHTS[1] * (1.0 - s_sharp)),
+                (ExcludeReason::Overexposure, SCREEN_WEIGHTS[2] * (1.0 - s_bg)),
+                (ExcludeReason::Noise, SCREEN_WEIGHTS[3] * (1.0 - s_noise)),
+                (ExcludeReason::Trail, SCREEN_WEIGHTS[4] * (1.0 - s_trail)),
+                (ExcludeReason::Cloud, SCREEN_WEIGHTS[5] * (1.0 - s_cloud)),
+            ];
+            let mut sorted = deficits;
+            sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let (r, approx) = if cloud_sig {
+                (ExcludeReason::Cloud, s_noise < 0.5 || s_bg < 0.8)
+            } else if gradient_sig {
+                (ExcludeReason::Gradient, s_noise < 0.5)
+            } else if sorted[0].1 <= 0.0 {
+                (ExcludeReason::None, false)
+            } else {
+                (sorted[0].0, sorted[1].1 >= 0.75 * sorted[0].1)
+            };
+            (ScreenAction::Downweight, r, approx)
+        } else {
+            (ScreenAction::Keep, ExcludeReason::None, false)
+        };
+        let _ = excl_line; // 总分排除线仅作参考明示, 硬坏门决定排除 (保守)
+        if o.undo.contains(&(i as i32)) && action != ScreenAction::Keep {
+            action = ScreenAction::Keep;
+            reason = ExcludeReason::None;
+            reason_approx = false;
+            plan.undo_applied.push(i as i32);
+        }
+        match action {
+            ScreenAction::Keep => plan.counts.0 += 1,
+            ScreenAction::Downweight => plan.counts.1 += 1,
+            ScreenAction::Exclude => plan.counts.2 += 1,
+        }
+        plan.scores.push(FrameScore { total, parts, action, reason, reason_approx, protected });
+    }
+    plan.note = format!(
+        "筛片评分: 保留 {} / 降权 {} / 建议排除 {} (权重 星数.25 锐度.20 背景.15 噪声.15 拖线.15 云遮.10; {})\n",
+        plan.counts.0, plan.counts.1, plan.counts.2,
+        if o.apply { "已应用: 降权×0.5, 排除帧不进融合, 可撤销" } else { "默认不自动删帧, 仅明示, 一键排除后下趟生效" });
+    plan
+}
+
+impl ScreenPlan {
+    pub fn diag_frame_score(&self) -> String {
+        self.scores.iter().enumerate().map(|(i, s)| format!(
+            "{}:{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
+            i, s.total, s.parts[0], s.parts[1], s.parts[2], s.parts[3], s.parts[4], s.parts[5]
+        )).collect::<Vec<_>>().join(";")
+    }
+    pub fn diag_frame_action(&self) -> String {
+        self.scores.iter().enumerate()
+            .map(|(i, s)| format!("{}:{}", i, s.action.label()))
+            .collect::<Vec<_>>().join(";")
+    }
+    pub fn diag_exclude_reason(&self) -> String {
+        self.scores.iter().enumerate()
+            .map(|(i, s)| format!("{}:{}{}", i, s.reason.label(),
+                if s.reason_approx { "_approximate" } else { "" }))
+            .collect::<Vec<_>>().join(";")
+    }
+    pub fn diag_counts(&self) -> String {
+        format!("keep={},downweight={},exclude={}", self.counts.0, self.counts.1, self.counts.2)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn fq(stars: i32, fwhm: f32, bg: f32) -> FrameQuality {
-        FrameQuality { stars, fwhm, noise: 1.0, star_flux: 0.0, cells: vec![[bg, bg, bg]; (QG_X * QG_Y) as usize] }
+        FrameQuality { stars, fwhm, noise: 1.0, star_flux: 0.0, cells: vec![[bg, bg, bg]; (QG_X * QG_Y) as usize], bg_median: bg, bg_spread: 0.0, elong: 1.0, sat_frac: 0.0 }
     }
 
     #[test]
@@ -989,4 +1293,79 @@ mod tests {
         assert!(p.off.iter().flatten().all(|x| x.is_finite()));
     }
 
+
+    fn sq(stars: i32, fwhm: f32, noise: f32, bg: f32, flux: f32, elong: f32, spread: f32) -> FrameQuality {
+        FrameQuality { stars, fwhm, noise, star_flux: flux, cells: vec![[bg, bg, bg]; (QG_X * QG_Y) as usize],
+            bg_median: bg, bg_spread: spread, elong, sat_frac: 0.0 }
+    }
+    fn screen_opts() -> ScreenOptions {
+        ScreenOptions { enabled: true, apply: false, landscape: false, hdr: false,
+            downweight_score: 0.0, exclude_score: 0.0, protect: vec![], manual_exclude: vec![], undo: vec![] }
+    }
+    #[test]
+    fn screen_hard_bad_excluded_good_kept_thin_cloud_downweighted() {
+        let mut q: Vec<FrameQuality> = (0..8).map(|_| sq(200, 3.0, 1.0, 0.02, 100.0, 1.05, 0.02)).collect();
+        q.push(sq(200, 3.0, 1.0, 0.02, 70.0, 1.05, 0.8)); // 薄云
+        q.push(sq(60, 3.0, 1.0, 0.02, 55.0, 1.05, 0.8));   // 重云星崩
+        q.push(sq(200, 3.0, 1.0, 0.02, 100.0, 4.3, 0.02)); // 重拖线
+        q.push(sq(200, 9.0, 1.0, 0.02, 100.0, 1.05, 0.02)); // 重失焦
+        q.push(sq(200, 3.0, 1.0, 0.11, 100.0, 1.05, 0.02)); // 过曝 bg 5.5x
+        q.push(sq(200, 3.0, 20.0, 0.02, 100.0, 1.05, 0.02)); // 高噪声
+        q.push(sq(200, 3.0, 1.0, 0.02, 100.0, 1.05, 1.7));  // 重梯度
+        let p = screen(&q, &screen_opts());
+        for i in 0..8 { assert_eq!(p.scores[i].action, ScreenAction::Keep, "good {i}"); }
+        assert_eq!(p.scores[8].action, ScreenAction::Downweight, "thin cloud");
+        for i in 9..15 { assert_eq!(p.scores[i].action, ScreenAction::Exclude, "hard {i} {:?}", p.scores[i].reason); }
+        assert!(p.diag_frame_score().starts_with("0:"));
+        assert!(p.diag_counts().contains("exclude=6"));
+    }
+    #[test]
+    fn screen_protects_reference_meteor_hdr_landscape_and_undo() {
+        let mut q: Vec<FrameQuality> = (0..6).map(|_| sq(200, 3.0, 1.0, 0.02, 100.0, 1.05, 0.02)).collect();
+        q[0] = sq(10, 9.0, 20.0, 0.2, 10.0, 5.0, 2.0); // 参考帧再差也豁免
+        q.push(sq(10, 9.0, 20.0, 0.2, 10.0, 5.0, 2.0)); // 流星帧免疫
+        q.push(sq(200, 3.0, 1.0, 0.16, 100.0, 1.05, 0.02)); // HDR 长曝背景高
+        let mut o = screen_opts(); o.protect = vec![6]; o.hdr = true;
+        let p = screen(&q, &o);
+        assert_eq!(p.scores[0].action, ScreenAction::Keep);
+        assert_eq!(p.scores[6].action, ScreenAction::Keep);
+        assert_ne!(p.scores[7].action, ScreenAction::Exclude, "HDR 不用亮度排除");
+        // 地景: 背景展宽大不排除
+        let mut q2: Vec<FrameQuality> = (0..6).map(|_| sq(200, 3.0, 1.0, 0.02, 100.0, 1.05, 0.02)).collect();
+        q2.push(sq(180, 3.1, 1.0, 0.05, 95.0, 1.05, 1.8));
+        let mut o2 = screen_opts(); o2.landscape = true;
+        assert_ne!(screen(&q2, &o2).scores[6].action, ScreenAction::Exclude);
+        // 撤销 + 手动排除
+        let mut o3 = screen_opts(); o3.manual_exclude = vec![3]; o3.undo = vec![3];
+        let p3 = screen(&q2, &o3);
+        assert_eq!(p3.scores[3].action, ScreenAction::Keep);
+        assert_eq!(p3.undo_applied, vec![3]);
+    }
+
+    #[test]
+    fn screen_reason_signature_approx_and_gradient_light() {
+        let mut q: Vec<FrameQuality> = (0..8).map(|_| sq(200, 3.0, 1.0, 0.02, 100.0, 1.05, 0.02)).collect();
+        q.push(sq(170, 3.0, 2.5, 0.02, 70.0, 1.05, 0.8));  // cloud 伴随噪声信号
+        q.push(sq(200, 3.0, 1.0, 0.02, 100.0, 1.05, 0.45)); // gradient_light
+        q.push(sq(200, 3.0, 1.0, 0.02, 72.0, 1.05, 0.7));   // 薄云
+        let p = screen(&q, &screen_opts());
+        for i in 0..8 { assert_eq!(p.scores[i].action, ScreenAction::Keep, "clean {i}"); }
+        assert_eq!(p.scores[8].reason, ExcludeReason::Cloud, "cloud 不得标 noise/gradient");
+        assert!(p.scores[8].reason_approx, "cloud+noise 分不清明示 approximate");
+        assert_eq!(p.scores[9].action, ScreenAction::Downweight, "gradient_light 降权");
+        assert_eq!(p.scores[9].reason, ExcludeReason::Gradient);
+        assert_eq!(p.scores[10].action, ScreenAction::Downweight, "薄云降权同口径");
+        assert_eq!(p.scores[10].reason, ExcludeReason::Cloud);
+        eprintln!("DIAG screen {}", p.diag_exclude_reason());
+        eprintln!("DIAG screen_action {}", p.diag_frame_action());
+        eprintln!("DIAG screen_counts {}", p.diag_counts());
+    }
+    #[test]
+    fn screen_uniform_good_20_all_keep() {
+        // 镇安类: 20 帧均匀好帧 (含一致暗角展宽) keep 20 误排 0
+        let q: Vec<FrameQuality> = (0..20).map(|i| sq(195 + (i % 5), 3.0, 1.0, 0.02, 100.0, 1.05, 0.45)).collect();
+        let p = screen(&q, &screen_opts());
+        assert_eq!(p.counts, (20, 0, 0));
+        eprintln!("DIAG zhenan_like counts={} reasons={}", p.diag_counts(), p.diag_exclude_reason());
+    }
 }

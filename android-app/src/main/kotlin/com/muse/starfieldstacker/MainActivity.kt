@@ -198,9 +198,15 @@ class MainActivity : ComponentActivity() {
     private var editingTrails = false
     private var videoBusy = false
     private var videoStatus = ""
+    private var maskWeightConfirmed = false
     @Volatile private var videoCancelled = false
     private var lastResult: NativeEngine.Result? = null   // 产物文件 (argb/lin16/float) 在缓存目录, 保存时按格式导出
     private var lastSummary = ""
+    // 筛片一键排除/撤销名单 (引擎帧序 idx): 结果页选定, 下趟及后续重跑
+    // 随 Options 下发, 改选照片时清 (帧序已变, 旧名单失效)。
+    private var screenExcludeSelection: List<Int> = emptyList()
+    private var screenUndoSelection: List<Int> = emptyList()
+    private var screenNotice = ""
     // v3.1.6 线三: 自检段与本趟 run_id (打包分享用)
     private var lastSelfCheckSection = ""
     private var lastRunId = ""
@@ -261,9 +267,10 @@ class MainActivity : ComponentActivity() {
         // 冷启动清理上次被杀/崩溃遗留的大体积临时文件（无任务在跑时才做）
         if (savedInstanceState == null && !stackVm.isBusy && !StackService.isRunning()) {
             val cd = cacheDir
+            val fd = filesDir
             Thread {
-                val freed = FrameIo.purgeStaleWork(cd)
-                if (freed > 0) CrashLog.mark("冷启动清理遗留临时文件：" + (freed shr 20) + " MB")
+                val report = StorageGovernance.purge(cd, fd)
+                CrashLog.mark("冷启动占用治理 freed=" + report.freedBytes + "B " + report.summary())
             }.start()
         }
 
@@ -378,6 +385,8 @@ class MainActivity : ComponentActivity() {
                 onStartOrCancel = { onStackButtonClick(); refreshComposeUi() },
                 onSave = { saveResult() },
                 onTrails = { showTrailDialog() },
+                onScreenExcludeBad = { idxList -> applyScreenExclude(idxList) },
+                onScreenUndoExclude = { undoScreenExclude() },
                 onPickFolder = { pickFolder() },
                 onFormatFilter = { f ->
                     formatFilter = f.coerceIn(0, 5)
@@ -392,6 +401,14 @@ class MainActivity : ComponentActivity() {
                 onStarTrailVideo = { generateTrailVideo(meteor = false) },
                 onShare = { shareRun() },
                 onRecommended = { applyRecommended(); refreshComposeUi() },
+                onResetDefaults = {
+                    if (!paramsLocked()) {
+                        parameterState = EffectiveChecklist.resetDefaults(parameterState)
+                        persistParameters()
+                        Toast.makeText(this, "已恢复默认参数", Toast.LENGTH_SHORT).show()
+                    }
+                    refreshComposeUi()
+                },
                 onSavePano = { png -> savePano(png) },
                 onSaveTimelapse = { saveTimelapse() },
                 onShareTimelapse = { shareTimelapse() },
@@ -685,6 +702,8 @@ class MainActivity : ComponentActivity() {
                     "tone" to tone,
                     "trail_fade" to int("trailFade").coerceIn(0, 3),
                     "trail_gap_fill" to int("trailGapFill").coerceIn(0, 3),
+                    // 旧快照无键 = 流星加强当时不存在, 恢复保持关
+                    "meteor_enhance" to int("meteorEnhance").coerceIn(0, 2),
                     "chroma_nr" to if (int("chromaNr") > 0) 1 else 0,
                     "gradient_level" to int("gradientLevel", 1).coerceIn(0, 2),
                     "denoise_level" to int("denoiseLevel", 0).coerceIn(0, 2),
@@ -855,6 +874,17 @@ class MainActivity : ComponentActivity() {
                     files.add(main)
                     names.add(main.name)
                 }
+                // 打包格式对账 (Kotlin导出层): 选啥得啥三件套落diag+状态行
+                val packEntry = EffectiveChecklist.packEntry(
+                    resultFormat,
+                    if (main.exists() && main.length() > 0) main.extension else "",
+                    res.lin16R != null)
+                DiagDump.appendNote(
+                    "pack_format_requested=${packEntry.requested} " +
+                        "pack_format_effective=${packEntry.effective} " +
+                        "pack_format_reason=${packEntry.reason}")
+                CrashLog.mark("打包对账 requested=${packEntry.requested} " +
+                    "effective=${packEntry.effective} reason=${packEntry.reason}")
                 val argb = res.argbFile
                 if (fmt != FMT_JPG && argb != null && File(argb).exists()) {
                     val view = File(shareDir, "starfield_${runId}_view.jpg")
@@ -1093,10 +1123,17 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 CrashLog.mark("$label 生成完成 " + outcome.diag)
+                DiagDump.appendNote(
+                    EffectiveChecklist.diagLines(listOf(
+                        EffectiveChecklist.videoEntry(meteor, true, "", outcome.diag))))
                 val bytes = exporter.saveVideoFile(name, outcome.file)
                 msg = "$label 已保存到相册 Movies/StarField/$name（${bytes / 1024} KB）"
             } catch (t: Throwable) {
                 CrashLog.mark("$label 生成失败：$t")
+                DiagDump.appendNote(
+                    EffectiveChecklist.diagLines(listOf(
+                        EffectiveChecklist.videoEntry(
+                            meteor, false, "export_failed", t.message ?: t.toString()))))
                 msg = "$label 生成失败：" + (t.message ?: t.toString())
             }
             try {
@@ -1298,6 +1335,10 @@ class MainActivity : ComponentActivity() {
                 else -> currentStatusText
             },
             resultSummary = lastSummary,
+            checklist = lastResult?.checklist ?: emptyList(),
+            dangerItems = EffectiveChecklist.dangerItems(
+                parameterState, calibDark.size, calibBias.size, calibFlat.size,
+                maskPaint.weight, maskPaint.file != null),
             historyCards = historyCards(),
             stageVisited = if (!stackStartPending && ::stackVm.isInitialized)
                 stackVm.visitedStages else emptySet(),
@@ -1319,6 +1360,15 @@ class MainActivity : ComponentActivity() {
             } else "",
             hasDiag = DiagDump.lastDiagText()?.isNotEmpty() == true ||
                 DiagDump.diagCacheFile()?.exists() == true,
+            // 筛片投影: 只认本趟结果 (canSaveResult), 旧结果失效后不展示旧标记
+            screenFrames = if (canSaveResult) lastResult?.screenFrames ?: emptyList()
+                else emptyList(),
+            screenCountsText = if (canSaveResult) lastResult?.screenCountsRaw ?: "" else "",
+            scoreBaselineText = if (canSaveResult) lastResult?.scoreBaselineRaw ?: "" else "",
+            screenExcludeList = screenExcludeSelection,
+            screenUndoList = screenUndoSelection,
+            screenProtectList = screenProtectIdx(),
+            screenNotice = screenNotice,
             shareStatus = currentShareStatus,
             resultBitmap = resultBitmap,
             canSave = canSaveResult && !editingTrails,
@@ -1915,6 +1965,10 @@ class MainActivity : ComponentActivity() {
         resultBeforeNote = ""
         resultBeforeRunId = ""
         lastSummary = ""
+        // 选图已变: 筛片名单的引擎帧序失效, 一并清掉防误排新组帧
+        screenExcludeSelection = emptyList()
+        screenUndoSelection = emptyList()
+        screenNotice = ""
         currentStatusText = ""
         currentShareStatus = ""
         val mbPrev = maskBaseBitmap
@@ -2347,6 +2401,43 @@ class MainActivity : ComponentActivity() {
 
     // ---------- 堆栈 ----------
 
+    /**
+     * 筛片流星帧免疫名单: reason=protected 的帧 + 本趟保留的非飞行器
+     * 轨迹所在帧 (Trail.frame 为引擎帧序, 与 frame_score idx 同口径)。
+     */
+    private fun screenProtectIdx(): List<Int> {
+        val res = lastResult ?: return emptyList()
+        val trailFrames = res.trails.filter { !it.craft && it.frame >= 0 }.map { it.frame }
+        return ScreenLogic.protectedList(res.screenFrames, trailFrames)
+    }
+
+    /** 结果页一键排除: 只排入下一趟 (screen_exclude + screen_apply), 本趟成片不变。 */
+    private fun applyScreenExclude(idxList: List<Int>) {
+        if (paramsLocked()) return
+        val normalized = ScreenLogic.normalizedExcludeList(idxList, screenProtectIdx())
+        if (normalized.isEmpty()) {
+            screenNotice = "没有可一键排除的帧（参考帧/受保护帧不排除）。"
+            refreshComposeUi()
+            return
+        }
+        screenExcludeSelection = normalized
+        screenUndoSelection = emptyList()
+        screenNotice = "已排入一键排除 ${normalized.size} 张，下趟堆栈生效（本趟成片不变）。"
+        CrashLog.mark("筛片一键排除排入: ${normalized.joinToString(",")}")
+        refreshComposeUi()
+    }
+
+    /** 撤销一键排除: 清排除名单, 下趟以 screen_undo 下发恢复名单内帧。 */
+    private fun undoScreenExclude() {
+        if (paramsLocked()) return
+        if (screenExcludeSelection.isEmpty()) return
+        screenUndoSelection = ScreenLogic.undoList(screenExcludeSelection)
+        screenExcludeSelection = emptyList()
+        screenNotice = "已撤销一键排除 ${screenUndoSelection.size} 张，下趟恢复这些帧参与堆栈。"
+        CrashLog.mark("筛片撤销排入: ${screenUndoSelection.joinToString(",")}")
+        refreshComposeUi()
+    }
+
     /** V6.1: 把 ViewModel 中的成功产物绑到当前页面（正常完成与旋转恢复共用）。 */
     private fun bindResultUi() {
         val rd = stackVm.resultData ?: return
@@ -2640,6 +2731,22 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "请至少选择 2 张照片", Toast.LENGTH_SHORT).show()
             return
         }
+        // 静默防线: 手动蒙版权重<=1% 涂抹几乎不生效, 开跑拦截确认
+        if (EffectiveChecklist.maskWeightBlocksStart(maskPaint.weight, maskPaint.file != null) &&
+            !maskWeightConfirmed) {
+            AlertDialog.Builder(this)
+                .setTitle("手动蒙版权重过低")
+                .setMessage("手动涂抹权重为 ${"%.0f".format(maskPaint.weight * 100)}%，涂抹几乎不生效。" +
+                    "仍要按此权重开跑吗？")
+                .setPositiveButton("仍要开跑") { _, _ ->
+                    maskWeightConfirmed = true
+                    startStacking()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        maskWeightConfirmed = false
         // 窄带入口已移除: parameterState.mode 经 fromWorkflowId 归一化,
         // 旧快照 workflowId=5 在此已回退 LANDSCAPE, 不会按窄带 (job=sho) 跑。
         val opt = NativeEngine.Options()
@@ -2654,6 +2761,7 @@ class MainActivity : ComponentActivity() {
         opt.groundDenoise = effective.groundDenoise
         opt.removeGradient = parameterState.options["gradient"] ?: false
         opt.meteor = effective.meteor
+        opt.meteorEnhance = effective.meteorEnhance
         opt.purity = parameterState.options["purity"] ?: false
         // interpCubic 不再由界面状态下发 (幽灵参数已清): 保持 Options 默认
         // false, NativeEngine 不写 interp_cubic 键, 引擎按模式取默认
@@ -2673,6 +2781,7 @@ class MainActivity : ComponentActivity() {
         opt.rejectWinsor = effective.rejectWinsor
         // v71: CFA 默认开但只在选了校准帧时触发; 无帧自动跳过
         // (spec 仍恒写 calib_cfa=0, 不报错、不静默假装校准)。
+        opt.calibCfaRequested = effective.calibCfa
         opt.calibCfa = effective.calibCfa &&
             (calibDark.isNotEmpty() || calibBias.isNotEmpty() || calibFlat.isNotEmpty())
         opt.biasSubtract = effective.biasSubtract
@@ -2723,6 +2832,14 @@ class MainActivity : ComponentActivity() {
         opt.trailGrowth = opt.mode == NativeEngine.MODE_TRAILS
         opt.trailGapFill = effective.trailGapFill
         opt.clipChromaGuard = effective.clipChromaGuard
+        // 筛片: 恒评分标记 (screen=1); 只有用户在结果页点过一键排除
+        // 才应用降权/排除 (screen_apply=1), 否则不自动删。撤销名单与
+        // 流星帧免疫名单随趟下发, 名单为空时 NativeEngine 不写键。
+        opt.screen = true
+        opt.screenApply = screenExcludeSelection.isNotEmpty()
+        opt.screenExclude = screenExcludeSelection
+        opt.screenUndo = screenUndoSelection
+        opt.screenProtect = screenProtectIdx()
         opt.excludeCircles = ArrayList(excludeCircles)
         opt.excludeAspect = excludeAspect
         opt.enhanceMode = if ((parameterState.choices["tone"] ?: 0) == 0)

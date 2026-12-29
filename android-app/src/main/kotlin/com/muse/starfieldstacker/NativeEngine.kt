@@ -269,9 +269,10 @@ class NativeEngine {
             val sb = StringBuilder()
             sb.append("job=").append(o.jobKind).append('\n')
             if (o.jobKind == "comet") {
-                if (o.cometAuto) sb.append("comet_auto=1\n")
-                if (o.cometRadius > 0f) sb.append("comet_radius=").append(o.cometRadius).append('\n')
-                if (o.cometAdaptive) sb.append("comet_adaptive=1\n")
+                // 静默防线: comet 三键恒写 0/1 (半径恒写数值), 关不靠缺席
+                sb.append("comet_auto=").append(if (o.cometAuto) 1 else 0).append('\n')
+                sb.append("comet_radius=").append(o.cometRadius).append('\n')
+                sb.append("comet_adaptive=").append(if (o.cometAdaptive) 1 else 0).append('\n')
             }
             if (o.jobKind == "sho" && o.shoPalette.isNotEmpty()) {
                 sb.append("sho_palette=").append(o.shoPalette).append('\n')
@@ -287,12 +288,15 @@ class NativeEngine {
             sb.append("ground_denoise=").append(if (o.groundDenoise) 1 else 0).append('\n')
             sb.append("remove_gradient=").append(if (o.removeGradient) 1 else 0).append('\n')
             sb.append("meteor=").append(if (o.meteor) 1 else 0).append('\n')
+            // 流星加强恒写 0/1/2 钉死 (防连跑残留): 关=0 引擎跳过加强,
+            // 成片与未加强逐字节一致; diag 回 requested/effective/增益分布。
+            sb.append("meteor_enhance=").append(o.meteorEnhance.coerceIn(0, 2)).append('\n')
             sb.append("purity=").append(if (o.purity) 1 else 0).append('\n')
             sb.append("enhance=").append(o.enhanceMode).append('\n')
             sb.append("mw=").append(o.mwEnhance).append('\n')
             sb.append("sky_flatten=").append(if (o.skyFlatten) 1 else 0).append('\n')
             sb.append("export_float=").append(if (o.exportFloat) 1 else 0).append('\n')
-            if (o.exportFits32) sb.append("export_fits32=1\n")
+            sb.append("export_fits32=").append(if (o.exportFits32) 1 else 0).append('\n')
             // dark_subtract 恒写 0/1 (残留审计第1项): 与 tone_deepsky/
             // reject_winsor/calib_cfa/bias_subtract 同族, 关时写 0 钉死,
             // 防同进程上一趟 env/默认值残留串扰。
@@ -307,17 +311,23 @@ class NativeEngine {
             sb.append("reject_winsor=").append(if (o.rejectWinsor) 1 else 0).append('\n')
             // calib_cfa 恒写 0/1 (默认开有帧触发; 0=legacy/无帧跳过)
             sb.append("calib_cfa=").append(if (o.calibCfa) 1 else 0).append('\n')
+            // 界面意图恒写: calib_cfa 已被无帧门控, 对账 requested 用意图键
+            sb.append("calib_cfa_requested=").append(if (o.calibCfaRequested) 1 else 0).append('\n')
             // bias_subtract 恒写 0/1 (引擎默认开; 关时写 0 钉死,
             // 防同进程上一趟残留口径混淆)
             sb.append("bias_subtract=").append(if (o.biasSubtract) 1 else 0).append('\n')
-            if (o.drizzleScale > 1f) {
-                sb.append("drizzle_scale=").append(o.drizzleScale).append('\n')
-                sb.append("drizzle_pixfrac=").append(o.drizzlePixfrac.coerceIn(0.3f, 1f)).append('\n')
-            }
+            // drizzle 恒写 (关写 0): 引擎 spec 显式值压 env 残留
+            sb.append("drizzle_scale=").append(if (o.drizzleScale > 1f) o.drizzleScale else 0f).append('\n')
+            sb.append("drizzle_pixfrac=").append(o.drizzlePixfrac.coerceIn(0.3f, 1f)).append('\n')
             // SPCC 请求状态必须进 spec/diag: requested 与 effective
             // 分开记录, 未启用带原因码, 不再静默无痕。
+            // SPCC requested/effective 意图恒写 0/1, 关也明示
+            sb.append("spcc_requested=").append(if (o.spccRequested || o.spcc) 1 else 0).append('\n')
+            sb.append("spcc=").append(
+                if (o.spcc && o.spccCatalogFile.isNotEmpty() && File(o.spccCatalogFile).isFile &&
+                    o.spccHintRaDeg.isFinite() && o.spccHintDecDeg.isFinite()) 1 else 0
+            ).append('\n')
             if (o.spccRequested || o.spcc) {
-                sb.append("spcc_requested=1\n")
                 if (o.spcc && o.spccCatalogFile.isNotEmpty() && File(o.spccCatalogFile).isFile &&
                     o.spccHintRaDeg.isFinite() && o.spccHintDecDeg.isFinite()) {
                     sb.append("spcc=1\n")
@@ -346,14 +356,36 @@ class NativeEngine {
             if (o.threads > 0) sb.append("threads=").append(o.threads).append('\n')
             if (o.threadsDecode > 0) sb.append("threads_decode=").append(o.threadsDecode).append('\n')
             if (o.interpCubic) sb.append("interp_cubic=1\n")
-            if (o.chromaNr > 0) sb.append("chroma_nr=").append(o.chromaNr.coerceIn(0, 3)).append('\n')
-            if (o.qualityReject) sb.append("q_reject=1\n")
-            if (o.qualityWeight) sb.append("q_weight=1\n")
+            sb.append("chroma_nr=").append(o.chromaNr.coerceIn(0, 3)).append('\n')
+            // 静默防线: 只开时写的开关改恒写 0/1 (norm_bg 除外:
+            // 引擎默认恒开, 写 0 会改像素破锚; 关时保持缺席,
+            // 对账层明示 engine_default_always_on 不静默)
+            sb.append("q_reject=").append(if (o.qualityReject) 1 else 0).append('\n')
+            sb.append("q_weight=").append(if (o.qualityWeight) 1 else 0).append('\n')
+            // 筛片 screen/screen_apply 恒写 0/1 (防连跑残留): 默认只评分
+            // 标记 (screen=1) 不自动降权/排除 (screen_apply=0), 用户在
+            // 结果页点一键排除后下一趟才置 screen_apply=1 应用标记。
+            // 三个名单非空才写; 下发前规范化, 参考帧 0 与受保护帧
+            // 即使误填进排除名单也不下发 (ScreenLogic 防线)。
+            sb.append("screen=").append(if (o.screen) 1 else 0).append('\n')
+            sb.append("screen_apply=").append(if (o.screenApply) 1 else 0).append('\n')
+            val screenExcludeIdx = ScreenLogic.normalizedExcludeList(o.screenExclude, o.screenProtect)
+            if (screenExcludeIdx.isNotEmpty()) {
+                sb.append("screen_exclude=").append(screenExcludeIdx.joinToString(",")).append('\n')
+            }
+            val screenUndoIdx = ScreenLogic.normalizedIndexList(o.screenUndo)
+            if (screenUndoIdx.isNotEmpty()) {
+                sb.append("screen_undo=").append(screenUndoIdx.joinToString(",")).append('\n')
+            }
+            val screenProtectIdx = ScreenLogic.normalizedIndexList(o.screenProtect)
+            if (screenProtectIdx.isNotEmpty()) {
+                sb.append("screen_protect=").append(screenProtectIdx.joinToString(",")).append('\n')
+            }
             if (o.normalizeBg) sb.append("norm_bg=1\n")
-            if (o.exposureMatch) sb.append("exposure_match=1\n")
-            if (o.hdrBracket) sb.append("hdr=1\n")
+            sb.append("exposure_match=").append(if (o.exposureMatch) 1 else 0).append('\n')
+            sb.append("hdr=").append(if (o.hdrBracket) 1 else 0).append('\n')
+            sb.append("partial_mode=").append(o.partialMode.coerceIn(0, 2)).append('\n')
             if (o.partialMode > 0) {
-                sb.append("partial_mode=").append(o.partialMode.coerceIn(1, 2)).append('\n')
                 if (o.partialMaskFile.isNotEmpty() && File(o.partialMaskFile).isFile) {
                     sb.append("partial_mask_file=").append(o.partialMaskFile).append('\n')
                     sb.append("partial_mask_w=").append(o.partialMaskW).append('\n')
@@ -369,12 +401,12 @@ class NativeEngine {
             ).append('\n')
             sb.append("gradient_level=").append(o.gradientLevel.coerceIn(0, 2)).append('\n')
             sb.append("denoise_level=").append(o.denoiseLevel.coerceIn(0, 2)).append('\n')
-            if (o.fastMode) sb.append("fast=1\n")
-            if (o.trailFade > 0) sb.append("trail_fade=").append(o.trailFade).append('\n')
+            sb.append("fast=").append(if (o.fastMode) 1 else 0).append('\n')
+            sb.append("trail_fade=").append(o.trailFade.coerceIn(0, 3)).append('\n')
             // 星轨生长数据恒写 0/1 (防连跑残留): 星轨模式开, 其余关
             sb.append("trail_growth=").append(if (o.trailGrowth) 1 else 0).append('\n')
-            if (o.trailGapFill > 0) sb.append("trail_gap_fill=").append(o.trailGapFill.coerceIn(0, 3)).append('\n')
-            if (!o.clipChromaGuard) sb.append("clip_chroma_guard=0\n")
+            sb.append("trail_gap_fill=").append(o.trailGapFill.coerceIn(0, 3)).append('\n')
+            sb.append("clip_chroma_guard=").append(if (o.clipChromaGuard) 1 else 0).append('\n')
             for (c in o.excludeCircles) {
                 sb.append(String.format(java.util.Locale.US, "excl_disc=%.5f,%.5f,%.5f\n", c[0], c[1], c[2]))
             }
@@ -411,13 +443,33 @@ class NativeEngine {
                 DiagDump.writeStackDiag(specBody, frames, o.displayNames, lastResultText(), e.message ?: e.toString())
                 throw e
             }
-            DiagDump.writeStackDiag(specBody, frames, o.displayNames, lastResultText(), null)
+            // 静默防线对账: 单一 Kotlin 判定层组装清单, 同步进
+            // diag (三件套行 + effective_checklist_b64) 与 summary 首段
+            val specMap = LinkedHashMap<String, String>()
+            for (line in specBody.lineSequence()) {
+                val eq = line.indexOf('=')
+                if (eq > 0 && !line.startsWith("frame=") && !line.startsWith("calib_") ||
+                    eq > 0 && line.startsWith("calib_cfa")) {
+                    specMap[line.substring(0, eq)] = line.substring(eq + 1)
+                }
+            }
+            val checklist = EffectiveChecklist.build(specMap, kv)
+            val checklistDiag = "\n===== 生效对账 =====\n" +
+                EffectiveChecklist.diagLines(checklist) +
+                "effective_checklist_b64=" +
+                encodeB64(EffectiveChecklist.renderJson(checklist)) + "\n" +
+                EffectiveChecklist.renderText(checklist)
+            DiagDump.writeStackDiag(specBody, frames, o.displayNames,
+                (lastResultText() ?: "") + checklistDiag, null)
 
             val r = Result()
             r.jobStartMs = jobStartMs
             r.w = parseInt(kv["w"])
             r.h = parseInt(kv["h"])
-            r.summary = DiagDump.withVersionHeader(decodeB64(kv["summary_b64"]) ?: "", kv["engine_crate_version"])
+            r.checklist = checklist
+            r.summary = DiagDump.withVersionHeader(
+                EffectiveChecklist.renderText(checklist) + (decodeB64(kv["summary_b64"]) ?: ""),
+                kv["engine_crate_version"])
             r.checkpointIdentity = kv["checkpoint_identity"]
             r.checkpointIdentity?.let { CrashLog.mark("native 检查点身份已确认：$it") }
             r.selfcheckJson = decodeB64(kv["selfcheck_b64"])
@@ -442,6 +494,17 @@ class NativeEngine {
             r.growthFrames = parseInt(kv["growth_frames"])
             r.validFrames = parseInt(kv["valid"])
             r.skippedFrames = parseInt(kv["skipped"])
+            // 筛片 diag 原文透传 + 解析后逐帧结论 (旧引擎无键时为空,
+            // 结果页据此不展示筛片区块, 不假装有标记)。
+            r.frameScoreRaw = kv["frame_score"] ?: ""
+            r.frameActionRaw = kv["frame_action"] ?: ""
+            r.excludeReasonRaw = kv["exclude_reason"] ?: ""
+            r.scoreBaselineRaw = kv["score_baseline"] ?: ""
+            r.screenCountsRaw = kv["screen_counts"] ?: ""
+            r.screenUndoRaw = kv["screen_undo"] ?: ""
+            r.screenFrames = ScreenLogic.parse(
+                r.frameScoreRaw, r.frameActionRaw, r.excludeReasonRaw
+            )
             r.skippedReasons = decodeB64(kv["skipped_reasons_b64"]) ?: ""
             r.checkpointUnavailable = decodeB64(kv["checkpoint_unavailable_b64"]) ?: ""
             collectTemp(r, r.argbFile)
@@ -705,6 +768,8 @@ class NativeEngine {
         @JvmField var groundDenoise: Boolean = true // v68.33 默认开
         @JvmField var removeGradient: Boolean = true
         @JvmField var meteor: Boolean = true
+        /** 流星加强: 0关(默认)/1仅弱档/2全档, 只作用可信轨迹。 */
+        @JvmField var meteorEnhance: Int = 0
         @JvmField var purity: Boolean = true
         @JvmField var enhanceMode: Int = ENHANCE_NATURAL
         @JvmField var mwEnhance: Int = MW_STANDARD
@@ -720,6 +785,8 @@ class NativeEngine {
         @JvmField var rejectWinsor: Boolean = false
         /** CFA 拜耳域校准 (界面默认开, MainActivity 有帧才置 true)。 */
         @JvmField var calibCfa: Boolean = false
+        /** 界面 CFA 意图 (无帧门控前); 对账 requested 用, spec 恒写。 */
+        @JvmField var calibCfaRequested: Boolean = false
         /** 主偏置相减 (默认开; 关=偏置只扣平场/坏点不减亮场)。 */
         @JvmField var biasSubtract: Boolean = true
         /** 深空 drizzle 倍数 (0=关, 1.5/2.0) 与 pixfrac; 仅纯天空模式由 Policy 放行。 */
@@ -758,6 +825,16 @@ class NativeEngine {
         @JvmField var qualityWeight: Boolean = false
         /** 逐帧天空背景归一化（仅 RAW 线性管线）。 */
         @JvmField var normalizeBg: Boolean = false
+        /** 筛片评分开关 (spec screen, 默认开): 只评分标记, 不删帧。 */
+        @JvmField var screen: Boolean = true
+        /** 应用筛片降权/排除 (spec screen_apply, 默认关不自动删; 一键排除后下一趟开)。 */
+        @JvmField var screenApply: Boolean = false
+        /** 一键排除名单 (spec screen_exclude, 引擎帧序 idx; 参考帧 0/受保护帧不下发)。 */
+        @JvmField var screenExclude: List<Int> = emptyList()
+        /** 撤销排除名单 (spec screen_undo, 引擎帧序 idx)。 */
+        @JvmField var screenUndo: List<Int> = emptyList()
+        /** 流星帧免疫名单 (spec screen_protect, 引擎帧序 idx)。 */
+        @JvmField var screenProtect: List<Int> = emptyList()
         @JvmField var exposureMatch: Boolean = false
         /** HDR 包围曝光合成 (默认关): 增益归一 + 饱和感知权重。 */
         @JvmField var hdrBracket: Boolean = false
@@ -842,6 +919,8 @@ class NativeEngine {
         @JvmField var w: Int = 0
         @JvmField var h: Int = 0
         @JvmField var summary: String = ""
+        /** 静默防线对账清单 (判定层组装, UI 只渲染)。 */
+        @JvmField var checklist: List<EffectiveChecklist.Entry> = emptyList()
         @JvmField var checkpointIdentity: String? = null
         @JvmField var argbFile: String? = null
         @JvmField var lin16R: String? = null
@@ -861,6 +940,16 @@ class NativeEngine {
         @JvmField var skippedFrames: Int = 0
         /** 被跳过帧的人话原因, 每行一条; 无跳过时为空。 */
         @JvmField var skippedReasons: String = ""
+        /** 筛片 diag 原文 (frame_score/frame_action/exclude_reason/score_baseline/screen_counts/screen_undo); 旧引擎无键时为空串。 */
+        @JvmField var frameScoreRaw: String = ""
+        @JvmField var frameActionRaw: String = ""
+        @JvmField var excludeReasonRaw: String = ""
+        @JvmField var scoreBaselineRaw: String = ""
+        @JvmField var screenCountsRaw: String = ""
+        /** diag screen_undo 原文 (与 spec 同名键方向相反: 此为引擎回报名单)。 */
+        @JvmField var screenUndoRaw: String = ""
+        /** 解析后的逐帧筛片结论 (ScreenLogic.parse); 无筛片数据时为空表。 */
+        @JvmField var screenFrames: List<FrameScreenInfo> = emptyList()
         /** 断点续算因文件系统问题不可用时的原因 (任务本身照常完成); 正常为空。 */
         @JvmField var checkpointUnavailable: String = ""
         @JvmField var selfcheckJson: String? = null

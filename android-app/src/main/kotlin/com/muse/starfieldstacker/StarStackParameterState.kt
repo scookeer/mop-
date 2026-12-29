@@ -70,7 +70,7 @@ data class StarStackParameterState(
                 "normalize_bg" to false, "exposure_match" to false
             ),
             choices = choices + mapOf("chroma_nr" to 0, "tone" to 0, "milky_way" to 0, "trail_fade" to 0, "trail_gap_fill" to 0,
-                "gradient_level" to 1, "denoise_level" to 0)
+                "gradient_level" to 1, "denoise_level" to 0, "meteor_enhance" to 0)
         )
         // 标准 = 原“恢复推荐设置”, 逐项保持不变
         QuickPreset.STANDARD -> copy(
@@ -81,7 +81,7 @@ data class StarStackParameterState(
                 "normalize_bg" to true, "exposure_match" to false, "fast" to false
             ),
             choices = choices + mapOf("chroma_nr" to 0, "tone" to 0, "milky_way" to 0, "trail_fade" to 0, "trail_gap_fill" to 0,
-                "gradient_level" to 1, "denoise_level" to 0)
+                "gradient_level" to 1, "denoise_level" to 0, "meteor_enhance" to 0)
         )
         // 细节优先 = 标准 + 加强彩噪抑制
         QuickPreset.DETAIL -> withPreset(QuickPreset.STANDARD).let {
@@ -100,7 +100,7 @@ data class StarStackParameterState(
             // 去闪烁/星点对齐/地面冻结, 默认全开, 开/关成片可对比。
             "tl_deflicker", "tl_align", "tl_ground_freeze"
         )
-        val choiceKeys = setOf("milky_way", "format", "tone", "trail_fade", "trail_gap_fill", "chroma_nr", "gradient_level", "denoise_level", "partial_mode", "drizzle", "drizzle_pixfrac", "tl_fps", "tl_res", "tl_stride", "tiff_domain")
+        val choiceKeys = setOf("milky_way", "format", "tone", "trail_fade", "trail_gap_fill", "chroma_nr", "gradient_level", "denoise_level", "partial_mode", "drizzle", "drizzle_pixfrac", "tl_fps", "tl_res", "tl_stride", "tiff_domain", "meteor_enhance")
         /** 各分段参数的合法档位范围, 与界面选项数一致; 恢复时钳制, 防旧快照越界。 */
         val choiceRanges = mapOf(
             "milky_way" to 0..2, "format" to 0..4, "tone" to 0..2,
@@ -110,7 +110,9 @@ data class StarStackParameterState(
             // 延时分段: 帧率 12/24/30、分辨率 720p/1080p/原图封顶、抽帧 1/2/3/5
             "tl_fps" to 0..2, "tl_res" to 0..2, "tl_stride" to 0..3,
             // TIFF 口径: 0 自动/1 线性/2 已成像 sRGB
-            "tiff_domain" to 0..2
+            "tiff_domain" to 0..2,
+            // 流星加强: 0关(默认)/1仅弱档/2全档, 与引擎 meteor_enhance 同口径
+            "meteor_enhance" to 0..2
         )
         // v68.31: ground_denoise (地面时序合成) 默认开, 开关保留, 关回参考帧冻结
         val defaultOptions = mapOf(
@@ -149,7 +151,9 @@ data class StarStackParameterState(
             // v68.45 深空 drizzle (实验, 默认关): 0关/1=1.5x/2=2x; pixfrac 档 0.6/0.7/0.8/0.9/1.0 默认 0.7 (索引1, 子集最优)
             "drizzle" to 0, "drizzle_pixfrac" to 1,
             // 延时默认: 24fps / 1080p / 不抽帧
-            "tl_fps" to 1, "tl_res" to 1, "tl_stride" to 0, "tiff_domain" to 0
+            "tl_fps" to 1, "tl_res" to 1, "tl_stride" to 0, "tiff_domain" to 0,
+            // 流星加强默认关: 旧存档无键读回 0, 关时成片与未加强逐字节一致
+            "meteor_enhance" to 0
         )
 
         /**

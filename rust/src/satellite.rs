@@ -375,36 +375,290 @@ fn is_strobe(t: &Trail, w: i32) -> bool {
     lit_frac <= 0.72 && dark_runs >= 3 && starts.len() >= 4
 }
 
-/// 标记疑似飞机/卫星: 不同帧里首尾接续的共线轨迹, 或规则频闪。
-/// 不按颜色判断 — 流星本身就常从绿过渡到红。
-pub fn classify(trails: &mut [Trail], w: i32) {
+/// 共线守卫参数 (craft 误判归因 + 镇安分布定门, 2026-12-28):
+/// axial_gap 800→200 (镇安 12 链 60 段相邻 gap max 149.7px, 200 零漏判
+/// 且有余量; 合成 35 条触发对隙 229–472 全被切断); 垂距 45px/夹角
+/// 3.5°/|df|<=4 不变。链>=3 才按接续判 craft; 孤立双段仅当
+/// gap<100 且表观速度 (段中心位移/|df|) >=300px/帧 才判 — 300 约为
+/// 镇安相邻段速度 p70 (p50=222, p75=326, p90=388), 双段真飞机多为
+/// 快机短隙, 慢速双段与偶然共线双流星不再误杀 (代价: 慢速双段飞机
+/// 漏判, 镇安 4 条双段链中 3 条速度 54–133 将保留)。
+const CRAFT_GAP: f32 = 200.0;
+const CRAFT_PAIR_GAP: f32 = 100.0;
+const CRAFT_PAIR_SPEED: f32 = 300.0;
+const CRAFT_CHAIN_MIN: usize = 3;
+/// 推进单调容差: 段中心投影允许的逆行量 (与垂距门同量级, 吸收端点估计误差)。
+const CRAFT_ADV_TOL: f32 = 45.0;
+
+/// classify 诊断 (diag/summary 明示 requested/effective/判定原因分类, 不静默)。
+/// 计数均为"判定 craft"条数; 是否实际删除由调用方在 summary_line 传入
+/// keep_craft 与实际删除条数后如实呈现, 不把判定写成已删除。
+#[derive(Clone, Debug, Default)]
+pub struct CraftDiag {
+    /// 候选边数 (candidate_edges: 共线接续边条数, 非候选对/分量数)。
+    pub candidate_edges: usize,
+    pub chain_judged: usize,
+    pub pair_judged: usize,
+    pub strobe_judged: usize,
+    /// 方向不明但已按双段高速小隙门判定的孤立双段对数
+    /// (单对无行进方向参照, 判定依据是速度/隙而非方向)。
+    pub direction_unknown_judged_pairs: usize,
+    /// 真方向不明而保守未判的连通分量数 (正/反单调子序列等长,
+    /// 或单调子序列不足 2 段); 不含双段 (双段未判归 pair_missed_*)。
+    pub direction_unknown_unjudged_components: usize,
+    /// 未达双段门 (gap>=100 或 speed<300) 而保留的双段对数:
+    /// 疑似漏检飞行器计数, 仅 diag 可见, 不改变判定。
+    /// 频闪等后续判据已判 craft 的对不计 (非漏检)。
+    pub pair_missed_retained_pairs: usize,
+    /// 上述漏检对中 speed<300 的对数 (与 gap 原因可重叠)。
+    pub pair_missed_speed_below_pairs: usize,
+    /// 上述漏检对中 gap>=100 的对数 (与速度原因可重叠)。
+    pub pair_missed_gap_at_or_above_pairs: usize,
+    /// 漏检对表观速度分布 (px/帧): min/中位/max, 无漏检对时 0。
+    pub pair_missed_speed_min: f32,
+    pub pair_missed_speed_median: f32,
+    pub pair_missed_speed_max: f32,
+    /// 漏检对速度分桶对数: [<100, 100-299, >=300] px/帧。
+    pub pair_missed_speed_buckets: [usize; 3],
+    /// 速度一致性只记录不判: 已判接续边表观速度中位/最大 (px/帧), 无边时 0。
+    pub speed_median: f32,
+    pub speed_max: f32,
+}
+
+impl CraftDiag {
+    pub fn judged_total(&self) -> usize {
+        self.chain_judged + self.pair_judged + self.strobe_judged
+    }
+
+    /// keep_craft=true (SF_KEEP_CRAFT=1) 或实际删除为 0 时如实报未删除,
+    /// 不得把判定计数报成 removed/剔除; effective 不写死为 requested。
+    pub fn summary_line(&self, keep_craft: bool, removed_trails: usize) -> String {
+        let judged = self.judged_total();
+        let (effective, verb) = if keep_craft {
+            (format!("SF_KEEP_CRAFT=1保留判定craft(实际删除{}条,未删除)", removed_trails),
+             "判定craft未删除")
+        } else if judged == 0 {
+            (format!("无判定craft(实际删除{}条)", removed_trails), "判定craft")
+        } else if removed_trails == judged {
+            (format!("删除判定craft(实际删除{}/判定{}条)", removed_trails, judged),
+             "实际删除")
+        } else {
+            (format!("删除判定craft(实际删除{}/判定{}条,未全删)", removed_trails, judged),
+             "判定craft")
+        };
+        format!(
+            "craft守卫: requested=gap<{:.0}/chain>={}/pair(gap<{:.0},speed>={:.0}px/帧) \
+             effective={}; candidate_edges候选边{}(边数) {} 链{} 双段高速{} 频闪{}; \
+             direction_unknown_judged_pairs方向不明已判定双段{}对 \
+             direction_unknown_unjudged_components方向不明保守未判分量{}; \
+             pair_missed_retained未达双段门保留双段{}对(speed<{:.0}:{}对 gap>={:.0}:{}对,原因可重叠) \
+             漏检速度分布px/帧 min{:.0}/中位{:.0}/max{:.0} [<100:{} 100-299:{} >=300:{}]; \
+             接续边速度中位{:.0}/最大{:.0}px/帧(只记录)\n",
+            CRAFT_GAP, CRAFT_CHAIN_MIN, CRAFT_PAIR_GAP, CRAFT_PAIR_SPEED,
+            effective, self.candidate_edges, verb,
+            self.chain_judged, self.pair_judged, self.strobe_judged,
+            self.direction_unknown_judged_pairs,
+            self.direction_unknown_unjudged_components,
+            self.pair_missed_retained_pairs,
+            CRAFT_PAIR_SPEED, self.pair_missed_speed_below_pairs,
+            CRAFT_PAIR_GAP, self.pair_missed_gap_at_or_above_pairs,
+            self.pair_missed_speed_min, self.pair_missed_speed_median,
+            self.pair_missed_speed_max,
+            self.pair_missed_speed_buckets[0], self.pair_missed_speed_buckets[1],
+            self.pair_missed_speed_buckets[2],
+            self.speed_median, self.speed_max
+        )
+    }
+}
+
+fn trail_center(t: &Trail) -> (f32, f32) {
+    ((t.p0.0 + t.p1.0) / 2.0, (t.p0.1 + t.p1.1) / 2.0)
+}
+
+/// 标记疑似飞机/卫星: 共线接续链 (链>=3 且推进方向一致), 或孤立
+/// 双段高速小隙接续, 或规则频闪。不按颜色判断 — 流星本身就常从绿过渡到红。
+/// 推进方向用帧序+段中心位移在链内判定: 后帧段中心须沿主方向单调
+/// 前进 (容差 CRAFT_ADV_TOL), 反序段不判; 正/反最长单调子序列等长
+/// = 真方向不明, 保守整链不判。孤立双段无方向参照, 只按速度/隙判,
+/// diag 分开记已判定双段与未达门保留双段。速度一致性只记录不判。
+pub fn classify_with_diag(trails: &mut [Trail], w: i32) -> CraftDiag {
+    let mut diag = CraftDiag::default();
+    // 候选边: 异帧 |df|<=4, 共线 3.5°/45px, axial_gap<200 (重叠为负也算)。
+    // 垂距/角度门沿用镇安实测 (相邻段夹角 2-3 度, 短段端点距长段
+    // 轴线 28-39px, 20px 门会漏判首段)。
+    let mut edges: Vec<(usize, usize, f32, f32)> = Vec::new(); // (i,j,gap,speed)
     for i in 0..trails.len() {
         for j in i + 1..trails.len() {
             let (a, b) = (&trails[i], &trails[j]);
-            // 接续只认相邻数帧内首尾相接: 旧门 (任意帧差/间隙<1500)
-            // 会把偶然共线的流星也标成飞机, 去除策略下误杀代价高。
-            // 垂距门 20px 太严: 镇安 100 张实测飞机四段接续
-            // (帧31-34, 长约 500px) 相邻段夹角 2-3 度, 短段端点
-            // 距长段轴线 28-39px (对齐坐标下航迹微弯/段端点估计
-            // 误差随段长放大), 20px 门使首段漏判被当流星保留。
-            // 放宽到 45px/3.5 度: 平行航线间距通常数百 px,
-            // 偶然流星落入他迹延长线 45px 走廊且 4 帧内首尾相接
-            // 的概率仍低; 合成共线双流星为已知最坏情形。
-            if a.frame != b.frame && (a.frame as i32 - b.frame as i32).abs() <= 4
-                && collinear(a, b, 3.5, 45.0) && axial_gap(a, b) < 800.0 {
-                for k in [i, j] {
-                    trails[k].craft = true;
-                    trails[k].why = "跨帧接续";
-                }
+            let df = (a.frame as i32 - b.frame as i32).abs();
+            if a.frame != b.frame && df <= 4
+                && collinear(a, b, 3.5, 45.0) && axial_gap(a, b) < CRAFT_GAP {
+                let (ca, cb) = (trail_center(a), trail_center(b));
+                let speed = ((cb.0 - ca.0).powi(2) + (cb.1 - ca.1).powi(2)).sqrt() / df as f32;
+                edges.push((i, j, axial_gap(a, b), speed));
             }
         }
+    }
+    diag.candidate_edges = edges.len();
+    // 连通分量
+    let mut parent: Vec<usize> = (0..trails.len()).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x { let n = p[x]; p[x] = p[n]; x = n; } x
+    }
+    for &(i, j, _, _) in &edges {
+        let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+        if a != b { parent[a] = b; }
+    }
+    let mut comps: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for &(i, j, _, _) in &edges {
+        let r = find(&mut parent, i);
+        for k in [i, j] {
+            let v = comps.entry(r).or_default();
+            if !v.contains(&k) { v.push(k); }
+        }
+    }
+    let mut judged_speeds: Vec<f32> = Vec::new();
+    // 未达双段门的双段 (成员, gap, speed): 频闪判定后过滤已判者再计漏检。
+    let mut missed_pairs: Vec<(usize, usize, f32, f32)> = Vec::new();
+    let edge_of = |x: usize, y: usize| edges.iter().find(|&&(i, j, _, _)| (i == x && j == y) || (i == y && j == x));
+    for members in comps.values() {
+        if members.len() == 2 {
+            // 孤立双段: 无方向参照, 仅高速小隙判; 已判与未判分开记
+            if let Some(&(_, _, gap, speed)) = edge_of(members[0], members[1]) {
+                if gap < CRAFT_PAIR_GAP && speed >= CRAFT_PAIR_SPEED {
+                    for &k in members {
+                        trails[k].craft = true;
+                        trails[k].why = "跨帧接续";
+                    }
+                    diag.pair_judged += 2;
+                    diag.direction_unknown_judged_pairs += 1;
+                    judged_speeds.push(speed);
+                } else {
+                    missed_pairs.push((members[0], members[1], gap, speed));
+                }
+            }
+            continue;
+        }
+        // 链>=3: 以最长段轴线投影段中心, 按帧序查推进单调性
+        let longest = *members.iter().max_by(|&&x, &&y| trails[x].len().total_cmp(&trails[y].len())).unwrap();
+        let ax = trails[longest].axis();
+        let proj = |k: usize| project(ax, trail_center(&trails[k])).0;
+        let mut order: Vec<usize> = members.clone();
+        order.sort_by_key(|&k| trails[k].frame);
+        // 主方向与单调子序列: 分别求帧序投影的最长正/反单调子序列
+        // (容差 CRAFT_ADV_TOL), 长者定方向; 等长 = 真方向不明, 保守不判。
+        // 最长子序列可跳过离群首点 (如投影 1000,0,370,740 取 0,370,740),
+        // 不被首点锚死而漏掉真链 (旧贪心从首点出发只剩 1 段)。
+        let proj_vals: Vec<f32> = order.iter().map(|&k| proj(k)).collect();
+        let fwd = longest_monotonic(&proj_vals, 1.0);
+        let back = longest_monotonic(&proj_vals, -1.0);
+        if fwd.len() == back.len() {
+            diag.direction_unknown_unjudged_components += 1;
+            continue;
+        }
+        let best = if fwd.len() > back.len() { fwd } else { back };
+        let kept: Vec<usize> = best.iter().map(|&i| order[i]).collect();
+        if kept.len() >= CRAFT_CHAIN_MIN {
+            for &k in &kept {
+                trails[k].craft = true;
+                trails[k].why = "跨帧接续";
+            }
+            diag.chain_judged += kept.len();
+            for &(i, j, _, speed) in &edges {
+                if kept.contains(&i) && kept.contains(&j) { judged_speeds.push(speed); }
+            }
+        } else if kept.len() == 2 {
+            // 单调子链只剩双段: 回落双段高速小隙规则 (方向已由链内
+            // 单调性给出, 不记方向不明; 未达门记漏检双段)
+            match edge_of(kept[0], kept[1]) {
+                Some(&(_, _, gap, speed))
+                    if gap < CRAFT_PAIR_GAP && speed >= CRAFT_PAIR_SPEED =>
+                {
+                    for &k in &kept {
+                        trails[k].craft = true;
+                        trails[k].why = "跨帧接续";
+                    }
+                    diag.pair_judged += 2;
+                    judged_speeds.push(speed);
+                }
+                Some(&(_, _, gap, speed)) => {
+                    missed_pairs.push((kept[0], kept[1], gap, speed));
+                }
+                None => {
+                    // 无直接候选边 (gap>=200 等): 只记漏检 diag, 不判
+                    let (a, b) = (&trails[kept[0]], &trails[kept[1]]);
+                    let df = (a.frame as i32 - b.frame as i32).abs().max(1) as f32;
+                    let (ca, cb) = (trail_center(a), trail_center(b));
+                    let speed = ((cb.0 - ca.0).powi(2) + (cb.1 - ca.1).powi(2)).sqrt() / df;
+                    missed_pairs.push((kept[0], kept[1], axial_gap(a, b), speed));
+                }
+            }
+        } else {
+            diag.direction_unknown_unjudged_components += 1;
+        }
+    }
+    if !judged_speeds.is_empty() {
+        judged_speeds.sort_by(|a, b| a.total_cmp(b));
+        diag.speed_median = judged_speeds[judged_speeds.len() / 2];
+        diag.speed_max = *judged_speeds.last().unwrap();
     }
     for t in trails.iter_mut() {
         if !t.craft && is_strobe(t, w) {
             t.craft = true;
             t.why = "频闪虚线";
+            diag.strobe_judged += 1;
         }
     }
+    // 漏检双段: 未达双段门且频闪后仍至少一段保留者 (两段均已判非漏检)
+    let mut missed_speeds: Vec<f32> = Vec::new();
+    for &(x, y, gap, speed) in &missed_pairs {
+        if trails[x].craft && trails[y].craft { continue; }
+        diag.pair_missed_retained_pairs += 1;
+        if speed < CRAFT_PAIR_SPEED { diag.pair_missed_speed_below_pairs += 1; }
+        if gap >= CRAFT_PAIR_GAP { diag.pair_missed_gap_at_or_above_pairs += 1; }
+        let bucket = if speed < 100.0 { 0 } else if speed < CRAFT_PAIR_SPEED { 1 } else { 2 };
+        diag.pair_missed_speed_buckets[bucket] += 1;
+        missed_speeds.push(speed);
+    }
+    if !missed_speeds.is_empty() {
+        missed_speeds.sort_by(|a, b| a.total_cmp(b));
+        diag.pair_missed_speed_min = missed_speeds[0];
+        diag.pair_missed_speed_median = missed_speeds[missed_speeds.len() / 2];
+        diag.pair_missed_speed_max = *missed_speeds.last().unwrap();
+    }
+    diag
+}
+
+/// 帧序投影的最长单调子序列 (sign=+1 非递减 / -1 非递增, 容差
+/// CRAFT_ADV_TOL), 返回下标序列。O(n^2) DP, 分量规模小。
+/// 可跳过任意离群点 (含首点), 不锚死在首点上。
+fn longest_monotonic(vals: &[f32], sign: f32) -> Vec<usize> {
+    let n = vals.len();
+    if n == 0 { return Vec::new(); }
+    let (mut len, mut prev) = (vec![1usize; n], vec![usize::MAX; n]);
+    for i in 0..n {
+        for j in 0..i {
+            if sign * vals[i] >= sign * vals[j] - CRAFT_ADV_TOL && len[j] + 1 > len[i] {
+                len[i] = len[j] + 1;
+                prev[i] = j;
+            }
+        }
+    }
+    let mut end = 0;
+    for i in 1..n { if len[i] > len[end] { end = i; } }
+    let mut out = Vec::new();
+    let mut cur = end;
+    loop {
+        out.push(cur);
+        if prev[cur] == usize::MAX { break; }
+        cur = prev[cur];
+    }
+    out.reverse();
+    out
+}
+
+pub fn classify(trails: &mut [Trail], w: i32) {
+    let _ = classify_with_diag(trails, w);
 }
 
 /// R56: 默认自动剔除疑似飞机/卫星轨迹 (`craft == true`)，把对应像素精确还原到
@@ -997,6 +1251,144 @@ pub fn report(hits: &[LineHit], min_len: f32, edge: i64) -> String {
     s
 }
 
+
+/// 流星加强 (副本, 默认关): 只作用可信轨迹。共享置信 =
+/// 0.35*SNR分 + 0.35*长度分 + 0.30*孤立度分; 硬门: 非craft、
+/// 长>=90px、峰值SNR(p90增量亮度/noise_sig)>=6、置信>=0.60、
+/// 像素密度 px/len<=6。孤立度: 与任一轨迹(含判定craft, 故须在
+/// revert 前规划)共线接续式相邻(df<=4/夹角<=3.5°/垂距<=45/
+/// gap<800)=0; 近平行(垂距<70,df<=1)=0.3; 否则1。镇安保留段
+/// 多为<90px或共线双段, 由此零误加强 (实测见报告)。
+/// 分档增益按SNR: 弱(<15)2.8x / 中(<40)2.0x / 强1.5x。
+/// level: 0关(默认) 1仅弱档 2全档。增量按源delta三通道等比
+/// 缩放 (源增量颜色, 不硬染), 羽化=沿轨两端10% smoothstep *
+/// 增量相对p90的smoothstep, 结果钳<=1.0。静态图(p_img)与视频
+/// (trail_patch的keep侧+delta)共用同一增量, 一处加强两处一致。
+pub struct EnhanceDiag {
+    pub requested: i32,
+    pub planned: usize,
+    pub weak: usize,
+    pub mid: usize,
+    pub strong: usize,
+    pub below_gate: usize,
+    pub craft_skipped: usize,
+    pub applied_px: usize,
+    pub capped_px: usize,
+    pub conf_min: f32,
+    pub conf_max: f32,
+}
+impl EnhanceDiag {
+    pub fn summary_line(&self) -> String {
+        let eff = if self.requested == 0 { "off(默认关)".to_string() }
+            else if self.planned == 0 { format!("level{}无可信轨迹未加强", self.requested) }
+            else { format!("level{}已加强{}条", self.requested, self.planned) };
+        format!("流星加强: requested=meteor_enhance={} effective={}; 增益分布 弱2.8x:{}条 中2.0x:{}条 强1.5x:{}条; 门下未加强{}条 craft跳过{}条; 置信范围{:.2}-{:.2}; 加强像素{} 钳顶{}\n",
+            self.requested, eff, self.weak, self.mid, self.strong,
+            self.below_gate, self.craft_skipped, self.conf_min, self.conf_max,
+            self.applied_px, self.capped_px)
+    }
+}
+pub fn trail_snr(t: &Trail, noise_sig: f32) -> f32 {
+    if t.delta.is_empty() || noise_sig <= 0.0 { return 0.0; }
+    let mut lum: Vec<f32> = t.delta.iter()
+        .map(|d| (0.299 * d[0] + 0.587 * d[1] + 0.114 * d[2]).max(0.0)).collect();
+    lum.sort_by(|a, b| a.total_cmp(b));
+    lum[(lum.len() as f32 * 0.9) as usize] / noise_sig
+}
+fn isolation(trails: &[Trail], i: usize) -> f32 {
+    let a = &trails[i];
+    let mut iso = 1.0f32;
+    for (j, b) in trails.iter().enumerate() {
+        if i == j { continue; }
+        let df = (a.frame as i32 - b.frame as i32).abs();
+        if df <= 4 && collinear(a, b, 3.5, 45.0) && axial_gap(a, b) < 800.0 && axial_gap(b, a) < 800.0 {
+            return 0.0;
+        }
+        if df <= 1 && collinear(a, b, 3.5, 70.0) { iso = iso.min(0.3); }
+    }
+    iso
+}
+pub fn trail_confidence(trails: &[Trail], i: usize, noise_sig: f32) -> (f32, f32) {
+    let t = &trails[i];
+    let snr = trail_snr(t, noise_sig);
+    let snr_s = if snr > 4.0 { ((snr / 4.0).log2() / 3.0).clamp(0.0, 1.0) } else { 0.0 };
+    let len_s = ((t.len() - 40.0) / 160.0).clamp(0.0, 1.0);
+    (0.35 * snr_s + 0.35 * len_s + 0.30 * isolation(trails, i), snr)
+}
+/// 在 revert_craft 前规划 (孤立度需含craft邻居); 返回每条增益
+/// (1.0=不加强) 与 diag。level 0 时全 1.0 且不改任何像素。
+pub fn plan_enhance(trails: &[Trail], noise_sig: f32, level: i32) -> (Vec<f32>, EnhanceDiag) {
+    let mut gains = vec![1.0f32; trails.len()];
+    let mut d = EnhanceDiag { requested: level, planned: 0, weak: 0, mid: 0, strong: 0,
+        below_gate: 0, craft_skipped: 0, applied_px: 0, capped_px: 0,
+        conf_min: 1.0, conf_max: 0.0 };
+    if level == 0 { d.conf_min = 0.0; return (gains, d); }
+    for i in 0..trails.len() {
+        let t = &trails[i];
+        if t.craft { d.craft_skipped += 1; continue; }
+        let (conf, snr) = trail_confidence(trails, i, noise_sig);
+        let density = t.px.len() as f32 / t.len().max(1.0);
+        if conf < 0.60 || snr < 6.0 || t.len() < 90.0 || density > 6.0 {
+            d.below_gate += 1; continue;
+        }
+        let (gain, tier) = if snr < 15.0 { (2.8, 0) } else if snr < 40.0 { (2.0, 1) } else { (1.5, 2) };
+        if level == 1 && tier != 0 { d.below_gate += 1; continue; }
+        gains[i] = gain; d.planned += 1;
+        match tier { 0 => d.weak += 1, 1 => d.mid += 1, _ => d.strong += 1 }
+        d.conf_min = d.conf_min.min(conf); d.conf_max = d.conf_max.max(conf);
+    }
+    if d.planned == 0 { d.conf_min = 0.0; }
+    (gains, d)
+}
+fn smoothstep(x: f32) -> f32 { let x = x.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) }
+/// 把规划增益作用到 p_img 并同步 t.delta (视频补丁共用)。
+/// gains 与 trails 下标对齐须在 revert 后按保留顺序传入。
+pub fn apply_enhance(st: &mut BandStore, p_img: [i32; 3], trails: &mut [Trail],
+                     gains: &[f32], w: i32, diag: &mut EnhanceDiag) -> LRes<()> {
+    let mut row = vec![0f32; w as usize];
+    for (t, &gain) in trails.iter_mut().zip(gains) {
+        if gain <= 1.0 || t.px.is_empty() || t.delta.len() != t.px.len() { continue; }
+        let ax = t.axis(); let len = t.len().max(1.0);
+        let mut lum: Vec<f32> = t.delta.iter()
+            .map(|d| (0.299 * d[0] + 0.587 * d[1] + 0.114 * d[2]).max(0.0)).collect();
+        lum.sort_by(|a, b| a.total_cmp(b));
+        let p90 = lum[(lum.len() as f32 * 0.9) as usize].max(1e-9);
+        // (idx, 每通道增量, 羽化)
+        let mut adds: Vec<(u32, [f32; 3], f32)> = Vec::with_capacity(t.px.len());
+        for (k, &idx) in t.px.iter().enumerate() {
+            let p = ((idx % w as u32) as f32, (idx / w as u32) as f32);
+            let tt = project(ax, p).0 / len;
+            let end_f = smoothstep(tt.min(1.0 - tt) / 0.1);
+            let l = (0.299 * t.delta[k][0] + 0.587 * t.delta[k][1] + 0.114 * t.delta[k][2]).max(0.0);
+            let feather = end_f * smoothstep(l / (0.3 * p90));
+            if feather <= 0.0 { continue; }
+            let f = (gain - 1.0) * feather;
+            adds.push((idx, [t.delta[k][0] * f, t.delta[k][1] * f, t.delta[k][2] * f], feather));
+            for c in 0..3 { t.delta[k][c] *= 1.0 + f; }
+        }
+        adds.sort_by_key(|a| a.0);
+        let mut k = 0;
+        while k < adds.len() {
+            let y = (adds[k].0 / w as u32) as i32;
+            let mut e = k;
+            while e < adds.len() && (adds[e].0 / w as u32) as i32 == y { e += 1; }
+            for c in 0..3 {
+                st.read_band_f(p_img[c], y, &mut row, 1).map_err(|e| e.to_string())?;
+                for a in &adds[k..e] {
+                    let x = (a.0 % w as u32) as usize;
+                    let v = row[x] + a.1[c];
+                    if v > 1.0 { diag.capped_px += 1; }
+                    row[x] = v.min(1.0);
+                }
+                st.write_band_f(p_img[c], y, &row, 1).map_err(|e| e.to_string())?;
+            }
+            diag.applied_px += e - k;
+            k = e;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,6 +1532,84 @@ mod tests {
     }
 
     #[test]
+    fn craft_guard_pair_needs_high_speed_small_gap() {
+        // 高速小隙双段 (中心位移 350, df1, gap50): 判 craft
+        let mut hi = vec![trail(2, (200.0, 300.0), (500.0, 300.0)),
+                          trail(3, (550.0, 300.0), (850.0, 300.0))];
+        let d = classify_with_diag(&mut hi, 2400);
+        assert!(hi.iter().all(|t| t.craft));
+        assert_eq!((d.pair_judged, d.chain_judged), (2, 0));
+        assert_eq!((d.direction_unknown_judged_pairs,
+                    d.direction_unknown_unjudged_components), (1, 0));
+        // SF_KEEP_CRAFT 口径: 未删除不得报剔除/removed
+        let keep_line = d.summary_line(true, 0);
+        assert!(keep_line.contains("未删除") && !keep_line.contains("剔除"), "{}", keep_line);
+        let del_line = d.summary_line(false, 2);
+        assert!(del_line.contains("实际删除2/判定2条"), "{}", del_line);
+        // 低速双段 (位移 350, df4, 速度 87.5, gap150): 不判
+        let mut lo = vec![trail(2, (250.0, 300.0), (450.0, 300.0)),
+                          trail(6, (600.0, 300.0), (800.0, 300.0))];
+        let d = classify_with_diag(&mut lo, 2400);
+        assert!(lo.iter().all(|t| !t.craft));
+        // 漏检双段 diag: 速度 87.5<300 且 gap150>=100, 两原因重叠计数
+        assert_eq!(d.pair_missed_retained_pairs, 1);
+        assert_eq!((d.pair_missed_speed_below_pairs,
+                    d.pair_missed_gap_at_or_above_pairs), (1, 1));
+        assert!((d.pair_missed_speed_median - 87.5).abs() < 1.0);
+        assert_eq!(d.pair_missed_speed_buckets, [1, 0, 0]);
+        assert_eq!(d.direction_unknown_judged_pairs, 0);
+        // 大隙双段 (gap300>=200): 无候选边, 不判
+        let mut far = vec![trail(2, (200.0, 300.0), (500.0, 300.0)),
+                           trail(3, (800.0, 300.0), (1100.0, 300.0))];
+        let d = classify_with_diag(&mut far, 2400);
+        assert!(far.iter().all(|t| !t.craft));
+        assert_eq!(d.candidate_edges, 0);
+    }
+
+    #[test]
+    fn craft_guard_chain3_monotonic_and_reverse() {
+        // 三段单调推进 (步进 370, gap100): 全判
+        let mut fwd: Vec<Trail> = (0..3).map(|k| {
+            let cx = 400.0 + 370.0 * k as f32;
+            trail(2 + k as u16, (cx - 135.0, 600.0), (cx + 135.0, 600.0))
+        }).collect();
+        let d = classify_with_diag(&mut fwd, 2400);
+        assert!(fwd.iter().all(|t| t.craft));
+        assert_eq!(d.chain_judged, 3);
+        // 反序: 第三段回到第一段位置, 方向不明保守整链不判
+        let mut rev = vec![trail(2, (265.0, 500.0), (535.0, 500.0)),
+                           trail(3, (635.0, 500.0), (905.0, 500.0)),
+                           trail(4, (265.0, 500.0), (535.0, 500.0))];
+        let d = classify_with_diag(&mut rev, 2400);
+        assert!(rev.iter().all(|t| !t.craft), "{:?}", rev.iter().map(|t| t.craft).collect::<Vec<_>>());
+        assert!(d.direction_unknown_unjudged_components >= 1);
+        assert_eq!(d.direction_unknown_judged_pairs, 0);
+        // 链内反序尾段排除, 前三段单调仍判
+        let mut tail: Vec<Trail> = (0..3).map(|k| {
+            let cx = 400.0 + 370.0 * k as f32;
+            trail(2 + k as u16, (cx - 135.0, 600.0), (cx + 135.0, 600.0))
+        }).collect();
+        tail.push(trail(5, (265.0, 600.0), (535.0, 600.0)));
+        classify(&mut tail, 2400);
+        assert!(tail[..3].iter().all(|t| t.craft) && !tail[3].craft);
+    }
+
+    #[test]
+    fn craft_guard_skips_outlier_first_point() {
+        // 投影 1000,0,370,740: 离群首点不得锚死贪心, 真链 0,370,740 全判
+        let centers = [1000.0f32, 0.0, 370.0, 740.0];
+        let mut list: Vec<Trail> = centers.iter().enumerate().map(|(k, &cx)| {
+            trail(2 + k as u16, (cx - 135.0, 600.0), (cx + 135.0, 600.0))
+        }).collect();
+        let d = classify_with_diag(&mut list, 2400);
+        assert!(!list[0].craft, "离群首点不判");
+        assert!(list[1..].iter().all(|t| t.craft), "{:?}",
+                list.iter().map(|t| t.craft).collect::<Vec<_>>());
+        assert_eq!(d.chain_judged, 3);
+        assert_eq!(d.direction_unknown_unjudged_components, 0);
+    }
+
+    #[test]
     fn finds_long_diagonal_line_among_noise() {
         let (w, h) = (3072, 4096);
         let mut seed = 7u64;
@@ -1273,5 +1743,34 @@ mod tests {
         assert!(hits.iter().all(|l| l.frame == 300), "frame={:?}", hits.iter().map(|l| l.frame).collect::<Vec<_>>());
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enhance_gate_tiers_and_craft_skip() {
+        let mk = |frame: u16, x: f32, y: f32, len: f32, delta: f32, craft: bool| {
+            let mut t = trail(frame, (x, y), (x + len, y));
+            t.craft = craft;
+            t.px = (0..len as u32).map(|k| (y as u32) * 2400 + x as u32 + k).collect();
+            t.delta = vec![[delta; 3]; t.px.len()];
+            t
+        };
+        // noise=0.002: delta .016->snr8 weak, .04->20 mid, .1->50 strong
+        let list = vec![mk(0, 100.0, 100.0, 200.0, 0.016, false),
+                        mk(5, 100.0, 500.0, 200.0, 0.04, false),
+                        mk(10, 100.0, 900.0, 200.0, 0.1, false),
+                        mk(2, 100.0, 1300.0, 200.0, 0.1, true),
+                        mk(7, 1500.0, 1300.0, 60.0, 0.04, false)];
+        let (g, d) = plan_enhance(&list, 0.002, 2);
+        assert_eq!(g, vec![2.8, 2.0, 1.5, 1.0, 1.0]);
+        assert_eq!((d.weak, d.mid, d.strong, d.craft_skipped), (1, 1, 1, 1));
+        let (g1, d1) = plan_enhance(&list, 0.002, 1);
+        assert_eq!(g1[0], 2.8); assert_eq!(g1[1], 1.0); assert_eq!(d1.planned, 1);
+        let (g0, _) = plan_enhance(&list, 0.002, 0);
+        assert!(g0.iter().all(|&v| v == 1.0));
+        // 共线双段 (镇安慢速双段形态): 孤立度0 -> 门下
+        let pair = vec![mk(0, 100.0, 100.0, 125.0, 0.1, false),
+                        mk(1, 350.0, 100.0, 108.0, 0.1, false)];
+        let (gp, dp) = plan_enhance(&pair, 0.002, 2);
+        assert!(gp.iter().all(|&v| v == 1.0) && dp.planned == 0);
     }
 }

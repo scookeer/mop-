@@ -16,6 +16,8 @@ internal data class EffectivePhotographyOptions(
     val partialMode: Int,
     val trailFade: Int,
     val trailGapFill: Int,
+    /** 流星加强档位 (0关默认/1仅弱档/2全档); 仅流星融合模式且流星保留开时生效。 */
+    val meteorEnhance: Int,
     val clipChromaGuard: Boolean,
     val darkSubtract: Boolean,
     val toneDeepsky: Boolean,
@@ -57,6 +59,11 @@ internal object PhotographyWorkflowPolicy {
             partialMode = if (aligned) (choices["partial_mode"] ?: 0).coerceIn(0, 2) else 0,
             trailFade = if (mode.supportsTrailFade) (choices["trail_fade"] ?: 0).coerceIn(0, 3) else 0,
             trailGapFill = if (mode.supportsTrailFade) (choices["trail_gap_fill"] ?: 0).coerceIn(0, 3) else 0,
+            // 流星加强只作用可信轨迹 (引擎置信门); 流星保留关/非融合模式强制 0,
+            // 偏好原样保留不静默清, diag requested/effective 由引擎同口径回。
+            meteorEnhance = if (mode.supportsMeteorFusion &&
+                (mode.requiresMeteorFusion || (options["meteor"] ?: false)))
+                (choices["meteor_enhance"] ?: 0).coerceIn(0, 2) else 0,
             clipChromaGuard = aligned && (options["clip_chroma_guard"] ?: true),
             // v68.30 深空档只在纯天空 (深空) 模式生效: 深空调性该模式默认开
             // (偏好缺省视为开, 用户关掉后保留), 主暗场相减默认关;

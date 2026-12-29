@@ -10,9 +10,13 @@ import com.muse.starfieldstacker.ProgressStages
 import com.muse.starfieldstacker.StackStage
 import com.muse.starfieldstacker.StageStatus
 import com.muse.starfieldstacker.SummaryFactsParser
+import com.muse.starfieldstacker.FrameScreenInfo
+import com.muse.starfieldstacker.ScreenAction
+import com.muse.starfieldstacker.ScreenLogic
 import com.muse.starfieldstacker.QuickPreset
 import com.muse.starfieldstacker.StackModeEntry
 import com.muse.starfieldstacker.StarStackParameterState
+import com.muse.starfieldstacker.EffectiveChecklist
 import com.muse.starfieldstacker.TimelapseRules
 import com.muse.starfieldstacker.TimelapseStage
 import androidx.compose.ui.viewinterop.AndroidView
@@ -95,6 +99,9 @@ data class StarStackComposeUiState(
     val progress: Float = 0f,
     val statusText: String = "",
     val resultSummary: String = "",
+    /** 静默防线对账清单与危险参数摘要 (判定层组装, UI 只渲染)。 */
+    val checklist: List<EffectiveChecklist.Entry> = emptyList(),
+    val dangerItems: List<EffectiveChecklist.DangerItem> = emptyList(),
     /** v70 第③期历史卡片 (模式/张数/时间/残差/缩略图); 旧记录无缩略图明示占位。 */
     val historyCards: List<HistoryCardUi> = emptyList(),
     val shareStatus: String = "",
@@ -140,6 +147,19 @@ data class StarStackComposeUiState(
     val resultFormatText: String = "",
     /** 是否有可导出的诊断记录 (导出 diag 入口可用性)。 */
     val hasDiag: Boolean = false,
+    /** 筛片逐帧结论 (引擎 diag 解析); 空=本趟无筛片数据, 结果页不展示区块。 */
+    val screenFrames: List<FrameScreenInfo> = emptyList(),
+    /** 筛片 diag 原文透传展示 (screen_counts/score_baseline); 空=引擎未报。 */
+    val screenCountsText: String = "",
+    val scoreBaselineText: String = "",
+    /** 已选一键排除名单 (引擎帧序 idx, 下趟及后续重跑生效, 撤销/改选照片清)。 */
+    val screenExcludeList: List<Int> = emptyList(),
+    /** 已选撤销名单 (下趟以 screen_undo 下发)。 */
+    val screenUndoList: List<Int> = emptyList(),
+    /** 流星帧免疫名单 (轨迹帧 + reason=protected), 一键排除永不含这些帧。 */
+    val screenProtectList: List<Int> = emptyList(),
+    /** 筛片操作明示 (已排入/已撤销等); 空=无。 */
+    val screenNotice: String = "",
     /** 手动涂抹蒙版：paintBase 非空时打开编辑器。 */
     val paintBase: Bitmap? = null,
     val paintCells: ByteArray? = null,
@@ -279,6 +299,10 @@ fun StarStackComposeScreen(
     onStarTrailVideo: () -> Unit = {},
     onPickFolder: () -> Unit = {},
     onFormatFilter: (Int) -> Unit = {},
+    /** 筛片一键排除 (名单为引擎帧序 idx) / 撤销一键排除。 */
+    onScreenExcludeBad: (List<Int>) -> Unit = {},
+    onScreenUndoExclude: () -> Unit = {},
+    onResetDefaults: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var screenName by rememberSaveable { mutableStateOf(TopScreen.HOME.name) }
@@ -407,10 +431,13 @@ fun StarStackComposeScreen(
                         onShowDiag = onDiagnostics,
                         onEditMask = onEditMask,
                         onMaskPaintClear = onMaskPaintClear,
+                        onResetDefaults = onResetDefaults,
                         onSavePano = onSavePano,
                         onSaveTimelapse = onSaveTimelapse,
                         onShareTimelapse = onShareTimelapse,
-                        onPlayTimelapse = onPlayTimelapse)
+                        onPlayTimelapse = onPlayTimelapse,
+                        onScreenExcludeBad = onScreenExcludeBad,
+                        onScreenUndoExclude = onScreenUndoExclude)
                     TopScreen.HISTORY -> HistoryContent(state, locked,
                         onOpenCurrentResult = { card ->
                             // 本次成片可能与当前模式不同 (如全景): 先切到该趟入口再看结果页
@@ -748,7 +775,10 @@ private fun WizardContent(
     onSavePano: (Boolean) -> Unit = {},
     onSaveTimelapse: () -> Unit = {},
     onShareTimelapse: () -> Unit = {},
-    onPlayTimelapse: () -> Unit = {}
+    onPlayTimelapse: () -> Unit = {},
+    onScreenExcludeBad: (List<Int>) -> Unit = {},
+    onScreenUndoExclude: () -> Unit = {},
+    onResetDefaults: () -> Unit = {}
 ) {
     // 步进指示: ①选图 → ②参数 → ③处理, 点按可跳 (运行中锁定编辑但可查看)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -795,7 +825,8 @@ private fun WizardContent(
             isTimelapse -> TimelapseParamsContent(
                 state, locked, onBooleanOption, onChoiceOption)
             else -> ParamsStepContent(state, locked, onPreset, onHorizonChange, onBooleanOption,
-                onChoiceOption, onSpccHintChange, onEditExclusions, onEditMask, onMaskPaintClear)
+                onChoiceOption, onSpccHintChange, onEditExclusions, onEditMask, onMaskPaintClear,
+                onResetDefaults)
         }
         else -> when {
             isPano -> PanoResultStepContent(state, onSavePano, onOpenViewer,
@@ -806,6 +837,8 @@ private fun WizardContent(
             else -> ResultStepContent(state, onSave, onShare, onTrails, onOpenViewer,
                 onOpenViewerAt, onCancelTask, onExportDiag, onShowDiag,
                 onMeteorVideo, onStarTrailVideo,
+                onScreenExcludeBad = onScreenExcludeBad,
+                onScreenUndoExclude = onScreenUndoExclude,
                 onRerunParams = { onStep(1) })
         }
     }
@@ -1009,7 +1042,8 @@ private fun ParamsStepContent(
     onPreset: (QuickPreset) -> Unit, onHorizonChange: (Float) -> Unit,
     onBooleanOption: (String, Boolean) -> Unit, onChoiceOption: (String, Int) -> Unit,
     onSpccHintChange: (String, String) -> Unit, onEditExclusions: () -> Unit,
-    onEditMask: () -> Unit, onMaskPaintClear: () -> Unit
+    onEditMask: () -> Unit, onMaskPaintClear: () -> Unit,
+    onResetDefaults: () -> Unit = {}
 ) {
     // v70 第①期参数分组折叠展开状态 (高级默认收起, 其余默认展开), 第②期原样承接。
     var alignExpanded by rememberSaveable { mutableStateOf(true) }
@@ -1020,6 +1054,24 @@ private fun ParamsStepContent(
     if (state.selectedCount < 2) {
         Text("尚未选够 2 张照片：参数可先调整，选图后即可开始。校准帧在第①步选图页。",
             style = MaterialTheme.typography.bodySmall, color = StarPalette.Amber)
+    }
+    if (state.dangerItems.isNotEmpty()) {
+        SectionCard("危险参数摘要（与出厂默认不同）") {
+            state.dangerItems.forEach { item ->
+                Text((if (item.level == "red") "● " else "○ ") + item.label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (item.level == "red") StarPalette.Amber else StarPalette.Text,
+                    fontWeight = FontWeight.SemiBold)
+                Text(item.detail, style = MaterialTheme.typography.bodySmall,
+                    color = StarPalette.Muted)
+            }
+            OutlinedButton(onClick = onResetDefaults, enabled = !locked,
+                shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Text("一键恢复默认参数")
+            }
+            Text("不拦截开跑（手动蒙版权重≤1% 除外，开跑前拦截确认）。",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+        }
     }
     SectionCard("预设") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1080,6 +1132,9 @@ SectionCard("参数") {
                 description = "开：把各帧里一闪而过的流星最大值融合进成片（飞机尾迹也会一并保留）；关：流星会被堆栈当噪声去掉。",
                 enabled = !locked && !selectedMode.requiresMeteorFusion
             )
+            ChoiceRow("流星加强", "meteor_enhance", listOf("关闭", "仅弱流星", "全部可信"), state, onChoiceOption,
+                description = "默认关；开启后只提亮通过置信门的真实流星轨迹（弱档增益最大），飞机/卫星与低置信轨迹不加强。",
+                enabled = !locked && (selectedMode.requiresMeteorFusion || state.options["meteor"] == true))
         }
         // 排除区各模式都可编辑: 已设的圈会随本趟下发, 入口不能按模式藏掉。
         OutlinedButton(onClick = onEditExclusions, enabled = !locked, shape = RoundedCornerShape(14.dp),
@@ -1793,13 +1848,18 @@ private fun ResultStepContent(
     onOpenViewerAt: (Float) -> Unit, onCancelTask: () -> Unit,
     onExportDiag: () -> Unit, onShowDiag: () -> Unit,
     onMeteorVideo: () -> Unit = {}, onStarTrailVideo: () -> Unit = {},
+    onScreenExcludeBad: (List<Int>) -> Unit = {},
+    onScreenUndoExclude: () -> Unit = {},
     onRerunParams: () -> Unit
 ) {
     when {
         state.isBusy -> ProgressCard(state, onCancelTask)
         state.resultBitmap != null -> ResultContent(
             state, onSave, onShare, onTrails, onOpenViewer, onOpenViewerAt,
-            onExportDiag, onShowDiag, onMeteorVideo, onStarTrailVideo, onRerunParams
+            onExportDiag, onShowDiag, onMeteorVideo, onStarTrailVideo,
+            onScreenExcludeBad = onScreenExcludeBad,
+            onScreenUndoExclude = onScreenUndoExclude,
+            onRerunParams = onRerunParams
         )
         else -> {
             SectionCard("处理") {
@@ -1999,11 +2059,47 @@ private fun ResultContent(
     onSave: () -> Unit, onShare: () -> Unit, onTrails: () -> Unit, onOpenViewer: () -> Unit,
     onOpenViewerAt: (Float) -> Unit, onExportDiag: () -> Unit, onShowDiag: () -> Unit,
     onMeteorVideo: () -> Unit = {}, onStarTrailVideo: () -> Unit = {},
+    onScreenExcludeBad: (List<Int>) -> Unit = {},
+    onScreenUndoExclude: () -> Unit = {},
     onRerunParams: () -> Unit
 ) {
     val result = state.resultBitmap ?: return
     var splitMode by remember(result) { mutableStateOf(false) }
     var summaryExpanded by rememberSaveable { mutableStateOf(false) }
+    if (state.checklist.isNotEmpty()) {
+        var checklistExpanded by rememberSaveable { mutableStateOf(false) }
+        SectionCard("生效对账") {
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .clickable { checklistExpanded = !checklistExpanded }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(EffectiveChecklist.barText(state.checklist),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (EffectiveChecklist.notEffectiveCount(state.checklist) > 0)
+                        StarPalette.Amber else StarPalette.Text,
+                    fontWeight = FontWeight.SemiBold)
+                Text(if (checklistExpanded) "收起" else "展开",
+                    style = MaterialTheme.typography.labelLarge, color = StarPalette.Muted)
+            }
+            if (checklistExpanded) {
+                state.checklist.forEach { e ->
+                    Text(
+                        "${e.label}：请求=${e.requested} 生效=${e.effective}" +
+                            if (e.reason.isNotEmpty())
+                                " 原因=${EffectiveChecklist.reasonLabel(e.reason)}" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (e.notEffective) StarPalette.Amber else StarPalette.Muted)
+                    if (e.detail.isNotEmpty()) {
+                        Text(e.detail, style = MaterialTheme.typography.bodySmall,
+                            color = StarPalette.Muted)
+                    }
+                }
+            }
+        }
+    }
     SectionCard("成片") {
         CompareImage(
             after = result,
@@ -2081,6 +2177,7 @@ private fun ResultContent(
         }
         LogFold(state.progressLog)
     }
+    ScreenBadFramesCard(state, onScreenExcludeBad, onScreenUndoExclude)
     SectionCard("下一步") {
         if (state.trailCount > 0) {
             OutlinedButton(onClick = onTrails, enabled = !state.trailsBusy && !state.isBusy,
@@ -2135,6 +2232,96 @@ private fun ResultContent(
         }
         if (state.shareStatus.isNotBlank()) {
             Text(state.shareStatus, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/**
+ * 筛片坏帧区块: 展示引擎逐帧评分标记 (建议排除/降权 + 中文原因),
+ * 一键排除只排入下一趟 (screen_exclude + screen_apply), 本趟成片不变;
+ * 参考帧与受保护帧 (流星帧免疫) 永不进名单。无筛片数据时整卡不展示。
+ */
+@Composable
+private fun ScreenBadFramesCard(
+    state: StarStackComposeUiState,
+    onScreenExcludeBad: (List<Int>) -> Unit,
+    onScreenUndoExclude: () -> Unit
+) {
+    if (state.screenFrames.isEmpty() && state.screenExcludeList.isEmpty() &&
+        state.screenUndoList.isEmpty()) return
+    val bad = remember(state.screenFrames) { ScreenLogic.badFrames(state.screenFrames) }
+    val candidates = remember(state.screenFrames, state.screenProtectList) {
+        ScreenLogic.oneClickExcludeList(state.screenFrames, state.screenProtectList)
+    }
+    val markedExclude = state.screenFrames.count { it.isExclude }
+    val skippedProtected = (markedExclude - candidates.size).coerceAtLeast(0)
+    SectionCard("筛片（逐帧评分）") {
+        val counts = ScreenLogic.countsText(state.screenFrames)
+        if (counts.isNotEmpty()) {
+            Text(counts, style = MaterialTheme.typography.bodyMedium, color = StarPalette.Text)
+        }
+        if (state.screenCountsText.isNotBlank()) {
+            Text("引擎计数：${state.screenCountsText}",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+        }
+        if (state.scoreBaselineText.isNotBlank()) {
+            Text("评分基线：${state.scoreBaselineText}",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+        }
+        if (bad.isEmpty()) {
+            Text("未发现建议排除或降权的帧。",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+        } else {
+            Text("坏帧标记 ${bad.size} 张（本趟未自动删除，确认后下趟生效）：",
+                style = MaterialTheme.typography.bodyMedium, color = StarPalette.Text)
+            bad.take(30).forEach { frame ->
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("●",
+                        color = if (frame.action == ScreenAction.EXCLUDE)
+                            StarPalette.Danger else StarPalette.Amber,
+                        style = MaterialTheme.typography.labelLarge)
+                    Text(ScreenLogic.frameLine(frame), modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall, color = StarPalette.Text)
+                }
+            }
+            if (bad.size > 30) {
+                Text("其余 ${bad.size - 30} 张未展开，一键排除仍包含全部建议排除帧。",
+                    style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+            }
+        }
+        if (skippedProtected > 0) {
+            Text("参考帧/受保护帧（流星帧免疫）不会被一键排除，已跳过 $skippedProtected 张标记。",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Amber)
+        }
+        if (candidates.isNotEmpty()) {
+            val alreadyQueued = state.screenExcludeList == candidates
+            Button(onClick = { onScreenExcludeBad(candidates) },
+                enabled = !state.isBusy && !alreadyQueued,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                Text(if (alreadyQueued) "已排入一键排除（${candidates.size} 张）"
+                    else "一键排除建议排除的 ${candidates.size} 张（下趟生效）")
+            }
+            Text("一键排除会在下趟开启应用筛片标记：名单内帧排除，降权标记帧同时按引擎标记降权；本趟成片不变，点「改参数重跑」后开始堆栈生效。",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+        }
+        if (state.screenExcludeList.isNotEmpty()) {
+            Text("已选排除 ${state.screenExcludeList.size} 张（引擎帧序 " +
+                state.screenExcludeList.joinToString(", ") { "#$it" } +
+                "）：下趟及后续重跑生效，直到撤销或改选照片。",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Amber)
+            OutlinedButton(onClick = onScreenUndoExclude, enabled = !state.isBusy,
+                shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Text("撤销一键排除")
+            }
+        } else if (state.screenUndoList.isNotEmpty()) {
+            Text("已排入撤销 ${state.screenUndoList.size} 张：下趟恢复这些帧参与堆栈。",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+        }
+        if (state.screenNotice.isNotBlank()) {
+            Text(state.screenNotice, style = MaterialTheme.typography.bodySmall,
+                color = StarPalette.Amber)
         }
     }
 }

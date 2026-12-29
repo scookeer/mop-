@@ -127,6 +127,10 @@ pub struct LinOptions {
     pub meteor_sky_strict: bool,
     /// 默认开: 流星融合只保留检出的轨迹 (长直线 / 细长连通块), 其余注入撤销。
     pub meteor_trails_only: bool,
+    /// 流星加强档位 (spec meteor_enhance / env SF_METEOR_ENHANCE):
+    /// 0 关 (默认, 逐字节不变) / 1 仅弱档 / 2 全档。只作用可信
+    /// 轨迹 (见 satellite::plan_enhance), 静态图与视频补丁共用。
+    pub meteor_enhance: i32,
     /// 对齐残差过大、不参与流星融合的帧序 (由引擎在累积前填写)。
     pub meteor_skip: Vec<i32>,
     /// v3.9 (默认开): 星点位置用高斯加权迭代质心精修 (对齐精度)。
@@ -170,6 +174,14 @@ pub struct LinOptions {
     pub quality_reject: bool,
     /// 帧质量: 按锐度×星点覆盖对帧加权 (spec q_weight=1)。
     pub quality_weight: bool,
+    /// 筛片评分 (spec screen, 默认开只明示; screen_apply=1 才降权/排除)。
+    pub screen: bool,
+    pub screen_apply: bool,
+    pub screen_downweight_score: f32,
+    pub screen_exclude_score: f32,
+    pub screen_protect: Vec<i32>,
+    pub screen_exclude: Vec<i32>,
+    pub screen_undo: Vec<i32>,
     /// 逐帧天空背景归一化: 加性对齐到参考帧 (spec norm_bg=1)。
     pub normalize_bg: bool,
     /// 基于未饱和星点积分亮度的混合曝光匹配。
@@ -254,6 +266,7 @@ impl Default for LinOptions {
             meteor_star_veto: true,
             meteor_sky_strict: true,
             meteor_trails_only: true,
+            meteor_enhance: 0,
             meteor_skip: Vec::new(),
             refine_centroid: true,
             // v67.4.16: 只保留轨迹后固定热像素不会再成链注入, 否决反而
@@ -271,6 +284,13 @@ impl Default for LinOptions {
             chroma_nr: 0,
             quality_reject: false,
             quality_weight: false,
+            screen: true,
+            screen_apply: false,
+            screen_downweight_score: 0.0,
+            screen_exclude_score: 0.0,
+            screen_protect: Vec::new(),
+            screen_exclude: Vec::new(),
+            screen_undo: Vec::new(),
             normalize_bg: true,
             exposure_match: false,
             checkpoint_dir: None,
@@ -740,6 +760,13 @@ pub struct LinResult {
     pub detect_rejected_shape: i32,
     pub detect_rejected_sat: i32,
     pub detect_split_added: i32,
+    /// 筛片 diag (恒写, screen=0 时空/na): 分项分/动作/原因/基线/计数/撤销。
+    pub frame_score: String,
+    pub frame_action: String,
+    pub exclude_reason: String,
+    pub score_baseline: String,
+    pub screen_counts: String,
+    pub screen_undo_diag: String,
 }
 
 impl Default for LinResult {
@@ -845,6 +872,12 @@ impl Default for LinResult {
             detect_rejected_shape: 0,
             detect_rejected_sat: 0,
             detect_split_added: 0,
+            frame_score: String::new(),
+            frame_action: String::new(),
+            exclude_reason: String::new(),
+            score_baseline: String::new(),
+            screen_counts: String::new(),
+            screen_undo_diag: String::new(),
         }
     }
 }
@@ -2180,7 +2213,7 @@ fn stack_aligned_inner(
     }
 
     // ---- 帧质量评估 (默认只读报告; 剔帧/加权/背景归一化各自开关) ----
-    let qplan = {
+    let mut qplan = {
         let quals: Vec<FrameQuality> = infos.iter().map(|f| f.quality.clone()).collect();
         let mut sky_cells: Vec<bool> = Vec::with_capacity((quality::QG_X * quality::QG_Y) as usize);
         for gy in 0..quality::QG_Y {
@@ -2206,6 +2239,59 @@ fn stack_aligned_inner(
         quality::plan(&quals, &sky_cells, &qo, fwhm_scale, &|i| frame_name(i, opt))
     };
     sum.push_str(&qplan.note);
+    // 筛片评分: 融合前明示; apply 时降权×0.5/硬坏排除 (保底保留 3 帧),
+    // 默认 apply=false 不自动删帧。撤销名单在此生效并记 diag。
+    {
+        let quals: Vec<FrameQuality> = infos.iter().map(|f| f.quality.clone()).collect();
+        let so = quality::ScreenOptions {
+            enabled: opt.screen,
+            apply: opt.screen_apply,
+            landscape,
+            hdr: opt.hdr_bracket,
+            downweight_score: opt.screen_downweight_score,
+            exclude_score: opt.screen_exclude_score,
+            protect: opt.screen_protect.clone(),
+            manual_exclude: opt.screen_exclude.clone(),
+            undo: opt.screen_undo.clone(),
+        };
+        let sp = quality::screen(&quals, &so);
+        if opt.screen {
+            sum.push_str(&sp.note);
+            for (i, sc) in sp.scores.iter().enumerate() {
+                if sc.action != quality::ScreenAction::Keep {
+                    let fq = &infos[i].quality;
+                    sum.push_str(&format!("  · {}: {} ({}) 总分 {:.3} [星{} fwhm{:.2} noise{:.4} bg{:.5} spread{:.2} elong{:.2} flux{:.3}]\n",
+                        frame_name(i as i32, opt), sc.action.label(), sc.reason.label(), sc.total,
+                        fq.stars, fq.fwhm, fq.noise, fq.bg_median, fq.bg_spread, fq.elong, fq.star_flux));
+                }
+            }
+            r.frame_score = sp.diag_frame_score();
+            r.frame_action = sp.diag_frame_action();
+            r.exclude_reason = sp.diag_exclude_reason();
+            r.score_baseline = sp.baseline.clone();
+            r.screen_counts = sp.diag_counts();
+            r.screen_undo_diag = sp.undo_applied.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            if opt.screen_apply {
+                let already: std::collections::HashSet<i32> = qplan.rejected.iter().map(|(i, _)| *i).collect();
+                let mut kept = n as usize - already.len();
+                for (i, sc) in sp.scores.iter().enumerate() {
+                    match sc.action {
+                        quality::ScreenAction::Downweight => {
+                            if i < qplan.qw.len() { qplan.qw[i] *= 0.5; }
+                        }
+                        quality::ScreenAction::Exclude => {
+                            if !already.contains(&(i as i32)) && kept > 3 {
+                                qplan.rejected.push((i as i32, format!("筛片排除 ({}) 总分 {:.3}", sc.reason.label(), sc.total)));
+                                kept -= 1;
+                            }
+                        }
+                        quality::ScreenAction::Keep => {}
+                    }
+                }
+                qplan.rejected.sort_by_key(|(i, _)| *i);
+            }
+        }
+    }
     if opt.hdr_bracket {
         // 只记 requested; effective/曝光组/增益统计对齐后按 valid
         // 帧重算 (见 plans 定版处), 跳过帧不得触发 effective。
@@ -2890,14 +2976,25 @@ fn stack_aligned_inner(
             trails = t.list;
             // 先按频闪判定 (决定填不填缺口), 填完再记增量
             satellite::record_delta(store, p_img, before, &mut trails, w)?;
-            satellite::classify(&mut trails, w);
+            let craft_diag = satellite::classify_with_diag(&mut trails, w);
+            // 流星加强规划须在 revert 前 (孤立度含 craft 邻居);
+            // level0 时全增益1.0, 后续 apply 跳过, 逐字节不变。
+            let (enh_gains_all, mut enh_diag) =
+                satellite::plan_enhance(&trails, acc.noise_sig, opt.meteor_enhance);
+            let enh_keep: Vec<bool> = trails.iter().map(|t| !t.craft).collect();
             // R56: 默认自动剔除疑似飞机/卫星轨迹，仅保留真流星。
             // 如需在成片中保留并手动勾选，可设 SF_KEEP_CRAFT=1。
             let keep_craft = std::env::var("SF_KEEP_CRAFT").map(|v| v == "1").unwrap_or(false);
-            if !keep_craft {
-                let (rm_n, rm_px) = satellite::revert_craft_trails(
+            let (rm_n, rm_px) = if keep_craft {
+                (0, 0)
+            } else {
+                satellite::revert_craft_trails(
                     store, p_img, before, p_meteor, p_weak, &mut trails, w,
-                )?;
+                )?
+            };
+            // diag 在实际删除之后写: effective/删除计数如实, 不写死 requested
+            r.line_diag.push_str(&craft_diag.summary_line(keep_craft, rm_n));
+            if !keep_craft {
                 if rm_n > 0 {
                     r.line_diag.push_str(&format!(
                         "已自动剔除疑似飞机/卫星轨迹: {} 条（{} px，如需保留可设 SF_KEEP_CRAFT=1）\n",
@@ -2911,6 +3008,17 @@ fn stack_aligned_inner(
             }
             satellite::record_delta(store, p_img, before, &mut trails, w)?;
             satellite::record_before(store, before, &mut trails, w, h)?;
+            // 加强作用于 p_img 并同步 delta: 静态图/预览/视频补丁
+            // (build_trail_patch keep侧) 共用同一增量。keep_craft 时
+            // trails 未删, 增益按原下标; 正常时按保留顺序对齐。
+            let enh_gains: Vec<f32> = if keep_craft { enh_gains_all.clone() } else {
+                enh_gains_all.iter().zip(&enh_keep)
+                    .filter(|(_, k)| **k).map(|(g, _)| *g).collect()
+            };
+            if opt.meteor_enhance != 0 {
+                satellite::apply_enhance(store, p_img, &mut trails, &enh_gains, w, &mut enh_diag)?;
+            }
+            r.line_diag.push_str(&enh_diag.summary_line());
             // D: 分类后保留口径与分类前检出数分开写, 避免「只保留 N 条」
             // 实际含待剔除飞行器的误读 (真机 116 DNG 趟 5 vs 4)。
             let n_craft = trails.iter().filter(|t| t.craft).count();

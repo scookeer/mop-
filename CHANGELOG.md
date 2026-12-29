@@ -1,3 +1,14 @@
+## v72.2.0 (versionCode 452, crate 6.16.0)
+- 筛片评分 (加强第2项): 相对高分位基线评分 (星数/FWHM/背景/椭圆度分项+权重明示), 保留/降权/排除三动作, 硬坏才排除, 薄云与 gradient_light 只降权不排除, 参考/流星/地景帧保护, 默认不自动删 (只评分标记 screen=1/screen_apply=0), 结果页一键排除/撤销下一趟应用; 原因标签签名优先+加权缺额归因, 不确定带 _approximate 明示近似; diag frame_score/frame_action/exclude_reason/score_baseline/screen_counts。
+- 流星加强: 仅可信轨迹 (置信=SNR+长度+孤立度, 硬门长>=90px/SNR>=6/conf>=0.60, 共线/craft 不加强), 分档增益弱2.8/中2.0/强1.5x 羽化源增量等比不硬染, 开关关闭/仅弱/全部默认关带说明, spec meteor_enhance 恒写防残留, diag requested/effective/条数/增益分布; 静态图与流星视频共用增量。
+- 存储治理: StorageGovernance 11 类占用统计 + 冷启动 purge (无任务在跑时调用并记 diag 占用行): 工作目录 v3/pano/timelapse 残留全清, share/selfcheck 24h, diag 上限 5MiB 保 last-diag, 历史缩略图留 20, mask 留 1; 检查点主凶治理: 任务终态立即删本任务 checkpoint 全目录 (bandstore 约 51B/px), 冷启动只留最近 1 个中断可续算 (超 7 天亦清), result 临时产物只留最近 1 趟, 中间产物总量上限 512MiB 触发全清 checkpoint/result/share; 用户成片永不自动删。
+- 验证见交付 REPORT.md (cargo 两档冷跑/Kotlin/JUnit/锚); 真机未验项按 CHECKLIST.md。
+
+## v72.1.0 (versionCode 451, crate 6.15.1)
+- 流星飞行器共线守卫: GAP 800->200 + 链>=3 (链=2 须高速且 gap<100) + 推进方向一致性 (最长单调子序列, 可跳离群首点); 35 条真流星保留 2->17/35, 真飞行器 7/7 删, 镇安 100 帧保留 9 零误伤变化, 漏检双段 diag 计数+速度分布 (镇安漏检 2 对速度 56/133)。diag effective 如实报实际删除数 (SF_KEEP_CRAFT=1 明示未删除), direction_unknown 拆已判定/真未知。
+- 静默失效防线第1项: requested/effective/reason 三件套清单 (diag/summary 共用), meteor_effective 改真实输出像素计数 (零输出 reason=no_meteor_output), drizzle 残留 scale 不再冒充 requested 且未生效清 0.00 (原因 conflict_hdr/conflict_partial/not_applied), 流星融合/流星雨视频两行默认同源同开, 校准帧在场未生效原因非空 (frames_present_not_applied/cfa_not_applied_legacy_fallback)。
+- 验证见交付 REPORT.md (cargo 两档冷跑/Kotlin/JUnit/锚); 真机未验项按 CHECKLIST.md。
+
 ## v72.0.0 (versionCode 450, crate 6.15.0)
 - 实时流星雨视频: 流星模式结果页生成 (不重跑堆栈), 干净底图+真实轨迹按帧序出现、0.32 秒画出、余迹衰减消退, 方向判定带贴边守卫, 飞行器排除, 无可用流星明确报错; diag 记 requested/effective/条数/方向统计。轨迹补丁 SFTR2 (兼容 SFTR1 读取)。
 - 星轨生长视频: 星轨模式结果页生成, 逐像素增长帧号揭示成图、结尾定格与成图逐像素一致, 帧数 <10 明确提示不生成。

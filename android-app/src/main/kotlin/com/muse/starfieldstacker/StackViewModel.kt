@@ -275,6 +275,9 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         val manifest = File(app.filesDir, "starstack_checkpoints/task_${id}.source")
         manifest.delete()
         File(manifest.parentFile, manifest.name + ".part").delete()
+        // 终态立即删本任务 checkpoint 全平面目录 (51B/px 主凶),
+        // 只保留中断未终态的最近一个供续算。
+        StorageGovernance.purgeTaskCheckpoint(app.filesDir, id)
     }
 
     /** 最近一次成功产物；失败/取消时清空。 */
@@ -551,6 +554,7 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             "fastMode" to opt.fastMode.toString(),
             "trailFade" to opt.trailFade.toString(),
             "trailGapFill" to opt.trailGapFill.toString(),
+            "meteorEnhance" to opt.meteorEnhance.toString(),
             "clipChromaGuard" to opt.clipChromaGuard.toString(),
             // v68.30: 深空档三项进快照 options, fingerprint() 对 options 全量哈希,
             // 故自动纳入检查点 request_fingerprint, 旧检查点不会误续算。
@@ -564,7 +568,14 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             // v70 Winsorized 拒绝进快照 (fingerprint 全量哈希纳入)
             "rejectWinsor" to opt.rejectWinsor.toString(),
             "calibCfa" to opt.calibCfa.toString(),
-            "biasSubtract" to opt.biasSubtract.toString()
+            "biasSubtract" to opt.biasSubtract.toString(),
+            // 筛片开关与三名单进快照 (fingerprint 全量哈希纳入),
+            // 中断后从头重处理不丢一键排除/撤销/流星帧免疫名单。
+            "screen" to opt.screen.toString(),
+            "screenApply" to opt.screenApply.toString(),
+            "screenExclude" to ScreenLogic.formatIndexList(opt.screenExclude),
+            "screenUndo" to ScreenLogic.formatIndexList(opt.screenUndo),
+            "screenProtect" to ScreenLogic.formatIndexList(opt.screenProtect)
         )
         return TaskRequestStore.Request(
             taskId = id,
@@ -671,6 +682,7 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             fastMode = bool("fastMode")
             trailFade = int("trailFade").coerceIn(0, 3)
             trailGapFill = int("trailGapFill").coerceIn(0, 3)
+            meteorEnhance = int("meteorEnhance").coerceIn(0, 2)
             clipChromaGuard = if (request.options.containsKey("clipChromaGuard")) bool("clipChromaGuard") else true
             darkSubtract = bool("darkSubtract")
             // 旧快照无键 = 深空档当时未启用, 保持关 (新默认开只对新任务生效)
@@ -682,6 +694,12 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             calibCfa = bool("calibCfa")
             // 旧快照无键 = 当时 CFA 恒减偏置, 恢复保持开
             biasSubtract = if (request.options.containsKey("biasSubtract")) bool("biasSubtract") else true
+            // 筛片: 旧快照无键走新默认 (只评分不自动删, 名单为空)
+            screen = if (request.options.containsKey("screen")) bool("screen") else true
+            screenApply = bool("screenApply")
+            screenExclude = ScreenLogic.parseIndexList(v["screenExclude"])
+            screenUndo = ScreenLogic.parseIndexList(v["screenUndo"])
+            screenProtect = ScreenLogic.parseIndexList(v["screenProtect"])
             excludeCircles = request.excludeCircles.map { c -> floatArrayOf(c[0], c[1], c[2]) }
             excludeAspect = request.excludeAspect
             calibDarkUris = request.darkUris.map { Uri.parse(it) }
