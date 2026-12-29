@@ -1,0 +1,32 @@
+# 锚点回归 CI: 合成样本自生成 -> sfcli -> md5 阻断检查。
+# 从 engine-tests.yml 拆出 anchor job 单独落地; engine tests 已有 build/nightly 在跑, 不重复。
+name: anchor
+on:
+  push:
+    paths:
+      - 'rust/**'
+      - '.github/**'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/**'
+jobs:
+  anchor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: build sfcli (release)
+        working-directory: rust
+        run: cargo build --locked --release --bin sfcli
+      - name: generate synthetic anchor sample
+        run: |
+          python3 -m pip install numpy
+          python3 .github/gen_anchor_sample.py
+      - name: run sfcli on synthetic sample
+        run: rust/target/release/sfcli run runs/synth/spec.txt runs/synth/result.txt
+      - name: anchor regression (blocking)
+        run: python3 .github/anchor_check.py runs
