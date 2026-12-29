@@ -1691,6 +1691,11 @@ fn lin_options(spec: &Spec) -> LinOptions {
     opt.clip_reconstruct = spec.get_bool("clip_reconstruct", true);
     opt.spike_clean = spec.get_bool("spike_clean", true);
     opt.gradient_level = spec.get_i32("gradient_level", 1).clamp(0, 2);
+    // 背景梯度提取默认关; spec 显式为准, env 仅缺键时主机 A/B。
+    opt.bg_extract = match spec.get("bg_extract") {
+        Some(_) => spec.get_bool("bg_extract", false),
+        None => std::env::var("SF_BG_EXTRACT").map(|v| v == "1").unwrap_or(false),
+    };
     opt.denoise_level = spec.get_i32("denoise_level", 0).clamp(0, 2); // v68.24 默认轻档
     opt.meteor_star_veto = spec.get_bool("meteor_star_veto", true);
     opt.meteor_sky_strict = spec.get_bool("meteor_sky_strict", true);
@@ -3932,6 +3937,10 @@ fn finish_linear(
     result.set("score_baseline", if r.score_baseline.is_empty() { "na" } else { &r.score_baseline });
     result.set("screen_counts", if r.screen_counts.is_empty() { "na" } else { &r.screen_counts });
     result.set("screen_undo", &r.screen_undo_diag);
+    // 背景提取 diag 恒写 (未请求 requested=0, 不靠缺键猜)
+    result.set_i64("bg_extract_requested", if r.bg_extract_requested { 1 } else { 0 });
+    result.set_i64("bg_extract_effective", if r.bg_extract_effective { 1 } else { 0 });
+    result.set("bg_extract_diag", if r.bg_extract_diag.is_empty() { "na" } else { &r.bg_extract_diag });
     result.set_i64("hdr_requested", if r.hdr_requested { 1 } else { 0 });
     result.set_i64("hdr_effective", if r.hdr_effective { 1 } else { 0 });
     result.set("hdr_groups_b64", &b64_encode(r.hdr_groups.as_bytes()));

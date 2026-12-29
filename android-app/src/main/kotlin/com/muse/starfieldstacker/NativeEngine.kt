@@ -309,6 +309,8 @@ class NativeEngine {
             // reject_winsor 同理恒写 0/1: Rust 侧经 SF_REJECT_MODE
             // 环境变量生效, 关时写 0 钉死防同进程上一趟残留。
             sb.append("reject_winsor=").append(if (o.rejectWinsor) 1 else 0).append('\n')
+            // 背景提取恒写钉死 (默认关 0), 防 env/残留静默生效或不生效
+            sb.append("bg_extract=").append(if (o.bgExtract) 1 else 0).append('\n')
             // calib_cfa 恒写 0/1 (默认开有帧触发; 0=legacy/无帧跳过)
             sb.append("calib_cfa=").append(if (o.calibCfa) 1 else 0).append('\n')
             // 界面意图恒写: calib_cfa 已被无帧门控, 对账 requested 用意图键
@@ -783,6 +785,7 @@ class NativeEngine {
         @JvmField var toneDeepsky: Boolean = false
         /** Winsorized 离群拒绝 (高级选项, 默认关=legacy 保锚)。 */
         @JvmField var rejectWinsor: Boolean = false
+        @JvmField var bgExtract: Boolean = false
         /** CFA 拜耳域校准 (界面默认开, MainActivity 有帧才置 true)。 */
         @JvmField var calibCfa: Boolean = false
         /** 界面 CFA 意图 (无帧门控前); 对账 requested 用, spec 恒写。 */

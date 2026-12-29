@@ -172,6 +172,17 @@ object EffectiveChecklist {
                 "注入 ${result["meteor_changed"] ?: "?"}px · 弱信号保留 ${result["weak_kept"] ?: "?"} 段"
             )
         }
+        // 背景提取 (默认关, requested/effective 引擎同口径)
+        run {
+            val requested = result["bg_extract_requested"] ?: req("bg_extract", "0")
+            val eff = result["bg_extract_effective"]
+            if (eff == null) out += missing("bg_extract", "背景梯度提取", requested, "bg_extract_effective")
+            else out += Entry(
+                "bg_extract", "背景梯度提取", requested, eff,
+                if (requested == "1" && eff != "1") "not_applied" else "",
+                result["bg_extract_diag"] ?: ""
+            )
+        }
         // TIFF 口径 (非 TIFF 输入引擎恒写 not_applicable)
         run {
             val requested = result["tiff_domain_requested"] ?: req("tiff_domain", "auto")

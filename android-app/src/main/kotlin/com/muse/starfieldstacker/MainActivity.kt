@@ -2883,6 +2883,7 @@ class MainActivity : ComponentActivity() {
         opt.darkSubtract = effective.darkSubtract
         opt.toneDeepsky = effective.toneDeepsky
         opt.rejectWinsor = effective.rejectWinsor
+        opt.bgExtract = effective.bgExtract
         // v71: CFA 默认开但只在选了校准帧时触发; 无帧自动跳过
         // (spec 仍恒写 calib_cfa=0, 不报错、不静默假装校准)。
         opt.calibCfaRequested = effective.calibCfa

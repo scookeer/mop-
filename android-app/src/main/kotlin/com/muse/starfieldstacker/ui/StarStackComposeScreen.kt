@@ -1322,6 +1322,9 @@ Text("校准帧在第①步选图页的折叠槽里选（暗/偏/平各显张数
         }
         if (selectedMode.supportsRawFrameQuality) {
             HorizontalDivider(Modifier.padding(vertical = 6.dp), color = StarPalette.Border)
+            ToggleRow("背景梯度提取", "bg_extract", state, onBooleanOption,
+                description = "关（默认）：成片与既往版本一致。开：多项式+RBF 提取并扣除背景梯度（光污染/月光渐变），星云与星点保留；摘要明示 requested/effective。",
+                enabled = !locked)
             ToggleRow("Winsorized 离群拒绝（实验）", "reject_winsor", state, onBooleanOption,
                 description = "关（默认）：旧单遍 σ 截断，成片与既往版本一致。开：迭代 Winsorized 中心/分通道 σ 再拒绝，强离群（卫星/飞机轨迹）拒绝更干净、误拒大降，但全量验证弱星峰计数下降（M45 prom40 188→165）、耗时增加（Pass B 多读 2 趟帧），收益未定版。",
                 warning = if (state.options["reject_winsor"] == true)

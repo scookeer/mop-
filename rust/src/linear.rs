@@ -192,6 +192,9 @@ pub struct LinOptions {
     pub checkpoint_interval_secs: u64,
     /// 去光污染强度 0 轻 / 1 标准 / 2 强 (纯天空、流星模式)。
     pub gradient_level: i32,
+    /// 背景梯度提取 (spec bg_extract=1 / env SF_BG_EXTRACT): 多项式+RBF
+    /// 稳健拟合扣残差梯度, 保星云。默认关, 关时逐字节不变。
+    pub bg_extract: bool,
     /// 降噪强度 0 轻 / 1 标准 / 2 强 (强档不保护暗星)。
     pub denoise_level: i32,
     /// Stable fingerprint combining request parameters and source-content manifest.
@@ -296,6 +299,7 @@ impl Default for LinOptions {
             checkpoint_dir: None,
             checkpoint_interval_secs: 60,
             gradient_level: 1,
+            bg_extract: false,
             denoise_level: 0, // v68.24: 默认轻档保细节 (旧默认 1)
             checkpoint_fingerprint: String::new(),
             space_reserved_bytes: 0,
@@ -767,6 +771,10 @@ pub struct LinResult {
     pub score_baseline: String,
     pub screen_counts: String,
     pub screen_undo_diag: String,
+    /// 背景提取 diag (恒写): requested/effective + 格数/修正/平坦度。
+    pub bg_extract_requested: bool,
+    pub bg_extract_effective: bool,
+    pub bg_extract_diag: String,
 }
 
 impl Default for LinResult {
@@ -878,6 +886,9 @@ impl Default for LinResult {
             score_baseline: String::new(),
             screen_counts: String::new(),
             screen_undo_diag: String::new(),
+            bg_extract_requested: false,
+            bg_extract_effective: false,
+            bg_extract_diag: String::new(),
         }
     }
 }
@@ -1057,6 +1068,10 @@ fn stack_aligned(
     } else {
         opt.interp_kernel.name().to_string()
     };
+    r.bg_extract_requested = opt.bg_extract;
+    if opt.bg_extract {
+        r.bg_extract_diag = "not_applied".to_string();
+    }
     r.frame_sources = (0..n).map(|i| src.source_label(i).to_string()).collect();
     r.rendered_input = (0..n).all(|i| !src.is_raw(i) && !src.is_linear_data(i));
     let mut sum = String::new();
@@ -1341,6 +1356,13 @@ fn summary_phase(
     }
     if opt.deepsky {
         sum.push_str("深空档: 弱星云调性拉伸 + 背景只做粗网格拉平 (跳过 256px 天光减除, 防星云被当背景扣除)\n");
+    }
+    if opt.bg_extract {
+        sum.push_str(&format!(
+            "背景梯度提取: requested=1 effective={} ({})\n",
+            if r.bg_extract_effective { 1 } else { 0 },
+            r.bg_extract_diag
+        ));
     }
     if !landscape && opt.remove_gradient && opt.sky_flatten {
         sum.push_str(&format!(
@@ -3295,7 +3317,7 @@ fn stack_aligned_inner(
         if let Ok(path) = std::env::var("SF_DUMP_MASK_FINAL") {
             dump_mask_plane_s(store, p_mask, w, h, &path);
         }
-        if opt.remove_gradient {
+        if opt.remove_gradient || opt.bg_extract {
             report(prog, acc.valid, n, "正在去除光污染梯度…");
             let t_fl = std::time::Instant::now();
             // R57: 地景模式梯度拉平权重在地平线以上 6% 画高内 smoothstep 渐隐到 0，
@@ -3320,7 +3342,15 @@ fn stack_aligned_inner(
                 }
                 p
             };
-            posts::flatten_sky_gradient_s(store, p_img, p_flat_mask, w, h, p_fg_post)?;
+            if opt.remove_gradient {
+                posts::flatten_sky_gradient_s(store, p_img, p_flat_mask, w, h, p_fg_post)?;
+            }
+            if opt.bg_extract {
+                let d = posts::bg_extract_s(store, p_img, p_flat_mask, w, h)?;
+                r.bg_extract_requested = true;
+                r.bg_extract_effective = d.effective;
+                r.bg_extract_diag = d.to_diag_string();
+            }
             if p_flat_mask != p_mask {
                 store.free_plane(p_flat_mask);
             }
@@ -3501,6 +3531,13 @@ fn stack_aligned_inner(
             }
             t_flat += t_fl.elapsed().as_secs_f64();
             r.flatten_max_corr = flat_corr;
+        }
+        if opt.bg_extract {
+            report(prog, acc.valid, n, "正在提取背景梯度…");
+            let d = posts::bg_extract_s(store, p_img, -1, w, h)?;
+            r.bg_extract_requested = true;
+            r.bg_extract_effective = d.effective;
+            r.bg_extract_diag = d.to_diag_string();
         }
         dump_stage_s(store, p_img, w, h, "3_flat");
         if opt.mw_enhance != MW_OFF {

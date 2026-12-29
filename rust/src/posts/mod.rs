@@ -14,6 +14,7 @@ pub type PRes<T> = SRes<T>;
 pub mod params;
 
 mod background;
+mod bgextract;
 mod band;
 mod chroma;
 mod finish;
@@ -28,6 +29,7 @@ mod tone;
 mod tests;
 
 pub use background::*;
+pub use bgextract::*;
 pub use band::*;
 pub use chroma::*;
 pub use finish::*;

@@ -41,7 +41,7 @@ class EffectiveChecklistTest {
 
     @Test fun allOffTriplesComplete() {
         val entries = EffectiveChecklist.build(baseSpec(), baseResult())
-        assertEquals(11, entries.size)
+        assertEquals(12, entries.size)
         entries.forEach {
             assertTrue(it.requested.isNotEmpty())
             assertTrue(it.effective.isNotEmpty())

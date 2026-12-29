@@ -32,6 +32,8 @@ internal data class EffectivePhotographyOptions(
     val drizzleScale: Float,
     /** drizzle drop 边长 pixfrac (0.6..1.0)。 */
     val drizzlePixfrac: Float,
+    /** 背景提取 (默认关); 星点对齐模式生效。 */
+    val bgExtract: Boolean,
     val horizon: Float
 )
 
@@ -87,6 +89,7 @@ internal object PhotographyWorkflowPolicy {
             drizzlePixfrac = listOf(0.6f, 0.7f, 0.8f, 0.9f, 1.0f)[
                 (choices["drizzle_pixfrac"] ?: 1).coerceIn(0, 4)
             ],
+            bgExtract = aligned && (options["bg_extract"] ?: false),
             horizon = if (mode.usesHorizonMask) state.horizon.coerceIn(0f, 1f) else 0.5f
         )
     }
