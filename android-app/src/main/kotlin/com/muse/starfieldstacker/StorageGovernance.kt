@@ -76,6 +76,75 @@ object StorageGovernance {
         return freed
     }
 
+    /** 目录内文件最新 mtime (目录 mtime 会被建子目录刷新, 不代表任务新旧)。 */
+    private fun newestMtime(dir: File): Long =
+        dir.walkTopDown().filter { it.isFile }
+            .maxOfOrNull { it.lastModified() } ?: dir.lastModified()
+
+    /** checkpoint 任务目录 (task_<id>), 按内含文件最新 mtime 新到旧。 */
+    fun checkpointDirs(filesDir: File): List<File> =
+        File(filesDir, "starstack_checkpoints").listFiles()
+            ?.filter { it.isDirectory && it.name.startsWith("task_") }
+            ?.sortedByDescending { newestMtime(it) } ?: emptyList()
+
+    /** 已有 checkpoint 目录中的最大 taskId (跨进程 taskId 种子, 防目录碰撞)。 */
+    fun maxCheckpointTaskId(filesDir: File): Long =
+        checkpointDirs(filesDir).mapNotNull {
+            it.name.removePrefix("task_").toLongOrNull()
+        }.maxOrNull() ?: 0L
+
+    /**
+     * checkpoint 只留最近 1 个 (中断可续算), 其余全清 + 孤儿 .source 清理。
+     * cutoffMs 之后新建/更新的目录视为竞态中的新任务, 不删不计数
+     * (冷启动 purge 异步线程与用户立即开新任务的竞态保护)。
+     */
+    fun purgeCheckpointsKeepLatest(
+        filesDir: File, nowMs: Long, cutoffMs: Long = Long.MAX_VALUE
+    ): Long {
+        var freed = 0L
+        val ckpts = checkpointDirs(filesDir).filter { newestMtime(it) <= cutoffMs }
+        ckpts.drop(1).forEach { freed += deleteTree(it) }
+        ckpts.firstOrNull()?.let {
+            if (nowMs - newestMtime(it) > CHECKPOINT_TTL_MS) freed += deleteTree(it)
+        }
+        File(filesDir, "starstack_checkpoints").listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".source") &&
+                it.lastModified() <= cutoffMs }
+            ?.forEach { f ->
+                val taskDir = File(f.parentFile, f.name.removeSuffix(".source"))
+                if (!taskDir.exists()) { val l = f.length(); if (f.delete()) freed += l }
+            }
+        return freed
+    }
+
+    /**
+     * 会话内有界 (每趟终态调用): 旧版总量上限只在冷启动 purge 检查,
+     * 连跑不重启时中断残留 checkpoint 永远不清 (终态只删本趟)。
+     * 本函数: checkpoint 只留最近 1 个、result 只留最近 1 趟、
+     * share 只留最近 1 个; 中间产物仍超上限时连最近 checkpoint 一并清
+     * (与冷启动口径一致; 单个 24MP checkpoint 约 1.24GB 本身超上限,
+     * 保留它与 512MiB 上限不可兼得, 上限优先)。
+     */
+    fun enforceSessionBound(cacheDir: File, filesDir: File): Long {
+        var freed = 0L
+        try {
+            val now = System.currentTimeMillis()
+            freed += purgeCheckpointsKeepLatest(filesDir, now)
+            freed += purgeResultTemps(cacheDir, keepRuns = 1)
+            freed += pruneShareArtifacts(cacheDir, null)
+            val intermediate = usage(cacheDir, filesDir)
+                .filter { it.name !in setOf("spcc", "skyseg_ncnn") }
+                .sumOf { it.bytes }
+            if (intermediate > INTERMEDIATE_CAP_BYTES) {
+                freed += purgeDirContents(File(filesDir, "starstack_checkpoints"))
+                freed += purgeResultTemps(cacheDir, keepRuns = 0)
+                freed += purgeDirContents(File(cacheDir, "share"))
+            }
+        } catch (_: Throwable) {
+        }
+        return freed
+    }
+
     /** result 临时产物只留最近 1 趟 (按文件名前缀分组)。 */
     fun purgeResultTemps(cacheDir: File, keepRuns: Int = 1): Long {
         val dir = File(cacheDir, "starfield-v3")
@@ -131,7 +200,8 @@ object StorageGovernance {
     fun purge(cacheDir: File, filesDir: File, nowMs: Long = System.currentTimeMillis()): Report {
         var freed = 0L
         try {
-            freed += FrameIo.purgeStaleWork(cacheDir)
+            // cutoff: purge 启动后新建的文件属竞态中的新任务, 一律不删
+            freed += FrameIo.purgeStaleWork(cacheDir, cutoffMs = nowMs)
             freed += purgeDirContents(File(cacheDir, "starfield-pano"))
             freed += purgeDirContents(File(cacheDir, "starfield-timelapse"))
             // share/selfcheck 超 24h 清 (按内含文件最新 mtime 判,
@@ -161,19 +231,7 @@ object StorageGovernance {
             }
             // 检查点只留最近 1 个中断可续算, 其余全清 (含过期);
             // 每趟新 taskId 目录是占用暴涨主凶 (51B/px)。
-            val ckpts = File(filesDir, "starstack_checkpoints").listFiles()
-                ?.filter { it.isDirectory && it.name.startsWith("task_") }
-                ?.sortedByDescending { it.lastModified() } ?: emptyList()
-            ckpts.drop(1).forEach { freed += deleteTree(it) }
-            ckpts.firstOrNull()?.let {
-                if (nowMs - it.lastModified() > CHECKPOINT_TTL_MS) freed += deleteTree(it)
-            }
-            File(filesDir, "starstack_checkpoints").listFiles()
-                ?.filter { it.isFile && it.name.endsWith(".source") }
-                ?.forEach { f ->
-                    val taskDir = File(f.parentFile, f.name.removeSuffix(".source"))
-                    if (!taskDir.exists()) { val l = f.length(); if (f.delete()) freed += l }
-                }
+            freed += purgeCheckpointsKeepLatest(filesDir, nowMs, cutoffMs = nowMs)
             // result 临时产物只留最近 1 趟
             freed += purgeResultTemps(cacheDir, keepRuns = 1)
             // share 打包/延时成片/selfcheck zip 各只留最近 1 个
@@ -183,7 +241,9 @@ object StorageGovernance {
                 .filter { it.name !in setOf("spcc", "skyseg_ncnn") }
                 .sumOf { it.bytes }
             if (intermediate > INTERMEDIATE_CAP_BYTES) {
-                freed += purgeDirContents(File(filesDir, "starstack_checkpoints"))
+                checkpointDirs(filesDir)
+                    .filter { newestMtime(it) <= nowMs }
+                    .forEach { freed += deleteTree(it) }
                 freed += purgeResultTemps(cacheDir, keepRuns = 0)
                 freed += purgeDirContents(File(cacheDir, "share"))
             }

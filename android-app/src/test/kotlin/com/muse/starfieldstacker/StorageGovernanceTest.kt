@@ -57,6 +57,97 @@ class StorageGovernanceTest {
         root.deleteRecursively()
     }
 
+    private fun sparse(f: File, bytes: Long, mtime: Long) {
+        f.parentFile?.mkdirs()
+        java.io.RandomAccessFile(f, "rw").use { it.setLength(bytes) }
+        f.setLastModified(mtime)
+    }
+
+    @Test fun sessionBoundMultiRunNetGrowth() {
+        // 会话内连跑不重启: 每趟终态删本趟 + enforceSessionBound。
+        // 每趟另留一个中断残留 checkpoint (进程被杀口径, 无终态删除),
+        // 旧版只在冷启动清, 会话内无限累积; 新版须有界。
+        val root = Files.createTempDirectory("storage-session").toFile()
+        val cache = File(root, "cache"); val files = File(root, "files")
+        val now = 1_700_000_000_000L
+        val ckptBytes = 200L * 1024 * 1024 // 单趟 checkpoint 量级 (稀疏)
+        var totalRun5 = -1L
+        for (run in 0 until 10) {
+            val t = now + run * 3_600_000L
+            // 本趟 checkpoint (终态删除) + 中断残留 checkpoint
+            sparse(File(files, "starstack_checkpoints/task_$run/native/linear.bandstore"),
+                ckptBytes, t)
+            sparse(File(files, "starstack_checkpoints/task_${100 + run}/native/linear.bandstore"),
+                ckptBytes, t + 1)
+            write(File(cache, "starfield-v3/result${run}.argb"), 12_000_000, t)
+            write(File(cache, "share/run$run/share.zip"), 200_000, t)
+            StorageGovernance.purgeTaskCheckpoint(files, run.toLong())
+            StorageGovernance.enforceSessionBound(cache, files)
+            val dirs = StorageGovernance.checkpointDirs(files)
+            assertTrue("checkpoint 目录有界 run=$run dirs=${dirs.size}", dirs.size <= 1)
+            val usage = StorageGovernance.usage(cache, files).associateBy { it.name }
+            assertTrue("checkpoint 字节有界 run=$run",
+                usage["starstack_checkpoints"]!!.bytes <= ckptBytes)
+            val total = usage.values.sumOf { it.bytes }
+            if (run == 5) totalRun5 = total
+            if (run == 9) {
+                assertTrue("连跑净增有界 run9=$total run5=$totalRun5",
+                    total <= totalRun5 + 1_000_000)
+            }
+        }
+        root.deleteRecursively()
+    }
+
+    @Test fun coldPurgeCapDeletesOversizeSingleCheckpoint() {
+        // 单个 24MP checkpoint 约 1.24GB 本身超 512MiB 上限:
+        // 冷启动 purge 上限优先, 连最近 1 个一并清 (续算窗口让位于上限)。
+        val root = Files.createTempDirectory("storage-cap").toFile()
+        val cache = File(root, "cache"); val files = File(root, "files")
+        val now = 1_700_000_000_000L
+        sparse(File(files, "starstack_checkpoints/task_3/native/linear.bandstore"),
+            600L * 1024 * 1024, now)
+        File(files, "starstack_checkpoints/task_3/native").setLastModified(now)
+        File(files, "starstack_checkpoints/task_3").setLastModified(now)
+        val report = StorageGovernance.purge(cache, files, now)
+        assertEquals(0, StorageGovernance.checkpointDirs(files).size)
+        assertTrue("freed 含超上限 checkpoint", report.freedBytes >= 600L * 1024 * 1024)
+        root.deleteRecursively()
+    }
+
+    @Test fun purgeCutoffProtectsRacingNewTask() {
+        // 冷启动 purge 异步线程竞态: cutoff 后新建的 checkpoint 不删。
+        val root = Files.createTempDirectory("storage-cutoff").toFile()
+        val cache = File(root, "cache"); val files = File(root, "files")
+        val now = 1_700_000_000_000L
+        sparse(File(files, "starstack_checkpoints/task_1/native/linear.bandstore"),
+            10_000_000, now - 3_600_000)
+        File(files, "starstack_checkpoints/task_1").setLastModified(now - 3_600_000)
+        sparse(File(files, "starstack_checkpoints/task_2/native/linear.bandstore"),
+            10_000_000, now - 3_500_000)
+        File(files, "starstack_checkpoints/task_2").setLastModified(now - 3_500_000)
+        val racing = File(files, "starstack_checkpoints/task_3/native/linear.bandstore")
+        sparse(racing, 10_000_000, now + 60_000)
+        racing.parentFile.setLastModified(now + 60_000)
+        File(files, "starstack_checkpoints/task_3").setLastModified(now + 60_000)
+        StorageGovernance.purge(cache, files, now)
+        assertTrue("竞态新任务 checkpoint 保留", racing.exists())
+        // cutoff 前只留最近 1 个 (task_2) + 竞态新任务 task_3
+        assertEquals(2, StorageGovernance.checkpointDirs(files).size)
+        assertTrue(!File(files, "starstack_checkpoints/task_1").exists())
+        root.deleteRecursively()
+    }
+
+    @Test fun maxCheckpointTaskIdSeed() {
+        val root = Files.createTempDirectory("storage-seed").toFile()
+        val files = File(root, "files")
+        assertEquals(0L, StorageGovernance.maxCheckpointTaskId(files))
+        write(File(files, "starstack_checkpoints/task_7/native/x"), 1, 1L)
+        write(File(files, "starstack_checkpoints/task_3/native/x"), 1, 1L)
+        write(File(files, "starstack_checkpoints/task_abc/native/x"), 1, 1L)
+        assertEquals(7L, StorageGovernance.maxCheckpointTaskId(files))
+        root.deleteRecursively()
+    }
+
     @Test fun pruneShareArtifactsSessionBounded() {
         // v72.3.1: 会话内连跑不重启, 每趟打包后即时清理须有界
         val root = Files.createTempDirectory("storage-share").toFile()

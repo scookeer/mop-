@@ -885,7 +885,7 @@ class NativeEngine {
         @JvmField var jobKind: String = "stack"
         /** 彗星双栈: 自动定位彗核 (首末帧 DoG 弥散峰)。 */
         @JvmField var cometAuto: Boolean = true
-        /** 彗星蒙版半径 px; 0 = 引擎默认 (短边 5%)。 */
+        /** 彗星蒙版半径 px; 恒 0 = 自动 (引擎短边 5%), UI 无入口不可调。 */
         @JvmField var cometRadius: Float = 0f
         @JvmField var cometAdaptive: Boolean = false
         /** 窄带 palette: sho/hoo/hso; 空 = 引擎按组自动。 */

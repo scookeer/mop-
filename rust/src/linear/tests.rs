@@ -578,10 +578,31 @@ mod v37_sigma_clip_safety_tests {
         let sigma = [0.02f32];
         let mut sr = [0.0f32]; let mut sg = [0.0f32]; let mut sb = [0.0f32];
         let mut sw = [0.0f32]; let mut count = [0u16];
-        clip_sample(&mean, &mean, &mean, &sigma, &mut sr, &mut sg, &mut sb, &mut sw, &mut count, 0, 1.0, f32::NAN, 0.25, 0.25, 2.5);
+        clip_sample(&mean, &mean, &mean, &sigma, &mut sr, &mut sg, &mut sb, &mut sw, &mut count, 0, 1.0, f32::NAN, 0.25, 0.25, 2.5, true);
         assert_eq!(sw[0], 0.0); assert_eq!(count[0], 0);
-        clip_sample(&mean, &mean, &mean, &sigma, &mut sr, &mut sg, &mut sb, &mut sw, &mut count, 0, f32::INFINITY, 0.25, 0.25, 0.25, 2.5);
+        clip_sample(&mean, &mean, &mean, &sigma, &mut sr, &mut sg, &mut sb, &mut sw, &mut count, 0, f32::INFINITY, 0.25, 0.25, 0.25, 2.5, true);
         assert_eq!(sw[0], 0.0); assert_eq!(count[0], 0);
+    }
+
+    #[test]
+    fn chroma_guard_off_keeps_pure_red_that_guard_on_rejects() {
+        // 纯红增量 0.09: 亮度增量 0.027 < 2.5*0.02 过亮度门,
+        // 单通道 0.09 > 2.5*1.35*0.02=0.0675, 仅色度门能拒。
+        let mean = [0.25f32]; let sigma = [0.02f32];
+        for (guard, kept) in [(true, false), (false, true)] {
+            let (mut sr, mut sg, mut sb, mut sw, mut cnt) =
+                ([0f32], [0f32], [0f32], [0f32], [0u16]);
+            assert_eq!(clip_sample(&mean, &mean, &mean, &sigma,
+                &mut sr, &mut sg, &mut sb, &mut sw, &mut cnt,
+                0, 1.0, 0.34, 0.25, 0.25, 2.5, guard), kept, "legacy guard={guard}");
+            let cen = [vec![0.25f32], vec![0.25], vec![0.25]];
+            let sig = [vec![0.02f32], vec![0.02], vec![0.02], vec![0.02]];
+            let (mut sr, mut sg, mut sb, mut sw, mut cnt) =
+                ([0f32], [0f32], [0f32], [0f32], [0u16]);
+            assert_eq!(clip_sample_winsor(&cen, &sig,
+                &mut sr, &mut sg, &mut sb, &mut sw, &mut cnt,
+                0, 1.0, 0.34, 0.25, 0.25, 2.5, guard), kept, "winsor guard={guard}");
+        }
     }
 
     #[test]
@@ -590,9 +611,9 @@ mod v37_sigma_clip_safety_tests {
         let sigma = [0.02f32];
         let mut sr = [0.0f32]; let mut sg = [0.0f32]; let mut sb = [0.0f32];
         let mut sw = [0.0f32]; let mut count = [0u16];
-        clip_sample(&mean, &mean, &mean, &sigma, &mut sr, &mut sg, &mut sb, &mut sw, &mut count, 0, 1.0, 0.26, 0.26, 0.26, 2.5);
+        clip_sample(&mean, &mean, &mean, &sigma, &mut sr, &mut sg, &mut sb, &mut sw, &mut count, 0, 1.0, 0.26, 0.26, 0.26, 2.5, true);
         assert_eq!(count[0], 1); assert_eq!(sw[0], 1.0);
-        clip_sample(&mean, &mean, &mean, &sigma, &mut sr, &mut sg, &mut sb, &mut sw, &mut count, 0, 1.0, 0.95, 0.95, 0.95, 2.5);
+        clip_sample(&mean, &mean, &mean, &sigma, &mut sr, &mut sg, &mut sb, &mut sw, &mut count, 0, 1.0, 0.95, 0.95, 0.95, 2.5, true);
         assert_eq!(count[0], 1); assert_eq!(sw[0], 1.0);
         assert!(sr[0].is_finite() && sg[0].is_finite() && sb[0].is_finite());
     }
@@ -1521,7 +1542,7 @@ mod phase1_tests {
         let mut cnt = [0u16];
         for _ in 0..300 {
             clip_sample(&m, &m, &m, &sig, &mut sr, &mut sg, &mut sb, &mut sw, &mut cnt,
-                        0, 1.0, 0.10, 0.10, 0.10, 2.5);
+                        0, 1.0, 0.10, 0.10, 0.10, 2.5, true);
         }
         assert_eq!(cnt[0], 300);
         assert!((sr[0] / sw[0] - 0.10).abs() < 1e-6);
@@ -1638,7 +1659,7 @@ mod b07_variance_winsor_tests {
         let mut kept = 0usize;
         for s in samples {
             if clip_sample_winsor(&cen_v, &sig_v, &mut sr, &mut sg, &mut sb, &mut sw,
-                                  &mut cnt, 0, 1.0, s[0], s[1], s[2], 2.5) {
+                                  &mut cnt, 0, 1.0, s[0], s[1], s[2], 2.5, true) {
                 kept += 1;
             }
         }
@@ -1668,7 +1689,7 @@ mod b07_variance_winsor_tests {
         let mut legacy_kept = 0;
         for s in &samples {
             if clip_sample(&m, &m, &m, &sgma, &mut sr, &mut sg, &mut sb, &mut sw,
-                           &mut cnt, 0, 1.0, s[0], s[1], s[2], 2.5) {
+                           &mut cnt, 0, 1.0, s[0], s[1], s[2], 2.5, true) {
                 legacy_kept += 1;
             }
         }
@@ -1710,7 +1731,7 @@ mod b07_variance_winsor_tests {
         let mut cnt = [0u16];
         for _ in 0..300 {
             assert!(clip_sample_winsor(&cen, &sig, &mut sr, &mut sg, &mut sb, &mut sw,
-                                       &mut cnt, 0, 1.0, 0.10, 0.10, 0.10, 2.5));
+                                       &mut cnt, 0, 1.0, 0.10, 0.10, 0.10, 2.5, true));
         }
         assert_eq!(cnt[0], 300);
     }

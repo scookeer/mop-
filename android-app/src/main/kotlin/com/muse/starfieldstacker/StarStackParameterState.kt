@@ -118,7 +118,7 @@ data class StarStackParameterState(
         val defaultOptions = mapOf(
             "gradient" to true, "meteor" to true, "purity" to true, "fast" to false,
             "ground_denoise" to true, "quality_reject" to false, "quality_weight" to false,
-            "normalize_bg" to false, "exposure_match" to false, "hdr_bracket" to false,
+            "normalize_bg" to true, "exposure_match" to false, "hdr_bracket" to false, // 默认开对齐引擎恒开 (旧存档已存 false 保持原选择, 关时明示恒开)
             // v68.30 深空档: 主暗场相减默认关 (需暗场/偏置帧, 开而无帧引擎明确报错);
             // 深空调性默认开, 但仅纯天空 (深空) 模式生效 (Policy 门控), 地景默认不变。
             "dark_subtract" to false, "tone_deepsky" to true,

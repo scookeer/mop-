@@ -136,7 +136,16 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
     @Volatile var progressLogLines: List<String> = emptyList()
         private set
 
-    private val taskIdGen = AtomicLong(0L)
+    // taskId 跨进程种子: 旧版每进程从 1 重数, 新进程新任务会撞上
+    // 中断残留的 task_<id> 目录 (身份指纹不符致 checkpoint 不可用,
+    // 终态删除还会误删可续算的旧目录)。以已有目录最大 id 与
+    // 中断任务 id 为种子, 保证单调不碰撞。
+    private val taskIdGen = AtomicLong(
+        maxOf(
+            StorageGovernance.maxCheckpointTaskId(app.filesDir),
+            interruptedTask?.taskId ?: 0L
+        )
+    )
     private val cancelRequested = AtomicBoolean(false)
 
     @Volatile
@@ -277,10 +286,21 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         File(manifest.parentFile, manifest.name + ".part").delete()
         // 终态立即删本任务 checkpoint 全平面目录 (51B/px 主凶),
         // 只保留中断未终态的最近一个供续算。
-        StorageGovernance.purgeTaskCheckpoint(app.filesDir, id)
+        val freedOwn = StorageGovernance.purgeTaskCheckpoint(app.filesDir, id)
         // v72.3.1: result 临时产物每趟终态只留最近1趟 (旧版仅冷启动,
         // 连跑 starfield-v3 累积 160MB/31文件)。当前趟 mtime 最新保留。
         StorageGovernance.purgeResultTemps(app.cacheDir, keepRuns = 1)
+        // 会话内有界: 中断残留 checkpoint 与总量上限旧版只在冷启动
+        // 检查, 连跑不重启永不触发; 每趟终态执法一次。
+        val freedBound = StorageGovernance.enforceSessionBound(app.cacheDir, app.filesDir)
+        val remaining = StorageGovernance.usage(app.cacheDir, app.filesDir)
+            .firstOrNull { it.name == "starstack_checkpoints" }
+        CrashLog.mark(
+            "终态存储治理 task=$id freedOwn=${freedOwn}B freedBound=${freedBound}B " +
+                "checkpoint剩余=${remaining?.bytes ?: -1}B/" +
+                "${StorageGovernance.checkpointDirs(app.filesDir).size}目录"
+        )
+        DiagDump.appendStorageFinal()
     }
 
     /** 最近一次成功产物；失败/取消时清空。 */

@@ -688,9 +688,20 @@ fn apply_global_contrast(
     for j in 0..sn {
         y[j] = 0.299 * dch[0][j] + 0.587 * dch[1][j] + 0.114 * dch[2][j];
     }
+    // 亮小方框修复: blur256 前把亮度钳到 med+cap。扩展银河带
+    // (y-med ~12) 不受影响, 亮星云核心 (y-med >> cap) 不再经
+    // 盒模糊足迹摊成方形台座。SF_LC_YCAP<=0 回旧口径。
+    // 深空档强钳 (8), 非深空温和钳 (16, 锚点逐字节不变实测)。
+    let ycap = pp.tone.lc_ycap.unwrap_or(if ds { 8.0 } else { 0.0 });
+    let y_blur: Vec<f32> = if ycap > 0.0 {
+        let cap = (y_med + ycap) as f32;
+        y.iter().map(|&v| v.min(cap)).collect()
+    } else {
+        y.clone()
+    };
     let yb = if fg_w.len() == sn {
         // 前景加权模糊: blur(y*w)/blur(w), 前景不进参照
-        let yw: Vec<f32> = y.iter().zip(fg_w.iter()).map(|(&a, &b)| a * b).collect();
+        let yw: Vec<f32> = y_blur.iter().zip(fg_w.iter()).map(|(&a, &b)| a * b).collect();
         let num = box_blur(&yw, w, h, LC_G_RADIUS);
         let den = box_blur(fg_w, w, h, LC_G_RADIUS);
         num.iter()
@@ -698,7 +709,7 @@ fn apply_global_contrast(
             .map(|(&n, &d)| if d > 1e-4 { n / d } else { y_med as f32 })
             .collect::<Vec<f32>>()
     } else {
-        box_blur(&y, w, h, LC_G_RADIUS)
+        box_blur(&y_blur, w, h, LC_G_RADIUS)
     };
     for j in 0..sn {
         let mut det = (yb[j] as f64 - y_med).clamp(-lc_cap_lo, lc_cap_hi) as f32;

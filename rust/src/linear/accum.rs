@@ -1562,7 +1562,7 @@ pub(super) fn apply_sigma_clip_pass_b(
             dec += pass_b_frame_loop(&ctx, s, y0, y1, &mut |j, wgt, r, g, b| {
                 if clip_sample_winsor(
                     &cen, &sig, &mut st_r, &mut st_g, &mut st_b, &mut st_w,
-                    &mut st_cnt, j, wgt, r, g, b, k_eff(&gate_b, j),
+                    &mut st_cnt, j, wgt, r, g, b, k_eff(&gate_b, j), opt.clip_chroma_guard,
                 ) {
                     kept += 1;
                 } else {
@@ -1579,7 +1579,7 @@ pub(super) fn apply_sigma_clip_pass_b(
                 if clip_sample(
                     &m_r, &m_g, &m_b, &sig_b,
                     &mut st_r, &mut st_g, &mut st_b, &mut st_w, &mut st_cnt,
-                    j, wgt, r, g, b, k_eff(&gate_b, j),
+                    j, wgt, r, g, b, k_eff(&gate_b, j), opt.clip_chroma_guard,
                 ) {
                     kept += 1;
                 } else {
@@ -1631,16 +1631,18 @@ pub(super) fn apply_sigma_clip_pass_b(
     acc.reject_rejected = rejected_total.load(std::sync::atomic::Ordering::Relaxed);
     acc.reject_path = if cfg.winsor {
         format!(
-            "winsorized(iters={},k_w={:.2},capf={:.1},floor={:.2},var={},psf_gate={})",
+            "winsorized(iters={},k_w={:.2},capf={:.1},floor={:.2},var={},psf_gate={},chroma_guard={})",
             cfg.iters,
             cfg.winsor_k,
             cfg.cap_f,
             cfg.floor_frac,
             if acc.var_shifted { "shifted" } else { "legacy-restored" },
-            if psf_on { "on" } else { "off" }
+            if psf_on { "on" } else { "off" },
+            if opt.clip_chroma_guard { "on" } else { "off" }
         )
     } else {
-        "legacy-single-pass(default)".to_string()
+        format!("legacy-single-pass(default,chroma_guard={})",
+            if opt.clip_chroma_guard { "on" } else { "off" })
     };
     acc.clip_applied = true;
     Ok(())
@@ -1662,6 +1664,7 @@ pub(super) fn clip_sample(
     g: f32,
     b: f32,
     clip_k: f32,
+    chroma_guard: bool,
 ) -> bool {
     // 非有限值不能进入累加器：NaN 与阈值比较会返回 false，旧逻辑会把
     // NaN 直接写进 st_*，污染整像素最终均值。权重/基准/样本任一异常均跳过。
@@ -1681,9 +1684,9 @@ pub(super) fn clip_sample(
     // R34 色度/单通道离群保护: 防止纯色热噪点或彩色飞机频闪灯绕过亮度级 σ 裁剪。
     // 使用较宽的 1.35 * CLIP_SIGMA 单通道阈值，避免误伤正常彩色星点边缘。
     let ch_limit = (clip_k * 1.35) * sig;
-    if (r - m_r[j]).abs() > ch_limit
+    if chroma_guard && ((r - m_r[j]).abs() > ch_limit
         || (g - m_g[j]).abs() > ch_limit
-        || (b - m_b[j]).abs() > ch_limit {
+        || (b - m_b[j]).abs() > ch_limit) {
         return false;
     }
     st_r[j] += wgt * r;
@@ -1744,6 +1747,7 @@ pub(super) fn clip_sample_winsor(
     g: f32,
     b: f32,
     clip_k: f32,
+    chroma_guard: bool,
 ) -> bool {
     if !wgt.is_finite() || wgt <= 0.0
         || !cen[0][j].is_finite() || !cen[1][j].is_finite() || !cen[2][j].is_finite()
@@ -1760,9 +1764,9 @@ pub(super) fn clip_sample_winsor(
         return false;
     }
     let ch_k = clip_k * 1.35;
-    if (r - cen[0][j]).abs() > ch_k * sig[0][j]
+    if chroma_guard && ((r - cen[0][j]).abs() > ch_k * sig[0][j]
         || (g - cen[1][j]).abs() > ch_k * sig[1][j]
-        || (b - cen[2][j]).abs() > ch_k * sig[2][j] {
+        || (b - cen[2][j]).abs() > ch_k * sig[2][j]) {
         return false;
     }
     st_r[j] += wgt * r;

@@ -210,6 +210,9 @@ pub struct ToneParams {
     pub lc_gain: Option<f64>,
     pub lc_cap_hi: Option<f64>,
     pub lc_cap_lo: Option<f64>,
+    /// SF_LC_YCAP LC 模糊前亮度钳制 (med+cap 显示级, 默认 16, <=0 关):
+    /// 亮核心不进 blur256 摊成方形台座 (M42 亮小方框修复)。
+    pub lc_ycap: Option<f64>,
     /// SF_TONE_UNSHARP (默认 0.30)。
     pub unsharp: Option<f32>,
     pub unsharp_lum: bool,
@@ -253,6 +256,7 @@ impl ToneParams {
             lc_gain: env_f64("SF_LC_GAIN"),
             lc_cap_hi: env_f64("SF_LC_CAP_HI"),
             lc_cap_lo: env_f64("SF_LC_CAP_LO"),
+            lc_ycap: env_f64("SF_LC_YCAP"),
             unsharp: env_f32("SF_TONE_UNSHARP"),
             unsharp_lum: env_on_unless_zero("SF_TONE_UNSHARP_LUM"),
             unsharp_under: env_f32("SF_TONE_UNSHARP_UNDER"),
@@ -330,6 +334,11 @@ impl PurityParams {
 pub struct MwParams {
     pub gain_scale: Option<f32>,
     pub shrink_scale: Option<f32>,
+    /// SF_MW_WIDE_CAP MW 宽带 (s3/s4) 基底钳制 (bg_lum 倍数, 默认 4, <=0 关):
+    /// 亮核心不经 r108/r324 盒模糊摊成方形台座 (M42 亮小方框修复)。
+    pub wide_cap: Option<f32>,
+    /// SF_MW_WIDE_GAIN_SCALE 宽带 (s3/s4, gains[2..]) 增益超出1部分缩放 (默认1)。
+    pub wide_gain_scale: Option<f32>,
     /// SF_MW_FLOOR 输出下限比例 (默认 0.6, =0 关)。
     pub floor: Option<f32>,
     /// SF_F2D 地板 δ 倍率 (默认 0.015)。
@@ -358,6 +367,8 @@ impl MwParams {
         MwParams {
             gain_scale: env_f32("SF_MW_GAIN_SCALE"),
             shrink_scale: env_f32("SF_MW_SHRINK_SCALE"),
+            wide_cap: env_f32("SF_MW_WIDE_CAP"),
+            wide_gain_scale: env_f32("SF_MW_WIDE_GAIN_SCALE"),
             floor: env_f32("SF_MW_FLOOR"),
             f2d: env_f64("SF_F2D"),
             f2_radius: env_i32("SF_F2R"),

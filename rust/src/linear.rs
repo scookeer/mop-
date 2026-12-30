@@ -1365,11 +1365,23 @@ fn summary_phase(
         ));
     }
     if !landscape && opt.remove_gradient && opt.sky_flatten {
-        sum.push_str(&format!(
-            "去光污染: 已执行 ({}, 粗网格校正峰值 {:.0}%)\n",
-            ["轻", "标准", "强"][opt.gradient_level.clamp(0, 2) as usize],
-            flat_corr * 100.0
-        ));
+        // 深空档 glow 减除被跳过 (防星云被当背景扣除, SF_DEEPSKY_GLOW=1
+        // 才放行): 摘要须明示跳过, 不得报强度档已执行误导对账。
+        let glow_skipped = opt.deepsky && opt.gradient_level >= 1
+            && std::env::var("SF_DEEPSKY_GLOW").map(|v| v != "1").unwrap_or(true);
+        if glow_skipped {
+            sum.push_str(&format!(
+                "去光污染: 粗网格拉平已执行 (校正峰值 {:.0}%); 深空档天光 glow 减除已跳过 (强度档 {} 未施加, 防星云被当背景扣除)\n",
+                flat_corr * 100.0,
+                ["轻", "标准", "强"][opt.gradient_level.clamp(0, 2) as usize]
+            ));
+        } else {
+            sum.push_str(&format!(
+                "去光污染: 已执行 ({}, 粗网格校正峰值 {:.0}%)\n",
+                ["轻", "标准", "强"][opt.gradient_level.clamp(0, 2) as usize],
+                flat_corr * 100.0
+            ));
+        }
     }
     sum.push_str(&mw_summary(opt));
     sum.push_str(&enhance_summary(opt.enhance_mode));

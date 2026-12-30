@@ -1179,7 +1179,7 @@ SectionCard("参数") {
                 description = "开：清晰帧权重高、差帧权重低（RAW）；关：每帧等权平均。",
                 enabled = !locked)
             ToggleRow("逐帧天空背景归一化", "normalize_bg", state, onBooleanOption,
-                description = "把每帧天空亮度拉到同一水平再叠加，防拼缝与亮度漂移（RAW）。注意：引擎当前恒开此项（定版默认），此开关暂不能真正关闭，关时成片与开时相同；默认口径待后续版本再定。",
+                description = "把每帧天空亮度拉到同一水平再叠加，防拼缝与亮度漂移（RAW，默认开，与引擎默认一致）。注意：引擎恒开此项，此开关暂不能真正关闭，关时成片与开时相同。",
                 warning = if (state.options["normalize_bg"] != true)
                     "已关但引擎恒开：本趟仍会做背景归一化，摘要口径不变。" else null,
                 enabled = !locked)
@@ -1208,11 +1208,21 @@ SectionCard("参数") {
             description = "开：压平城市光晕造成的天空亮度梯度，背景更均匀；关：保留原始天光，亮度不均会留在成片里。",
             enabled = !locked)
         if (state.options["gradient"] == true) {
+            // 深空档 (tone_deepsky 开) 引擎跳过天光 glow 减除防星云被扣,
+            // 强度档不施加: 禁用并标注, 非深空不变 (不放行 glow)。
+            val deepskyGlowSkipped = selectedMode.supportsDeepsky &&
+                (state.options["tone_deepsky"] ?: true)
             ChoiceRow("去光污染强度", "gradient_level", listOf("轻", "标准", "强"), state, onChoiceOption,
-                description = "轻：只压明显光晕；标准：均衡；强：压得最平，但可能连弥散的弱星云一起压淡。",
-                warning = if ((state.choices["gradient_level"] ?: 1) == 2)
-                    "强档可能压淡弥散星云与银河暗部，目标变淡时请改回标准。" else null,
-                enabled = !locked)
+                description = if (deepskyGlowSkipped)
+                    "深空档已跳过天光 glow 减除（防弱星云被当背景扣除），强度档不施加、不可调；只做粗网格拉平。关深空档调性后可调。"
+                else "轻：只压明显光晕；标准：均衡；强：压得最平，但可能连弥散的弱星云一起压淡。",
+                warning = when {
+                    deepskyGlowSkipped -> "深空档 glow 减除已跳过，本档位本趟不生效。"
+                    (state.choices["gradient_level"] ?: 1) == 2 ->
+                        "强档可能压淡弥散星云与银河暗部，目标变淡时请改回标准。"
+                    else -> null
+                },
+                enabled = !locked && !deepskyGlowSkipped)
         }
         if (selectedMode.supportsDeepsky) {
             ToggleRow("深空档调性（弱星云拉伸）", "tone_deepsky", state, onBooleanOption,

@@ -25,7 +25,7 @@ internal enum class PhotographyMode(
     // selectable 不含窄带 (主界面六模式), 且 fromWorkflowId(5) 走既有
     // 不可用回退到 LANDSCAPE, 旧快照不显示窄带、不按窄带跑、不崩。
     NARROWBAND(5, "窄带合成", "SII/Ha/OIII 分组堆栈后通道映射合成 (SHO/HOO)", null, false, category = Category.STACK),
-    COMET(6, "彗星双栈", "星空对齐+彗星对齐双栈，蒙版内替换合成", NativeEngine.MODE_SKY, true, category = Category.STACK),
+    COMET(6, "彗星双栈", "星空对齐+彗星对齐双栈，蒙版内替换合成（蒙版半径自动，不可调）", NativeEngine.MODE_SKY, true, category = Category.STACK),
     // 进阶延时摄影: workflowId=7 (预留位落地, 旧 ID 不重编号)。
     // 不走引擎堆栈 job (engineMode=null, 与全景同类): 逐帧解码走
     // FrameIo 链, 星点对齐为 Kotlin 等价实现 (引擎不暴露逐帧变换),

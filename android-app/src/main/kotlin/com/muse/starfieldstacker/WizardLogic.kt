@@ -22,7 +22,7 @@ enum class StackModeEntry(
     DEEPSKY("deepsky", "深空堆栈", "纯天空对齐加深空调性拉伸弱星云，高级含主暗场、SPCC 与 drizzle。", 1, true, Group.STACK),
     TRAILS("trails", "星轨堆栈", "不做星点对齐，逐帧融合出星星划过的轨迹。", 2, null, Group.TRAIL),
     METEOR("meteor", "流星摄影", "天空对齐并强制保留流星，飞机尾迹也会一并保留。", 3, null, Group.TRAIL),
-    COMET("comet", "彗星双栈", "星空与彗星双栈合成，彗核自动定位。", 6, null, Group.TRAIL),
+    COMET("comet", "彗星双栈", "星空与彗星双栈合成，彗核自动定位，蒙版半径自动（短边 5%）不可调。", 6, null, Group.TRAIL),
     TIMELAPSE("timelapse", "延时摄影", "星点对齐稳像、地面冻结、去闪烁，逐帧合成延时视频。", 7, null, Group.TRAIL),
     PANORAMA("panorama", "全景拼接", "选 2～12 张同相机同焦距照片，按星星对齐拼成大图。", 4, null, Group.PANORAMA);
 

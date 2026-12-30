@@ -89,6 +89,25 @@ object DiagDump {
         }
     }
 
+    /** 终态清理后追加真实残留行 (与 precleanup 快照对照审计)。 */
+    @JvmStatic
+    fun appendStorageFinal() {
+        try {
+            val ctx = appCtx ?: return
+            val usage = StorageGovernance.usage(ctx.cacheDir, ctx.filesDir)
+            val line = "\nstorage_usage_final: " +
+                usage.joinToString(";") { "${it.name}=${it.bytes}B/${it.files}" } +
+                ";checkpoint_dirs=" + StorageGovernance.checkpointDirs(ctx.filesDir).size +
+                ";total=" + usage.sumOf { it.bytes } + "B\n"
+            lastText?.let { lastText = it + line }
+            val file = diagCacheFile()
+            if (file != null && file.exists()) {
+                FileOutputStream(file, true).use { it.write(line.toByteArray(StandardCharsets.UTF_8)) }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     @JvmStatic
     fun readLastDiagFromDisk(): String? {
         return try {
@@ -154,13 +173,18 @@ object DiagDump {
                 if (!resultText.endsWith("\n")) builder.append('\n')
             }
 
-            // storage 用量行 (终态残留逐项量, 供占用审计)
+            // storage 用量行: 本快照在 NativeEngine.stack() 返回时组装,
+            // 早于终态清理 (finishSuccess 才删本趟 checkpoint), 故是
+            // 清理前口径; 本趟 checkpoint 在此必然存在 (5 个平面文件
+            // 不是 5 个 checkpoint)。终态残留看 storage_usage_final 行。
             try {
                 val ctx = appCtx
                 if (ctx != null) {
                     val usage = StorageGovernance.usage(ctx.cacheDir, ctx.filesDir)
-                    builder.append("\nstorage_usage: ")
+                    builder.append("\nstorage_usage_precleanup: ")
                         .append(usage.joinToString(";") { "${it.name}=${it.bytes}B/${it.files}" })
+                        .append(";checkpoint_dirs=")
+                        .append(StorageGovernance.checkpointDirs(ctx.filesDir).size)
                         .append(";total=").append(usage.sumOf { it.bytes }).append("B\n")
                 }
             } catch (_: Throwable) { }

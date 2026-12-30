@@ -57,6 +57,9 @@ class MainActivity : ComponentActivity() {
         /** 进程级: 上次会话是否异常结束只判断一次。 */
         var sessionChecked = false
 
+        /** 进程级: 冷启动占用治理只跑一次 (页面重建不重复)。 */
+        var storagePurged = false
+
         const val REQ_PICK = 1001
         const val REQ_PERM_SAVE = 1002
         // v3.0.1 保活: 堆栈期间前台服务 (StackService) + 部分唤醒锁,
@@ -264,8 +267,13 @@ class MainActivity : ComponentActivity() {
         }
         CrashLog.sessionStart(verNameF)
         CrashLog.mark("启动")
-        // 冷启动清理上次被杀/崩溃遗留的大体积临时文件（无任务在跑时才做）
-        if (savedInstanceState == null && !stackVm.isBusy && !StackService.isRunning()) {
+        // 冷启动清理上次被杀/崩溃遗留的大体积临时文件（无任务在跑时才做）。
+        // 旧版要求 savedInstanceState==null: 进程被杀后从最近任务恢复时
+        // savedInstanceState 非空, 清理被整趟跳过, 中断 checkpoint 无限
+        // 残留。改为进程内只跑一次, 与页面重建/恢复方式无关; purge 内
+        // cutoff 保护竞态中新建的任务文件。
+        if (!storagePurged && !stackVm.isBusy && !StackService.isRunning()) {
+            storagePurged = true
             val cd = cacheDir
             val fd = filesDir
             Thread {

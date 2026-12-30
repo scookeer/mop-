@@ -601,13 +601,14 @@ object FrameIo {
      * 在跑时调用。同时清理 24 小时前的分享打包目录。
      */
     @JvmStatic
-    fun purgeStaleWork(cacheDir: File): Long {
+    fun purgeStaleWork(cacheDir: File, cutoffMs: Long = Long.MAX_VALUE): Long {
         var freed = 0L
         try {
             val fs = File(cacheDir, "starfield-v3").listFiles()
             if (fs != null) {
                 for (f in fs) {
                     if (!f.isFile) continue
+                    if (f.lastModified() > cutoffMs) continue // 竞态中的新任务文件
                     val nm = f.name
                     val stale = (nm.startsWith("starfield_band_") && nm.endsWith(".tmp")) ||
                             ((nm.startsWith("frame") || nm.startsWith("calib_")) &&

@@ -496,6 +496,7 @@ pub(super) fn apply_sigma_clip_pass_b_drizzle(
                             } else {
                                 k_base + gate_b[j].clamp(0.0, 1.0) * (k_psf - k_base)
                             },
+                            opt.clip_chroma_guard,
                         ) {
                             kept += 1;
                         } else {

@@ -393,7 +393,11 @@ pub fn enhance_milky_way_s(
     // SF_MW_SHRINK_SCALE 缩放细节收缩阈值 (默认 1 = v68.25 口径)。
     let pp = params::PostParams::from_env();
     let gscale = pp.mw.gain_scale.unwrap_or(if level >= 2 { 1.0 } else { 1.5 }).max(0.0); // v68.26 标准档定版
-    let gains: [f32; 4] = gains_in.map(|g| 1.0 + (g - 1.0) * gscale);
+    let mut gains: [f32; 4] = gains_in.map(|g| 1.0 + (g - 1.0) * gscale);
+    // 亮小方框试验臂: 仅削弱宽带 gains[2..] (s2-s3/s3-s4), 窄带不动。
+    if let Some(ws) = pp.mw.wide_gain_scale {
+        for g in gains[2..].iter_mut() { *g = 1.0 + (*g - 1.0) * ws.max(0.0); }
+    }
     let sat: f32 = if level >= 2 { 1.12 } else { 1.06 };
     // v68.39 深空档: det 软阈值收缩是 MW 吃纹理带的主项 (v68.37 段
     // dump b1-b4 带通 MAD -20~-40%; 本线消融见 REPORT)。深空档
@@ -462,7 +466,9 @@ pub fn enhance_milky_way_s(
     // 轮廓 4-fold 反升 (标准 3.69→5.25px, 强档 4.80→5.82px),
     // 故不作默认 — 治沟走 F2 加大 δ 路线 (REPORT §27)。
     // SF_NO_F1=1 亦强制关 (对照跑口径不变)。
-    let use_f1 = pp.mw.f1 && !pp.mw.no_f1;
+    // 亮小方框修复: 亮天空深空组宽带默认高斯核 (盒核方形足迹
+    // 是方框台座形状来源); 其余口径不变 (锚点逐字节)。
+    let use_f1 = (pp.mw.f1 || ds_bright()) && !pp.mw.no_f1;
 
     // 背景层三平面 (store 承载)。A1 (v3.1.4): 有 protect 时改用
     // 防漏光层 — 百分位排除 protect 膨胀 6px 邻域, 亮星翼光不进
@@ -642,15 +648,28 @@ pub fn enhance_milky_way_s(
                 // 似, 方差与原盒核匹配 σ²=(r²+r)/3): 盒核硬边在扩
                 // 展辉光 bump 外形成平台状负瓣 (圆沟), 高斯核无硬
                 // 边、负瓣平滑变浅。SF_NO_F1=1 时退回盒核。
-                let s4 = if use_f1 {
-                    gauss_blur_boxes(base, w, sh, ((r4 * r4 + r4) as f64 / 3.0).sqrt())
+                // 亮小方框修复: 宽带 s3/s4 的基底先钳到 bg_lum*cap。
+                // 银河带背景层 ~1-2.5x bg 不受影响, 亮星云核心
+                // (>>cap) 不再经 r108/r324 盒模糊摊成方形台座;
+                // s1/s2/base 本地项不动, 核心纹理保留。
+                // SF_MW_WIDE_CAP<=0 回旧口径。
+                // 亮天空深空组强钳 (2x bg), 其余温和钳 (4x, 锚点逐字节不变)。
+                let wide_cap = pp.mw.wide_cap.unwrap_or(if ds_bright() { 2.0 } else if ds_tex() { 4.0 } else { 0.0 });
+                let base_wide: Vec<f32> = if wide_cap > 0.0 {
+                    let cap = (bg_lum.max(1e-5) * wide_cap as f64) as f32;
+                    base.iter().map(|&v| v.min(cap)).collect()
                 } else {
-                    box_blur(base, w, sh, r4)
+                    base.to_vec()
+                };
+                let s4 = if use_f1 {
+                    gauss_blur_boxes(&base_wide, w, sh, ((r4 * r4 + r4) as f64 / 3.0).sqrt())
+                } else {
+                    box_blur(&base_wide, w, sh, r4)
                 };
                 let s3 = if use_f1 {
-                    gauss_blur_boxes(base, w, sh, ((r3 * r3 + r3) as f64 / 3.0).sqrt())
+                    gauss_blur_boxes(&base_wide, w, sh, ((r3 * r3 + r3) as f64 / 3.0).sqrt())
                 } else {
-                    box_blur(base, w, sh, r3)
+                    box_blur(&base_wide, w, sh, r3)
                 };
                 let s2 = box_blur(base, w, sh, r2);
                 let s1 = box_blur(base, w, sh, r1);
