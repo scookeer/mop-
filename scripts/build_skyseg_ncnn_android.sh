@@ -12,6 +12,8 @@ SRC_DIR="${WORK_DIR}/ncnn-src"
 INSTALL_DIR="${WORK_DIR}/ncnn-install-arm64-noomp-novk"
 if [[ -z "${NDK_DIR}" || ! -d "${NDK_DIR}" ]]; then echo "ERROR: Invalid NDK: ${NDK_DIR}" >&2; exit 1; fi
 mkdir -p "${WORK_DIR}" "${OUT_DIR}"
+# v72.3.3: vendored no-OpenMP build (CI source build failed); copy if present.
+if [[ -f "${ROOT_DIR}/android-app/prebuilt/libskyseg_ncnn.so" ]]; then cp -f "${ROOT_DIR}/android-app/prebuilt/libskyseg_ncnn.so" "${OUT_DIR}/libskyseg_ncnn.so"; echo "Using vendored libskyseg_ncnn.so"; exit 0; fi
 if [[ ! -f "${SRC_ZIP}" ]]; then curl -fL "https://github.com/Tencent/ncnn/releases/download/${NCNN_VER}/ncnn-${NCNN_VER}-full-source.zip" -o "${SRC_ZIP}"; fi
 if [[ ! -d "${SRC_DIR}" ]]; then mkdir -p "${SRC_DIR}"; unzip -q -o "${SRC_ZIP}" -d "${SRC_DIR}"; fi
 if [[ ! -f "${INSTALL_DIR}/lib/cmake/ncnn/ncnnConfig.cmake" ]]; then
