@@ -5,18 +5,18 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.0.0** (versionCode 450 / crate 6.15.0)
+Current version: **v72.3.4** (versionCode 458 / crate 6.17.4)
 
 Download (GitHub Release, APK + source zip):
 
-https://github.com/scookeer/mop-/releases/tag/build-174-v72.0.0
+https://github.com/scookeer/mop-/releases/tag/build-187-v72.3.4
 
-> Status, stated plainly: v72.0.0 passed the host validation matrix
-> and a fully green GitHub Actions build (#174); FITS Bayer and TIFF
-> domain detection from v71.1.0 are device-verified, while the new
-> meteor/star-trail videos, photo-selection changes and weak-meteor
-> retention fix are **still being verified on device** (including v71
-> leftovers). Device reports are welcome (template at the end).
+> Status, stated plainly: v72.3.4 passed the host validation matrix
+> (cargo 367+11 both profiles, Kotlin 0 errors, JUnit 161, anchor
+> byte-identical) and a fully green GitHub Actions build (#187);
+> this release's three fixes (bright square pedestal, checkpoint
+> storage, parameter switches) are **still being verified on device**.
+> Device reports are welcome (template at the end).
 
 ## Why
 
@@ -109,6 +109,30 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.4 highlights
+
+- **Bright square pedestal fix**: the square bright plateau around
+  nebula cores in deep-sky results (wide-band Milky Way and local
+  contrast box blurs spreading the core) is gated off; artefact excess
+  12.33→3.00/255, square edge gone, M42 weak-star/texture metrics not
+  reduced, landscape output byte-identical. Residual 3.00/255 remains
+  above the ≤2 target, stated plainly.
+- **Checkpoint storage governance**: per-run terminal enforcement keeps
+  only the latest checkpoint, diag reports true post-cleanup residue,
+  cold-start purge is race-safe, task ids no longer collide across
+  processes. Simulated 10 consecutive runs: net growth 0.
+- **Four parameter-switch fixes**: clip_chroma_guard actually wired,
+  gradient_level deep-sky skip stated instead of misreported,
+  normalize_bg UI default aligned with the engine, comet radius
+  labelled automatic. Each switch verified by on/off experiments.
+- Earlier v72.2–v72.3.3: frame screening, meteor enhancement,
+  background extraction, anchor regression in CI, fixed signing for
+  overlay upgrades, AI matting same-process crash fix, SPCC verified
+  on device.
+- **Validation**: cargo lib 367 + synthetic 11 both profiles, JUnit
+  161, anchor byte-identical, GitHub Actions #187 green. Device
+  verification in progress.
 
 ## What changed in v72.0.0
 
