@@ -92,6 +92,35 @@ object StorageGovernance {
     }
 
     /**
+     * v72.3.1: share/selfcheck 会话内即时有界。旧版只留最近1个仅在
+     * 冷启动 purge() 内, 连跑不重启永不触发 (魅族20十趟 share 10个
+     * 25.2MB)。每趟打包/延时完成即调: share 打包目录只留最新1个
+     * (keepRunId 指定本趟), 延时 mp4 只留最新1个 (与打包目录分开计,
+     * 旧 drop(1) 混排可能误删当前成片), selfcheck share zip 只留1个。
+     */
+    fun pruneShareArtifacts(cacheDir: File, keepRunId: String?): Long {
+        var freed = 0L
+        try {
+            val share = File(cacheDir, "share")
+            val runDirs = share.listFiles()?.filter { it.isDirectory }
+                ?.sortedByDescending { it.lastModified() } ?: emptyList()
+            val keepDir = runDirs.firstOrNull { it.name == keepRunId } ?: runDirs.firstOrNull()
+            runDirs.filter { it != keepDir }.forEach { freed += deleteTree(it) }
+            val videos = share.listFiles()?.filter {
+                it.isFile && it.name.endsWith(".mp4") &&
+                    (it.name.startsWith("timelapse_") || it.name.startsWith("timelapse-"))
+            }?.sortedByDescending { it.lastModified() } ?: emptyList()
+            videos.drop(1).forEach { val l = it.length(); if (it.delete()) freed += l }
+            val zips = File(cacheDir, "selfcheck").listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".zip") }
+                ?.sortedByDescending { it.lastModified() } ?: emptyList()
+            zips.drop(1).forEach { val l = it.length(); if (it.delete()) freed += l }
+        } catch (_: Throwable) {
+        }
+        return freed
+    }
+
+    /**
      * 冷启动清理 (确认无任务在跑时调用):
      * - 工作目录 (v3/pano/timelapse) 全清: 任务结束/取消/崩溃残留
      * - share/selfcheck zip 超 24h 清
@@ -147,14 +176,8 @@ object StorageGovernance {
                 }
             // result 临时产物只留最近 1 趟
             freed += purgeResultTemps(cacheDir, keepRuns = 1)
-            // share 打包只留最近 1 个 (单包可达 75MB, 不等 24h)
-            val shareDirs = File(cacheDir, "share").listFiles()
-                ?.sortedByDescending { it.lastModified() } ?: emptyList()
-            shareDirs.drop(1).forEach { freed += deleteTree(it) }
-            val selfZips = File(cacheDir, "selfcheck").listFiles()
-                ?.filter { it.isFile && it.name.endsWith(".zip") }
-                ?.sortedByDescending { it.lastModified() } ?: emptyList()
-            selfZips.drop(1).forEach { f -> val l = f.length(); if (f.delete()) freed += l }
+            // share 打包/延时成片/selfcheck zip 各只留最近 1 个
+            freed += pruneShareArtifacts(cacheDir, null)
             // 总量上限触发: 中间产物超限时连最近 checkpoint/result 一并清
             val intermediate = usage(cacheDir, filesDir)
                 .filter { it.name !in setOf("spcc", "skyseg_ncnn") }

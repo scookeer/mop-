@@ -278,6 +278,9 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         // 终态立即删本任务 checkpoint 全平面目录 (51B/px 主凶),
         // 只保留中断未终态的最近一个供续算。
         StorageGovernance.purgeTaskCheckpoint(app.filesDir, id)
+        // v72.3.1: result 临时产物每趟终态只留最近1趟 (旧版仅冷启动,
+        // 连跑 starfield-v3 累积 160MB/31文件)。当前趟 mtime 最新保留。
+        StorageGovernance.purgeResultTemps(app.cacheDir, keepRuns = 1)
     }
 
     /** 最近一次成功产物；失败/取消时清空。 */

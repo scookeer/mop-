@@ -843,11 +843,13 @@ class MainActivity : ComponentActivity() {
             .setTitle("反馈问题")
             .setView(layout)
             .setPositiveButton("分享反馈包") { _, _ ->
+                val descText = desc.text.toString()
+                val withImage = includeImage.isChecked
                 Thread {
                     try {
                         val f = FeedbackClient.buildAndSaveForShare(
-                            this, desc.text.toString(), lastSummary,
-                            includeImage.isChecked, resultBitmap)
+                            this, descText, lastSummary,
+                            withImage, resultBitmap)
                         runOnUiThread {
                             val uri = DiagFileProvider.uriFor(f.name)
                             val share = Intent(Intent.ACTION_SEND).apply {
@@ -865,12 +867,14 @@ class MainActivity : ComponentActivity() {
                 }.start()
             }
             .setNeutralButton("邮件发送") { _, _ ->
+                val descText = desc.text.toString()
+                val withImage = includeImage.isChecked
                 Thread {
                     try {
                         val f = FeedbackClient.buildAndSaveForShare(
-                            this, desc.text.toString(), lastSummary,
-                            includeImage.isChecked, resultBitmap)
-                        runOnUiThread { sendFeedbackEmail(f, desc.text.toString()) }
+                            this, descText, lastSummary,
+                            withImage, resultBitmap)
+                        runOnUiThread { sendFeedbackEmail(f, descText) }
                     } catch (t: Throwable) {
                         runOnUiThread { Toast.makeText(this,
                             "打包失败：${t.message}", Toast.LENGTH_LONG).show() }
@@ -881,41 +885,48 @@ class MainActivity : ComponentActivity() {
             .show()
     }
 
-    /** ACTION_SEND 邮件 Intent（selector 限定邮件应用）；无邮件应用降级系统分享并明示。 */
+    /**
+     * 邮件 Intent: ACTION_SENDTO mailto:收件人 预填主题/正文/附件。
+     * v72.3.1 修: 旧版 ACTION_SEND+selector(SENDTO) 在魅族20上选择器
+     * 静默无响应 (selector 与 type=application/zip 交集为空, OEM
+     * chooser 直接结束且无 toast)。改 SENDTO 直达邮件应用; 失败降级
+     * 系统分享并 toast 明示, 全程不静默。
+     */
     private fun sendFeedbackEmail(file: File, description: String) {
         val uri = DiagFileProvider.uriFor(file.name)
-        val mailSelector = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:"))
-        val hasMailApp = try {
-            packageManager.queryIntentActivities(mailSelector, 0).isNotEmpty()
-        } catch (_: Throwable) { false }
-        if (hasMailApp) {
-            try {
-                val mail = Intent(Intent.ACTION_SEND).apply {
-                    type = "application/zip"
-                    selector = mailSelector
-                    putExtra(Intent.EXTRA_EMAIL, arrayOf(FeedbackLogic.FEEDBACK_EMAIL))
-                    putExtra(Intent.EXTRA_SUBJECT, FeedbackClient.emailSubject(description))
-                    putExtra(Intent.EXTRA_TEXT, FeedbackClient.emailBody(description))
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    clipData = ClipData.newRawUri("反馈包", uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                startActivity(Intent.createChooser(mail, "邮件发送反馈"))
-                return
-            } catch (_: Throwable) { /* 落入降级 */ }
+        try {
+            val mail = Intent(Intent.ACTION_SENDTO,
+                Uri.parse("mailto:" + FeedbackLogic.FEEDBACK_EMAIL)).apply {
+                putExtra(Intent.EXTRA_SUBJECT, FeedbackClient.emailSubject(description))
+                putExtra(Intent.EXTRA_TEXT, FeedbackClient.emailBody(description))
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("反馈包", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(mail, "邮件发送反馈"))
+            return
+        } catch (t: Throwable) {
+            CrashLog.mark("邮件 Intent 失败降级分享: $t")
         }
-        Toast.makeText(this,
-            "未找到邮件应用，已改为系统分享；请手动发送至 ${FeedbackLogic.FEEDBACK_EMAIL}",
-            Toast.LENGTH_LONG).show()
-        val share = Intent(Intent.ACTION_SEND).apply {
-            type = "application/zip"
-            putExtra(Intent.EXTRA_SUBJECT, FeedbackClient.emailSubject(description))
-            putExtra(Intent.EXTRA_TEXT, FeedbackClient.emailBody(description))
-            putExtra(Intent.EXTRA_STREAM, uri)
-            clipData = ClipData.newRawUri("反馈包", uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            Toast.makeText(this,
+                "未找到可用的邮件应用，已改为系统分享；请手动发送至 ${FeedbackLogic.FEEDBACK_EMAIL}",
+                Toast.LENGTH_LONG).show()
+            val share = Intent(Intent.ACTION_SEND).apply {
+                type = "application/zip"
+                putExtra(Intent.EXTRA_SUBJECT, FeedbackClient.emailSubject(description))
+                putExtra(Intent.EXTRA_TEXT, FeedbackClient.emailBody(description))
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("反馈包", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(share, "分享反馈包"))
+        } catch (t: Throwable) {
+            CrashLog.mark("反馈分享降级也失败: $t")
+            Toast.makeText(this,
+                "打开邮件/分享失败：${t.message}。反馈包已生成，可用「分享反馈包」重试",
+                Toast.LENGTH_LONG).show()
         }
-        startActivity(Intent.createChooser(share, "分享反馈包"))
     }
 
     /**
@@ -1026,6 +1037,8 @@ class MainActivity : ComponentActivity() {
                 val zip = File(zipDir, "share_$runId.zip")
 
                 SelfCheck.zipStored(files, names, zip)
+                // v72.3.1: 会话内即时有界 (旧版只冷启动清, 连跑 share 累积)
+                StorageGovernance.pruneShareArtifacts(cacheDir, runId)
                 // MediaStore 落盘尝试 (Download/); 失败不阻塞分享
                 var mediaUri: Uri? = null
                 try {

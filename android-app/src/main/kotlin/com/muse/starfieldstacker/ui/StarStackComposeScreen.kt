@@ -1555,16 +1555,26 @@ private fun TimelapseResultContent(
     var summaryExpanded by rememberSaveable { mutableStateOf(false) }
     SectionCard("延时成片") {
         val videoUri = state.tlVideoUri
-        if (videoUri != null) {
-            // 系统 VideoView 预览 (无 ExoPlayer 依赖); 播放失败可走系统播放器
+        var previewError by remember(videoUri) { mutableStateOf<String?>(null) }
+        if (videoUri != null && previewError == null) {
+            // 系统 VideoView 预览 (无 ExoPlayer 依赖)。v72.3.1: 错误监听
+            // 拦截系统「无法播放此视频」弹窗, 降级参考帧+明示; 点按
+            // toggle 播放/暂停 (MediaController 在 Compose 内常不显示);
+            // prepared 后定位首帧不自动播 (避免进页即播耗电)。
             AndroidView(
                 factory = { context ->
                     VideoView(context).apply {
-                        setVideoURI(videoUri)
-                        val controller = MediaController(context)
-                        controller.setAnchorView(this)
-                        setMediaController(controller)
+                        tag = videoUri.toString()
+                        setOnErrorListener { _, what, extra ->
+                            previewError = "预览播放失败（what=$what extra=$extra），" +
+                                "成片文件本身已生成，可点「系统播放器」打开或保存到相册查看。"
+                            true
+                        }
                         setOnPreparedListener { it.seekTo(1) }
+                        setOnClickListener {
+                            if (isPlaying) pause() else start()
+                        }
+                        setVideoURI(videoUri)
                     }
                 },
                 update = { view ->
@@ -1579,6 +1589,15 @@ private fun TimelapseResultContent(
             )
             Text("点按画面播放/暂停；预览无声，保存后在相册 Movies/StarField。",
                 style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+        } else if (videoUri != null) {
+            Image(
+                preview.asImageBitmap(), contentDescription = "延时成片参考帧",
+                modifier = Modifier.fillMaxWidth()
+                    .aspectRatio(preview.width.toFloat() / preview.height.coerceAtLeast(1))
+                    .clip(RoundedCornerShape(16.dp)).background(Color.Black)
+            )
+            Text(previewError ?: "预览不可用。",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Amber)
         } else {
             Image(
                 preview.asImageBitmap(), contentDescription = "延时成片参考帧",

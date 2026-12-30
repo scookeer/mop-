@@ -171,6 +171,8 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
                     paintFile, paintW, paintH, paintFormat, paintWeight, runId
                 )
                 outFile = outcome.file
+                // v72.3.1: 延时成片只留最新 1 个 (会话内即时有界)
+                StorageGovernance.pruneShareArtifacts(app.cacheDir, null)
                 val elapsed = (System.currentTimeMillis() - startedMs) / 1000.0
                 val summary = DiagDump.withVersionHeader(
                     outcome.summary(elapsed), null
@@ -648,7 +650,7 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
 
         // ---- 最后一遍: 逐帧合成 + MediaCodec 编码 ----
         if (!shareDir.exists()) shareDir.mkdirs()
-        val outFile = File(shareDir, "$runId.mp4")
+        val outFile = File(shareDir, "timelapse_" + runId.removePrefix("timelapse-") + ".mp4")
         var encodedFrames = 0
         var encodeDecodeFailed = 0
         try {

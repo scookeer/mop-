@@ -12,7 +12,7 @@ plugins {
 val crateVersion = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
     .find(rootProject.file("rust/Cargo.toml").readText())?.groupValues?.get(1)
     ?: error("rust/Cargo.toml 未找到 [package] version")
-val appVersion = "72.3.0"
+val appVersion = "72.3.1"
 
 android {
     namespace = "com.muse.starfieldstacker"
@@ -24,7 +24,7 @@ android {
         applicationId = "com.muse.starfieldstacker"
         minSdk = 26
         targetSdk = 34 // Keep current platform behavior during the migration.
-        versionCode = 454
+        versionCode = 455
         versionName = "$crateVersion-starstack-v$appVersion"
         buildConfigField("String", "ENGINE_CRATE_VERSION", "\"$crateVersion\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -40,6 +40,18 @@ android {
     val hasSigning = !ksPath.isNullOrBlank() && !ksPass.isNullOrBlank() &&
         !ksAlias.isNullOrBlank() && !ksKeyPass.isNullOrBlank()
     signingConfigs {
+        // v72.3.1 固定 debug 签名: keystore 随源码入仓 (debug 密钥公开
+        // 无安全问题, 口令为 Android 惯例 android/androiddebugkey)。
+        // 此前 CI 每版临时生成 debug 密钥, 签名各异无法覆盖升级,
+        // 用户须卸载丢设置。固定后后续版本可覆盖升级; 本版与
+        // v72.3.0 签名仍不同, 升级需卸载一次, 之后稳定。正式发布
+        // 签名仍走环境变量 release 配置, 不受影响。
+        getByName("debug") {
+            storeFile = file("starstack-debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         if (hasSigning) {
             create("release") {
                 storeFile = file(ksPath!!)

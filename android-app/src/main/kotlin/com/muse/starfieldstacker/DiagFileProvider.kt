@@ -30,7 +30,7 @@ class DiagFileProvider : ContentProvider() {
         // 其余文件位于诊断目录。仍只认纯文件名, 拒绝路径穿越。
         val parent = when {
             name.startsWith("share_") -> File(ctx.cacheDir, "selfcheck")
-            name.startsWith("timelapse_") && name.endsWith(".mp4") ->
+            (name.startsWith("timelapse_") || name.startsWith("timelapse-")) && name.endsWith(".mp4") ->
                 File(ctx.cacheDir, "share")
             else -> File(ctx.cacheDir, "diag")
         }
@@ -52,7 +52,7 @@ class DiagFileProvider : ContentProvider() {
         val name = uri.lastPathSegment ?: ""
         return when {
             name.endsWith(".zip") -> "application/zip"
-            name.startsWith("timelapse_") && name.endsWith(".mp4") -> "video/mp4"
+            (name.startsWith("timelapse_") || name.startsWith("timelapse-")) && name.endsWith(".mp4") -> "video/mp4"
             else -> "text/plain"
         }
     }

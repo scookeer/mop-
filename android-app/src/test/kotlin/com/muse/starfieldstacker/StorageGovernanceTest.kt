@@ -56,4 +56,25 @@ class StorageGovernanceTest {
         assertTrue(usage["starfield-v3"]!!.bytes <= 12_000_000)
         root.deleteRecursively()
     }
+
+    @Test fun pruneShareArtifactsSessionBounded() {
+        // v72.3.1: 会话内连跑不重启, 每趟打包后即时清理须有界
+        val root = Files.createTempDirectory("storage-share").toFile()
+        val cache = File(root, "cache")
+        val now = 1_700_000_000_000L
+        for (run in 0 until 10) {
+            val t = now + run * 60_000L
+            write(File(cache, "share/run$run/starfield_run$run.jpg"), 200_000, t)
+            write(File(cache, "share/timelapse_$run.mp4"), 300_000, t)
+            write(File(cache, "selfcheck/share_run$run.zip"), 200_000, t)
+            StorageGovernance.pruneShareArtifacts(cache, "run$run")
+            val share = File(cache, "share").listFiles() ?: emptyArray()
+            assertEquals("打包目录只留1 run=$run", 1, share.count { it.isDirectory })
+            assertEquals("延时成片只留1 run=$run", 1,
+                share.count { it.isFile && it.name.endsWith(".mp4") })
+            assertEquals("selfcheck zip 只留1 run=$run", 1,
+                (File(cache, "selfcheck").listFiles() ?: emptyArray()).size)
+        }
+        root.deleteRecursively()
+    }
 }
