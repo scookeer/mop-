@@ -10,7 +10,7 @@ class QuickPresetTest {
 
     @Test fun standardMatchesLegacyRecommendedSettings() {
         val s = base.withPreset(QuickPreset.STANDARD)
-        assertEquals(true, s.options["ground_denoise"]) // v68.33 地面时序合成默认开
+        assertEquals(base.options["ground_denoise"], s.options["ground_denoise"]) // 速度档不触碰场景键, 保留原值 (默认开)
         assertEquals(true, s.options["quality_reject"])
         assertEquals(true, s.options["quality_weight"])
         assertEquals(true, s.options["normalize_bg"])

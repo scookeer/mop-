@@ -82,12 +82,26 @@ object CrashLog {
     @JvmStatic fun sessionStart(version: String?) = append("===== 会话开始 v$version =====")
     @JvmStatic fun sessionEnd() = append("===== 会话正常结束 =====")
 
+    /**
+     * 诊断弹窗展示确认标记: 判定上次未正常结束并决定展示后、
+     * 写本次「会话开始」之前调用。确认行落在上次会话开始之后,
+     * 下次冷启动同一旧会话不再重复弹窗; 本次会话若再被杀,
+     * 确认行在本次开始之前, 仍会为本次会话弹窗一次。
+     */
+    @JvmStatic fun acknowledgeIncompleteShown() =
+        append("===== 未正常结束日志已展示确认 =====")
+
     /** 上次会话是否未正常结束，且开始后确实留下过里程碑。 */
     @JvmStatic
-    fun lastSessionIncomplete(): Boolean {
-        val lines = readAll()
+    fun lastSessionIncomplete(): Boolean = incompleteFromLines(readAll())
+
+    /** 纯逻辑判定 (可单测): 最后一会话无正常结束、有里程碑、
+     *  且未写过展示确认, 才算需要弹窗。 */
+    @JvmStatic
+    fun incompleteFromLines(lines: List<String>): Boolean {
         var lastStart = -1
         var lastEnd = -1
+        var lastAck = -1
         var marksAfterStart = 0
         lines.forEachIndexed { index, line ->
             when {
@@ -96,10 +110,12 @@ object CrashLog {
                     marksAfterStart = 0
                 }
                 line.contains("会话正常结束") -> lastEnd = index
+                line.contains("未正常结束日志已展示确认") -> lastAck = index
                 lastStart >= 0 && line.contains("MARK ") -> marksAfterStart++
             }
         }
-        return lastStart >= 0 && lastEnd < lastStart && marksAfterStart > 0
+        return lastStart >= 0 && lastEnd < lastStart &&
+            lastAck < lastStart && marksAfterStart > 0
     }
 
     @JvmStatic

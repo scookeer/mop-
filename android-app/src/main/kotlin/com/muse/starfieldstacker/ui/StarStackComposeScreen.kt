@@ -14,6 +14,7 @@ import com.muse.starfieldstacker.FrameScreenInfo
 import com.muse.starfieldstacker.ScreenAction
 import com.muse.starfieldstacker.ScreenLogic
 import com.muse.starfieldstacker.QuickPreset
+import com.muse.starfieldstacker.ScenePreset
 import com.muse.starfieldstacker.StackModeEntry
 import com.muse.starfieldstacker.StarStackParameterState
 import com.muse.starfieldstacker.EffectiveChecklist
@@ -277,7 +278,7 @@ fun StarStackComposeScreen(
     onShare: () -> Unit,
     onTrails: () -> Unit,
     onRecommended: () -> Unit,
-    onPreset: (QuickPreset) -> Unit,
+    onPreset: (QuickPreset) -> Unit, onScenePreset: (ScenePreset) -> Unit = {},
     onAbout: () -> Unit,
     onDiagnostics: () -> Unit,
     onOpenViewer: () -> Unit = {},
@@ -423,7 +424,7 @@ fun StarStackComposeScreen(
                         onChoiceOption = onChoiceOption, onSpccHintChange = onSpccHintChange,
                         onPickCalibration = onPickCalibration, onClearCalibration = onClearCalibration,
                         onClearCalibrationType = onClearCalibrationType,
-                        onEditExclusions = onEditExclusions, onPreset = onPreset,
+                        onEditExclusions = onEditExclusions, onPreset = onPreset, onScenePreset = onScenePreset,
                         onSave = onSave, onShare = onShare, onTrails = onTrails,
                         onMeteorVideo = onMeteorVideo, onStarTrailVideo = onStarTrailVideo,
                         onPickFolder = onPickFolder, onFormatFilter = onFormatFilter,
@@ -766,7 +767,7 @@ private fun WizardContent(
     onChoiceOption: (String, Int) -> Unit, onSpccHintChange: (String, String) -> Unit,
     onPickCalibration: (String) -> Unit, onClearCalibration: () -> Unit,
     onClearCalibrationType: (String) -> Unit,
-    onEditExclusions: () -> Unit, onPreset: (QuickPreset) -> Unit,
+    onEditExclusions: () -> Unit, onPreset: (QuickPreset) -> Unit, onScenePreset: (ScenePreset) -> Unit = {},
     onSave: () -> Unit, onShare: () -> Unit, onTrails: () -> Unit,
     onOpenViewer: () -> Unit, onOpenViewerAt: (Float) -> Unit,
     onCancelTask: () -> Unit, onExportDiag: () -> Unit, onShowDiag: () -> Unit,
@@ -826,7 +827,7 @@ private fun WizardContent(
             isPano -> PanoParamsContent(state, locked)
             isTimelapse -> TimelapseParamsContent(
                 state, locked, onBooleanOption, onChoiceOption)
-            else -> ParamsStepContent(state, locked, onPreset, onHorizonChange, onBooleanOption,
+            else -> ParamsStepContent(state, locked, onPreset, onScenePreset, onHorizonChange, onBooleanOption,
                 onChoiceOption, onSpccHintChange, onEditExclusions, onEditMask, onMaskPaintClear,
                 onResetDefaults)
         }
@@ -1042,7 +1043,7 @@ private fun PickStepContent(
 @Composable
 private fun ParamsStepContent(
     state: StarStackComposeUiState, locked: Boolean,
-    onPreset: (QuickPreset) -> Unit, onHorizonChange: (Float) -> Unit,
+    onPreset: (QuickPreset) -> Unit, onScenePreset: (ScenePreset) -> Unit = {}, onHorizonChange: (Float) -> Unit,
     onBooleanOption: (String, Boolean) -> Unit, onChoiceOption: (String, Int) -> Unit,
     onSpccHintChange: (String, String) -> Unit, onEditExclusions: () -> Unit,
     onEditMask: () -> Unit, onMaskPaintClear: () -> Unit,
@@ -1090,6 +1091,20 @@ private fun ParamsStepContent(
             }
         }
         Text("快速：不做帧质量分析；标准：推荐设置；细节优先：标准加轻度彩噪抑制。预设只改下方参数区已有的开关。",
+            style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ScenePreset.values().forEach { preset ->
+                OutlinedButton(
+                    onClick = { onScenePreset(preset) },
+                    enabled = !locked,
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, StarPalette.Border),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier.weight(1f)
+                ) { Text(preset.label, maxLines = 1) }
+            }
+        }
+        Text("场景预设：深空/地景/流星一键组合模式与开关；深空背景提取为候选、以实际生效诊断为准。先选场景、再选速度档；速度档不覆盖场景的地面合成/流星加强。",
             style = MaterialTheme.typography.bodySmall, color = StarPalette.Muted)
     }
 SectionCard("参数") {

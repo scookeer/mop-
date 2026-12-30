@@ -46,6 +46,20 @@ class FeedbackLogicTest {
         assertTrue(s.length <= FeedbackLogic.MAX_SUBJECT_CHARS)
     }
 
+    @Test fun localSaveFileNameHasVersionAndTimestamp() {
+        assertEquals("starstack-feedback_6.17.5-starstack-v72.3.5_20261230_235100.zip",
+            FeedbackLogic.localSaveFileName("6.17.5-starstack-v72.3.5", "20261230_235100"))
+        assertEquals("Download/StarStackFeedback", FeedbackLogic.LOCAL_SAVE_RELATIVE_PATH)
+    }
+
+    @Test fun localSaveFileNameSanitized() {
+        val n = FeedbackLogic.localSaveFileName("v1/../x y", "2026/12/30 23:51")
+        assertFalse(n.contains("/")); assertFalse(n.contains(" "))
+        assertTrue(n.startsWith("starstack-feedback_")); assertTrue(n.endsWith(".zip"))
+        assertEquals("starstack-feedback_unknown_unknown.zip",
+            FeedbackLogic.localSaveFileName("  ", ""))
+    }
+
     @Test fun emailBodyHasDescriptionVersionAndAttachmentNote() {
         val b = FeedbackLogic.emailBody("闪退", "版本行")
         assertTrue(b.contains("闪退")); assertTrue(b.contains("版本行"))

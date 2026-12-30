@@ -16,6 +16,19 @@ object FeedbackLogic {
     const val MAX_SUMMARY_BYTES = 32 * 1024
     const val MAX_CRASH_BYTES = 32 * 1024
     const val MAX_DESCRIPTION_CHARS = 500
+    /** 本地保存目标（MediaStore Downloads 相对路径，免存储权限，API 29+）。 */
+    const val LOCAL_SAVE_RELATIVE_PATH = "Download/StarStackFeedback"
+
+    /** 本地保存文件名：含版本+时间戳；版本里的路径/空白字符清洗为下划线。 */
+    fun localSaveFileName(versionName: String, timestamp: String): String {
+        val version = versionName.trim()
+            .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+            .trim('_', '.').ifBlank { "unknown" }
+        val stamp = timestamp.trim()
+            .replace(Regex("[^0-9A-Za-z_-]+"), "_")
+            .trim('_').ifBlank { "unknown" }
+        return "starstack-feedback_${version}_$stamp.zip"
+    }
 
     data class Entry(val name: String, val bytes: ByteArray)
 

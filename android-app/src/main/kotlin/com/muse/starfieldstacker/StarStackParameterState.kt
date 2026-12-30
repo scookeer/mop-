@@ -61,32 +61,71 @@ data class StarStackParameterState(
         return values
     }
 
-    /** 一键预设: 只批量设置已有选项, 不引入新的引擎参数。 */
+    /**
+     * 一键速度预设: 只批量设置已有选项, 不引入新的引擎参数。
+     * 不触碰场景专属键 ground_denoise / meteor_enhance: 先场景后速度档时
+     * 场景组合不被覆盖 (地景地面合成、流星仅弱加强保留); 需改这两键
+     * 走场景预设或手动开关。
+     */
     fun withPreset(preset: QuickPreset): StarStackParameterState = when (preset) {
         QuickPreset.FAST -> copy(
             options = options + mapOf(
                 "gradient" to true, "meteor" to true, "purity" to true, "fast" to true,
-                "ground_denoise" to false, "quality_reject" to false, "quality_weight" to false,
+                "quality_reject" to false, "quality_weight" to false,
                 "normalize_bg" to false, "exposure_match" to false
             ),
             choices = choices + mapOf("chroma_nr" to 0, "tone" to 0, "milky_way" to 0, "trail_fade" to 0, "trail_gap_fill" to 0,
-                "gradient_level" to 1, "denoise_level" to 0, "meteor_enhance" to 0)
+                "gradient_level" to 1, "denoise_level" to 0)
         )
         // 标准 = 原“恢复推荐设置”, 逐项保持不变
         QuickPreset.STANDARD -> copy(
             options = options + mapOf(
-                "ground_denoise" to true, "gradient" to true, "meteor" to true, // v68.33 地面时序合成默认开
+                "gradient" to true, "meteor" to true,
                 "purity" to true,
                 "quality_reject" to true, "quality_weight" to true,
                 "normalize_bg" to true, "exposure_match" to false, "fast" to false
             ),
             choices = choices + mapOf("chroma_nr" to 0, "tone" to 0, "milky_way" to 0, "trail_fade" to 0, "trail_gap_fill" to 0,
-                "gradient_level" to 1, "denoise_level" to 0, "meteor_enhance" to 0)
+                "gradient_level" to 1, "denoise_level" to 0)
         )
         // 细节优先 = 标准 + 加强彩噪抑制
         QuickPreset.DETAIL -> withPreset(QuickPreset.STANDARD).let {
             it.copy(choices = it.choices + mapOf("chroma_nr" to 1))
         }
+    }
+
+    /**
+     * 一键场景预设 (深空/地景/流星): 只批量设置已有 mode/options/choices,
+     * 不引入新引擎参数、不改默认值。布尔 18 + 分段 10 + mode 1;
+     * 不触碰 horizon/spccHint/format/tl_ 与 trail_ 键。幂等。
+     * AI 开关 (缩星/降噪) 不在正式树, 不入预设。
+     * 应用后须 sanitized() + Policy, 冲突以 effective 为准 diag 明示。
+     */
+    fun withScenePreset(preset: ScenePreset): StarStackParameterState {
+        val deep = preset == ScenePreset.DEEPSKY
+        val land = preset == ScenePreset.LANDSCAPE
+        val meteorScene = preset == ScenePreset.METEOR
+        return copy(
+            mode = preset.workflowId,
+            options = options + mapOf(
+                "gradient" to true, "meteor" to true, "purity" to true, "fast" to false,
+                "ground_denoise" to land, "quality_reject" to true, "quality_weight" to true,
+                // 判定: 只深空预设开, 地景/流星关; 全局默认关
+                "normalize_bg" to deep, "exposure_match" to false, "hdr_bracket" to false,
+                // 需暗场帧, 预设禁止静默开; spcc 需 hint; winsor variance default-off
+                "dark_subtract" to false, "bias_subtract" to true, "calib_cfa" to true,
+                "tone_deepsky" to deep, "spcc" to false, "reject_winsor" to false,
+                "clip_chroma_guard" to true,
+                // 深空候选 (合并判定待定), 须 diag 明示 effective
+                "bg_extract" to deep
+            ),
+            choices = choices + mapOf(
+                "meteor_enhance" to if (meteorScene) 1 else 0,
+                "chroma_nr" to if (deep) 1 else 0,
+                "gradient_level" to 1, "denoise_level" to 0, "tone" to 0, "milky_way" to 0,
+                "partial_mode" to 0, "drizzle" to 0, "drizzle_pixfrac" to 1, "tiff_domain" to 0
+            )
+        )
     }
 
     companion object {
@@ -118,7 +157,7 @@ data class StarStackParameterState(
         val defaultOptions = mapOf(
             "gradient" to true, "meteor" to true, "purity" to true, "fast" to false,
             "ground_denoise" to true, "quality_reject" to false, "quality_weight" to false,
-            "normalize_bg" to true, "exposure_match" to false, "hdr_bracket" to false, // 默认开对齐引擎恒开 (旧存档已存 false 保持原选择, 关时明示恒开)
+            "normalize_bg" to false, "exposure_match" to false, "hdr_bracket" to false, // 全局默认关 (引擎恒开靠明示文案, 关时成片不变)
             // v68.30 深空档: 主暗场相减默认关 (需暗场/偏置帧, 开而无帧引擎明确报错);
             // 深空调性默认开, 但仅纯天空 (深空) 模式生效 (Policy 门控), 地景默认不变。
             "dark_subtract" to false, "tone_deepsky" to true,
@@ -184,4 +223,11 @@ enum class QuickPreset(val label: String, val hint: String) {
     FAST("快速", "关闭帧质量分析，处理最快"),
     STANDARD("标准", "推荐设置：自动剔帧、加权、背景归一化"),
     DETAIL("细节优先", "标准 + 加强彩噪抑制")
+}
+
+/** 一键场景预设: 与速度档 QuickPreset 正交, 先场景后速度档。 */
+enum class ScenePreset(val label: String, val hint: String, val workflowId: Int) {
+    DEEPSKY("深空", "纯天空 + 深空调性 + 背景提取候选", 1),
+    LANDSCAPE("地景", "地景堆栈 + 地面时序合成", 0),
+    METEOR("流星", "流星摄影 + 弱流星加强", 3)
 }

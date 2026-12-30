@@ -600,8 +600,14 @@ object FrameIo {
      * 24MP 可达 1.5GB）、帧副本与旧产物会一直占用缓存。仅在确认没有任务
      * 在跑时调用。同时清理 24 小时前的分享打包目录。
      */
+    /**
+     * 只清 starfield-v3 工作文件 (band/frame/calib/result/sfbayer/
+     * export/job)。冷启动 purge 与存储上限分支共用同一口径:
+     * 上限分支不清这类文件时, 连跑增长主因若在此, 触顶不收敛。
+     * 仅在确认没有任务在跑时调用 (终态/冷启动)。
+     */
     @JvmStatic
-    fun purgeStaleWork(cacheDir: File, cutoffMs: Long = Long.MAX_VALUE): Long {
+    fun purgeV3WorkFiles(cacheDir: File, cutoffMs: Long = Long.MAX_VALUE): Long {
         var freed = 0L
         try {
             val fs = File(cacheDir, "starfield-v3").listFiles()
@@ -623,6 +629,17 @@ object FrameIo {
                     }
                 }
             }
+        } catch (_: Throwable) {
+            // 清理失败不影响使用
+        }
+        return freed
+    }
+
+    @JvmStatic
+    fun purgeStaleWork(cacheDir: File, cutoffMs: Long = Long.MAX_VALUE): Long {
+        var freed = 0L
+        try {
+            freed += purgeV3WorkFiles(cacheDir, cutoffMs)
             File(cacheDir, "selfcheck").listFiles()?.forEach { z ->
                 if (z.isFile && z.name.startsWith("share_") && z.name.endsWith(".zip") &&
                     z.lastModified() < System.currentTimeMillis() - 24L * 60 * 60 * 1000) {

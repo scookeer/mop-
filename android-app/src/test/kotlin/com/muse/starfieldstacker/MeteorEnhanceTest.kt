@@ -42,9 +42,11 @@ class MeteorEnhanceTest {
         assertEquals(2, trails.choices["meteor_enhance"])
     }
 
-    @Test fun presetsKeepEnhanceOff() {
+    @Test fun speedPresetsKeepEnhanceSceneKey() {
+        // 速度档不覆盖场景专属键: 流星场景的加强档位在切速度档后保留
         val on = StarStackParameterState(mode = 3).withChoice("meteor_enhance", 2)
-        assertEquals(0, on.withPreset(QuickPreset.FAST).choices["meteor_enhance"])
-        assertEquals(0, on.withPreset(QuickPreset.STANDARD).choices["meteor_enhance"])
+        assertEquals(2, on.withPreset(QuickPreset.FAST).choices["meteor_enhance"])
+        assertEquals(2, on.withPreset(QuickPreset.STANDARD).choices["meteor_enhance"])
+        assertEquals(2, on.withPreset(QuickPreset.DETAIL).choices["meteor_enhance"])
     }
 }

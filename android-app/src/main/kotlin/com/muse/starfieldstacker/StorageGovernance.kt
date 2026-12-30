@@ -139,6 +139,11 @@ object StorageGovernance {
                 freed += purgeDirContents(File(filesDir, "starstack_checkpoints"))
                 freed += purgeResultTemps(cacheDir, keepRuns = 0)
                 freed += purgeDirContents(File(cacheDir, "share"))
+                // 触顶补清 v3 工作文件 (frame/band/export/job 等):
+                // 旧版只清 checkpoint/result/share, 连跑增长主因若是
+                // v3 工作文件 (魅族实测 +73MB/趟), 触顶后仍超上限
+                // 不收敛, 须冷启动 purge 才清。终态无任务在跑, 安全。
+                freed += FrameIo.purgeV3WorkFiles(cacheDir)
             }
         } catch (_: Throwable) {
         }
@@ -246,6 +251,10 @@ object StorageGovernance {
                     .forEach { freed += deleteTree(it) }
                 freed += purgeResultTemps(cacheDir, keepRuns = 0)
                 freed += purgeDirContents(File(cacheDir, "share"))
+                // 与会话内上限分支同口径补清 v3 工作文件 (cutoff
+                // 保护竞态新任务); 冷启动开头已清过一轮, 此处兜底
+                // purge 期间口径外残留, 保证触顶后收敛。
+                freed += FrameIo.purgeV3WorkFiles(cacheDir, cutoffMs = nowMs)
             }
             // 历史缩略图上限
             val thumbs = File(filesDir, "history_thumbs").listFiles()

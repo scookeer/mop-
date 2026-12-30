@@ -168,4 +168,39 @@ class StorageGovernanceTest {
         }
         root.deleteRecursively()
     }
+
+    @Test fun sessionBoundCapPurgesV3WorkFiles() {
+        // 魅族实测连跑 +73MB/趟主因 starfield-v3 工作文件:
+        // 旧版上限分支只清 checkpoint/result/share, 触顶不收敛。
+        // 新版触顶补清 frame/band/export/job, 总量回落上限内;
+        // 未触顶时 v3 工作文件不动 (结果页/导出仍可用)。
+        val root = Files.createTempDirectory("storage-cap-v3").toFile()
+        val cache = File(root, "cache"); val files = File(root, "files")
+        val now = 1_700_000_000_000L
+        val mb = 1024L * 1024
+        // 未触顶: 100MB v3 工作文件保留
+        sparse(File(cache, "starfield-v3/frame0.argb"), 100 * mb, now)
+        StorageGovernance.enforceSessionBound(cache, files)
+        assertTrue("未触顶不误删 v3 工作文件",
+            File(cache, "starfield-v3/frame0.argb").exists())
+        // 触顶: v3 工作文件合计 600MB > 512MiB 上限
+        sparse(File(cache, "starfield-v3/starfield_band_0.tmp"), 200 * mb, now)
+        sparse(File(cache, "starfield-v3/frame1.src"), 150 * mb, now)
+        sparse(File(cache, "starfield-v3/export.tif"), 100 * mb, now)
+        sparse(File(cache, "starfield-v3/job1.spec"), 1 * mb, now)
+        sparse(File(cache, "starfield-v3/job1.result"), 1 * mb, now)
+        sparse(File(cache, "starfield-v3/result1.argb"), 50 * mb, now)
+        // 非工作文件 (用户相关/未知) 不清
+        write(File(cache, "starfield-v3/keep-note.txt"), 1_000, now)
+        val freed = StorageGovernance.enforceSessionBound(cache, files)
+        assertTrue("触顶释放量 freed=$freed", freed >= 600 * mb)
+        val v3 = File(cache, "starfield-v3").listFiles()?.map { it.name } ?: emptyList()
+        assertEquals("v3 只剩非工作文件", listOf("keep-note.txt"), v3)
+        val intermediate = StorageGovernance.usage(cache, files)
+            .filter { it.name !in setOf("spcc", "skyseg_ncnn") }
+            .sumOf { it.bytes }
+        assertTrue("触顶后收敛 intermediate=$intermediate",
+            intermediate <= StorageGovernance.INTERMEDIATE_CAP_BYTES)
+        root.deleteRecursively()
+    }
 }

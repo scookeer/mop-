@@ -261,7 +261,12 @@ class MainActivity : ComponentActivity() {
         var crashTail: String? = null
         if (!sessionChecked) {
             sessionChecked = true
-            if (CrashLog.lastSessionIncomplete()) crashTail = CrashLog.tailLines(40)
+            if (CrashLog.lastSessionIncomplete()) {
+                crashTail = CrashLog.tailLines(40)
+                // 展示确认必须在本次 sessionStart 之前落盘, 否则确认行
+                // 归到本次会话, 下次冷启动仍重复弹同一旧日志。
+                CrashLog.acknowledgeIncompleteShown()
+            }
         } else {
             CrashLog.mark("页面重建（同一进程，任务运行中=${stackVm.isBusy}）")
         }
@@ -461,6 +466,7 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onPreset = { p -> applyPreset(p); refreshComposeUi() },
+                onScenePreset = { p -> applyScenePreset(p); refreshComposeUi() },
                 onAbout = { showAbout() },
                 onDiagnostics = {
                     val diagnostic = DiagDump.readLastDiagFromDisk()
@@ -843,10 +849,44 @@ class MainActivity : ComponentActivity() {
         val note = TextView(this).apply {
             text = "反馈包默认包含：diag、summary、崩溃日志尾部、应用版本、设备型号、" +
 "Android 版本与存储余量，约 150KB。不会自动发送：点「邮件发送」打开邮件应用" +
-                "（收件人/主题/附件已预填，确认后发送）；无邮件应用时降级系统分享并明示。"
+                "（收件人/主题/附件已预填，确认后发送）；无邮件应用时降级系统分享并明示。" +
+                "点「本地保存反馈包」保存到 Downloads/StarStackFeedback/，不联网、不自动上传。"
             setTextSize(12f)
         }
+        val saveLocal = android.widget.Button(this).apply {
+            text = "本地保存反馈包"
+            setOnClickListener {
+                val descText = desc.text.toString()
+                val withImage = includeImage.isChecked
+                isEnabled = false
+                Thread {
+                    try {
+                        val saved = FeedbackClient.buildAndSaveLocally(
+                            this@MainActivity, descText, lastSummary,
+                            withImage, resultBitmap)
+                        CrashLog.mark("反馈包已本地保存: ${saved.displayPath} (${saved.bytes}B)")
+                        runOnUiThread {
+                            isEnabled = true
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("已保存到本地")
+                                .setMessage("路径：${saved.displayPath}\n大小：${saved.bytes} 字节")
+                                .setPositiveButton("知道了", null)
+                                .show()
+                        }
+                    } catch (t: Throwable) {
+                        CrashLog.mark("反馈包本地保存失败: $t")
+                        runOnUiThread {
+                            isEnabled = true
+                            Toast.makeText(this@MainActivity,
+                                "本地保存失败：${t.message ?: t.javaClass.simpleName}",
+                                Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.start()
+            }
+        }
         layout.addView(desc); layout.addView(includeImage); layout.addView(note)
+        layout.addView(saveLocal)
         AlertDialog.Builder(this)
             .setTitle("反馈问题")
             .setView(layout)
@@ -1835,6 +1875,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyRecommended() = applyPreset(QuickPreset.STANDARD, "已恢复推荐设置")
+
+    private fun applyScenePreset(preset: ScenePreset) {
+        if (paramsLocked()) return
+        parameterState = parameterState.withScenePreset(preset).sanitized()
+        persistParameters()
+        refreshComposeUi()
+        Toast.makeText(this, "已应用场景预设：${preset.label}（${preset.hint}）", Toast.LENGTH_SHORT).show()
+    }
 
     private fun applyPreset(preset: QuickPreset, toast: String = "已应用预设：${preset.label}（${preset.hint}）") {
         if (paramsLocked()) return
