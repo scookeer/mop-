@@ -4,16 +4,16 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.5**（versionCode 459 / crate 6.17.5）
+当前版本：**v72.3.6**（versionCode 460 / crate 6.17.5）
 
 下载（GitHub Release，APK + 源码 zip）：
 
-https://github.com/scookeer/mop-/releases/tag/build-188-v72.3.5
+https://github.com/scookeer/mop-/releases/tag/build-189-v72.3.6
 
-> 状态如实标注：v72.3.5 已通过主机验证矩阵（cargo 两档 368+11、
-> Kotlin 0 error、JUnit 161、锚点逐字节）与 GitHub Actions #188 全绿构建；
-> 本版筛片兜底与 HDR noop 修复**真机验证中**，筛片双兜底函数已入引擎
-> 但历史基线接线未做、当前生产路径未启用，欢迎反馈真机问题（见文末模板）。
+> 状态如实标注：v72.3.6 已通过 Kotlin 0 error、JUnit 174 与
+> GitHub Actions #189 全绿构建（引擎未改，锚点口径不变）；
+> 本版三项（反馈本地保存、诊断弹窗/存储触顶、场景预设）**真机验证中**，
+> 筛片历史系数与 AI 缩星/降噪未入本版，欢迎反馈真机问题（见文末模板）。
 
 ## 为什么做这个
 
@@ -78,6 +78,17 @@ https://github.com/scookeer/mop-/releases/tag/build-188-v72.3.5
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.6 更新要点
+
+- **场景预设**：深空/地景/流星一键预设，只批量设置已有参数；
+  背景归一化只在深空预设默认开，全局默认关（引擎恒开靠明示文案）。
+- **反馈本地保存**：反馈包可存到 Download/StarStackFeedback，
+  失败明示，不恢复网络权限，邮件反馈不变。
+- **诊断弹窗/存储触顶修复**：旧诊断日志展示后确认，不再冷启动重复弹；
+  存储触顶清理覆盖 band/frame/calib 等工作文件。
+- **验证**：Kotlin 0 error、JUnit 174 过、GitHub Actions #189 全绿。
+  真机验证中；筛片系数与 AI 运行时未验、未入本版。
 
 ## v72.3.5 更新要点
 
