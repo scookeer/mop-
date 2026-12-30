@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -14,6 +15,19 @@ ncnn::Net g_skynet;
 bool g_loaded = false;
 std::string g_loaded_param;
 std::string g_loaded_bin;
+
+// 2026-12-30 魅族20 实证: 同进程第二次推理在 libomp
+// __kmp_affinity_initialize 断言 abort (SIGABRT, tombstone 两次同栈),
+// v71 的 Net clear+重载治不了这一层。首次并行区 fork 前关掉
+// libomp affinity 初始化; 384x384 小模型 2 线程绑核收益可忽略。
+// setenv overwrite=0: 不覆盖外部已设环境。
+void disable_omp_affinity_once() {
+    static std::once_flag flag;
+    std::call_once(flag, [] {
+        setenv("KMP_AFFINITY", "disabled", 0);
+        setenv("OMP_PROC_BIND", "false", 0);
+    });
+}
 
 bool ensure_loaded(const std::string& param_path, const std::string& bin_path, bool use_vulkan) {
     // v71: 同进程第二次推理必崩 (延时连跑第二趟崩在 mask_model 与
@@ -69,6 +83,7 @@ Java_com_muse_starfieldstacker_NcnnSkySemanticSegmenter_nativeSegmentSky(
     if (c_bin) env->ReleaseStringUTFChars(j_bin_path, c_bin);
 
     std::lock_guard<std::mutex> lock(g_net_mu);
+    disable_omp_affinity_once();
     if (!ensure_loaded(param_path, bin_path, j_use_vulkan == JNI_TRUE)) {
         // Fallback to CPU if Vulkan initialization failed on a device driver
         if (j_use_vulkan == JNI_TRUE && !ensure_loaded(param_path, bin_path, false)) {
