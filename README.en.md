@@ -5,18 +5,20 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.4** (versionCode 458 / crate 6.17.4)
+Current version: **v72.3.5** (versionCode 459 / crate 6.17.5)
 
 Download (GitHub Release, APK + source zip):
 
-https://github.com/scookeer/mop-/releases/tag/build-187-v72.3.4
+https://github.com/scookeer/mop-/releases/tag/build-188-v72.3.5
 
-> Status, stated plainly: v72.3.4 passed the host validation matrix
-> (cargo 367+11 both profiles, Kotlin 0 errors, JUnit 161, anchor
-> byte-identical) and a fully green GitHub Actions build (#187);
-> this release's three fixes (bright square pedestal, checkpoint
-> storage, parameter switches) are **still being verified on device**.
-> Device reports are welcome (template at the end).
+> Status, stated plainly: v72.3.5 passed the host validation matrix
+> (cargo 368+11 both profiles, Kotlin 0 errors, JUnit 161, anchor
+> byte-identical) and a fully green GitHub Actions build (#188);
+> this release's screening fallback and HDR no-op fixes are **still
+> being verified on device**. The dual-fallback screening function is
+> in the engine but its history-baseline wiring is not done, so the
+> production path does not use it yet. Device reports are welcome
+> (template at the end).
 
 ## Why
 
@@ -109,6 +111,30 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.5 highlights
+
+- **Screening fallback**: when bad frames are the majority, median
+  baselines get polluted and bad frames slip through; the background
+  baseline is now p25 and the flux fallback p75. In a 70%-overexposed
+  group, 14/14 bad frames are flagged with 0 good frames excluded
+  (group guard downgrades to downweighting). Real bad-frame detection
+  still awaits device/real-material verification.
+- **Dual-fallback screening (not wired, stated plainly)**: the
+  history-baseline arm screen_dual is in the engine and simulated
+  dark-scene majority-bad detection is 100% with 0 false exclusions,
+  but the history-score source is not wired up; production still uses
+  the original screen path.
+- **HDR no-op fix**: with HDR on but no bracket (no_bracket), output
+  used to differ 7.19% from HDR off; accumulation is now gated on
+  requested&&effective, and same-exposure on/off output is
+  byte-identical (0% changed). Real-bracket highlight recovery still
+  awaits real bracketed sequences.
+- Earlier v72.3.4: bright square pedestal, checkpoint storage and
+  four parameter-switch fixes.
+- **Validation**: cargo lib 368 + synthetic 11 both profiles, JUnit
+  161, anchor byte-identical, GitHub Actions #188 green. Device
+  verification in progress.
 
 ## v72.3.4 highlights
 
