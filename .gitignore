@@ -11,6 +11,7 @@ captures/
 .cxx/
 third_party/ncnn-android-cache/
 *.keystore
+!android-app/starstack-debug.keystore
 *.jks
 keystore.properties
 starfield-v*-source.zip
