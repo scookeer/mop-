@@ -59,6 +59,14 @@ pub fn hdr_sat_floor_mode() -> i32 {
         .filter(|v: &i32| (0..=2).contains(v)).unwrap_or(1)
 }
 
+/// 累积端 HDR 饱和权重是否启用: 仅包围真生效时。requested 但
+/// effective=0 (no_bracket, 含短曝帧对齐跳过后无包围) 时必须关,
+/// 否则同曝光削顶样本仍被降权、max 平面仍挡削顶样本, 产物与
+/// hdr=0 不逐字节一致 (FarmDrill 实测 changed 7.19%)。
+pub fn hdr_accum_enabled(requested: bool, effective: bool) -> bool {
+    requested && effective
+}
+
 /// 饱和感知因子: raw_max <= lo → 1, >= hi → 0, 之间 smoothstep。
 pub fn hdr_sat_ramp(raw_max: f32, lo: f32, hi: f32) -> f32 {
     if !raw_max.is_finite() {
@@ -532,6 +540,14 @@ mod tests {
         let clip_short = hdr_weight([4.0; 3], 4.0, [0.0; 3], 0.85, 0.985, HDR_SAT_FLOOR, 1);
         let clip_long = hdr_weight([0.25; 3], 0.25, [0.0; 3], 0.85, 0.985, HDR_SAT_FLOOR, 1);
         assert!(clip_short > clip_long * 100.0, "{clip_short} {clip_long}");
+    }
+
+    #[test]
+    fn hdr_accum_only_when_effective() {
+        assert!(!hdr_accum_enabled(false, false));
+        assert!(!hdr_accum_enabled(true, false), "no_bracket 须逐字节回 hdr=0 累积口径");
+        assert!(hdr_accum_enabled(true, true));
+        assert!(!hdr_accum_enabled(false, true));
     }
 
     #[test]

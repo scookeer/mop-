@@ -843,7 +843,7 @@ pub fn screen(q: &[FrameQuality], o: &ScreenOptions) -> ScreenPlan {
     let b_stars = percentile(&q.iter().map(|x| x.stars as f32).collect::<Vec<_>>(), 0.75).max(1.0);
     let b_fwhm = percentile(&q.iter().map(|x| x.fwhm).collect::<Vec<_>>(), 0.25);
     let b_noise = percentile(&q.iter().map(|x| x.noise).collect::<Vec<_>>(), 0.25);
-    let b_bg = percentile(&q.iter().map(|x| x.bg_median).collect::<Vec<_>>(), 0.5);
+    let b_bg = percentile(&q.iter().map(|x| x.bg_median).collect::<Vec<_>>(), 0.25); // majority-bad fallback: p25 not median
     let b_flux = {
         // 好帧子集流量中位: 过曝/噪声帧流量虚高污染全组分位。
         let good: Vec<f32> = q.iter().filter(|x| {
@@ -853,14 +853,14 @@ pub fn screen(q: &[FrameQuality], o: &ScreenOptions) -> ScreenPlan {
                 && (x.elong < 1.0 || x.elong <= 1.5)
         }).map(|x| x.star_flux).collect();
         if good.len() >= 2 { percentile(&good, 0.5) }
-        else { percentile(&q.iter().map(|x| x.star_flux).collect::<Vec<_>>(), 0.5) }
+        else { percentile(&q.iter().map(|x| x.star_flux).collect::<Vec<_>>(), 0.75) } // majority-bad fallback
     };
     let b_elong = percentile(&q.iter().map(|x| x.elong).collect::<Vec<_>>(), 0.25);
     // 背景展宽组内基线 (暗角常态全组一致): 梯度判相对超出量,
     // 不用绝对值误伤真实暗角 (镇安类好帧)。
     let b_spread = percentile(&q.iter().map(|x| x.bg_spread).collect::<Vec<_>>(), 0.25);
     plan.baseline = format!(
-        "stars_p75={:.0},fwhm_p25={:.2},noise_p25={:.4},bg_med={:.5},flux_med={:.3},elong_p25={:.2},weights=0.25/0.20/0.15/0.15/0.15/0.10,downweight<{:.2},exclude<{:.2}",
+        "stars_p75={:.0},fwhm_p25={:.2},noise_p25={:.4},bg_p25={:.5},flux_base={:.3},elong_p25={:.2},weights=0.25/0.20/0.15/0.15/0.15/0.10,downweight<{:.2},exclude<{:.2}",
         b_stars, b_fwhm, b_noise, b_bg, b_flux, b_elong, down_line, excl_line);
     let star_hard = if o.landscape { 0.25 } else { 0.35 };
     for i in 0..n {
@@ -1403,4 +1403,18 @@ mod tests {
         let p2 = screen(&q, &o);
         assert_eq!(p2.counts, (117, 0, 0));
     }
+}
+
+/// Dual fallback: normalized lines (already group-relative via p25/p75 baselines)
+/// plus historical same-scene baseline. history<=0 disables history arm.
+pub fn screen_dual(q: &[FrameQuality], o: &ScreenOptions, history_score: f32) -> ScreenPlan {
+    if history_score <= 0.0 { return screen(q, o); }
+    let mut o2 = o.clone();
+    // history arm: exclude below 0.64*history, downweight below 0.85*history,
+    // combined with normalized lines by max (dual fallback).
+    let down = if o.downweight_score > 0.0 { o.downweight_score } else { 0.85 };
+    let excl = if o.exclude_score > 0.0 { o.exclude_score } else { 0.45 };
+    o2.downweight_score = down.max(0.85 * history_score);
+    o2.exclude_score = excl.max(0.64 * history_score);
+    screen(q, &o2)
 }

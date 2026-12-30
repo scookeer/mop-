@@ -2752,6 +2752,12 @@ fn stack_aligned_inner(
 
     // ---- 累加相位 ----
     let mut aopt = opt.clone();
+    // HDR requested 但 effective=0 (no_bracket): 累积端饱和权重/
+    // max 挡削顶/中值挡削顶全部关, 回 hdr=0 累积口径逐字节;
+    // requested/effective/groups diag 与摘要明示保留 (r/opt 不动)。
+    if !hdr_accum_enabled(opt.hdr_bracket, r.hdr_effective) {
+        aopt.hdr_bracket = false;
+    }
     if opt.meteor {
         aopt.meteor_skip = meteor_skip_frames(&infos);
     }
@@ -2812,8 +2818,8 @@ fn stack_aligned_inner(
             } else { String::new() }
         ));
         // requested/effective 分开报, 不静默劣化: 未检出曝光差时
-        // 饱和权重仍在 (同曝光削顶样本降权) 但高光滚降不启用,
-        // 摘要明说, 用户可据此判断是否选错帧组/参考帧。
+        // 饱和权重与高光滚降均不启用 (aopt 已关, 逐字节回 hdr=0
+        // 累积口径), 摘要明说, 用户可据此判断是否选错帧组/参考帧。
         if r.hdr_effective {
             sum.push_str(&format!(
                 "HDR 包围合成: 已生效 (曝光组 {}, 增益 {:.2}–{:.2}, EXIF 真值 {} 帧/星流量 {} 帧; 饱和感知权重 + 8bit 高光滚降)\n",
@@ -2821,7 +2827,7 @@ fn stack_aligned_inner(
             ));
         } else {
             sum.push_str(&format!(
-                "HDR 包围合成: 已开启但未检出包围曝光差 (曝光组 {}, 增益 {:.2}–{:.2}), 按普通堆栈 + 饱和权重处理, 高光滚降未启用; 请确认选入不同曝光帧且参考帧为中间曝光\n",
+                "HDR 包围合成: 已开启但未检出包围曝光差 (曝光组 {}, 增益 {:.2}–{:.2}), 按普通堆栈处理 (饱和权重与高光滚降均未启用, 与未开 HDR 同口径); 请确认选入不同曝光帧且参考帧为中间曝光\n",
                 r.hdr_groups, r.hdr_gain_min, r.hdr_gain_max
             ));
         }
@@ -2837,7 +2843,7 @@ fn stack_aligned_inner(
     // 且 max 平面已抑制选区注入, 鬼影不会被融合带回)。
     if opt.partial_mode == PARTIAL_MEDIAN && acc.p_partial >= 0 {
         report(prog, acc.valid, n, "正在做选区时序中值…");
-        median_blend_pass(src, store, &acc, opt, acc.p_partial, w, h)?;
+        median_blend_pass(src, store, &acc, &aopt, acc.p_partial, w, h)?;
     }
     if acc.p_partial >= 0 {
         store.free_plane(acc.p_partial);
