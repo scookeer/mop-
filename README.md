@@ -4,16 +4,16 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.4**（versionCode 458 / crate 6.17.4）
+当前版本：**v72.3.5**（versionCode 459 / crate 6.17.5）
 
 下载（GitHub Release，APK + 源码 zip）：
 
-https://github.com/scookeer/mop-/releases/tag/build-187-v72.3.4
+https://github.com/scookeer/mop-/releases/tag/build-188-v72.3.5
 
-> 状态如实标注：v72.3.4 已通过主机验证矩阵（cargo 两档 367+11、
-> Kotlin 0 error、JUnit 161、锚点逐字节）与 GitHub Actions #187 全绿构建；
-> 本版三项修复（亮小方框、checkpoint 存储、参数开关）**真机验证中**，
-> 欢迎反馈真机问题（见文末模板）。
+> 状态如实标注：v72.3.5 已通过主机验证矩阵（cargo 两档 368+11、
+> Kotlin 0 error、JUnit 161、锚点逐字节）与 GitHub Actions #188 全绿构建；
+> 本版筛片兜底与 HDR noop 修复**真机验证中**，筛片双兜底函数已入引擎
+> 但历史基线接线未做、当前生产路径未启用，欢迎反馈真机问题（见文末模板）。
 
 ## 为什么做这个
 
@@ -78,6 +78,21 @@ https://github.com/scookeer/mop-/releases/tag/build-187-v72.3.4
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.5 更新要点
+
+- **筛片兜底**：多数坏帧时中位数基线会被污染导致坏帧漏检，背景基线
+  改 p25、flux 兜底改 p75；70% 过曝组坏帧标出 14/14、好帧误排 0
+  （组守卫降为降权）。真实坏帧检出率待真机/真实素材验证。
+- **筛片双兜底（未接线明示）**：历史基线臂 screen_dual 已入引擎，
+  模拟暗场景+多数坏帧三档检出 100%/误排 0；但历史分数来源接线未做，
+  当前生产路径仍走原 screen，未启用。
+- **HDR noop 修复**：HDR 开但无包围（no_bracket）时产物曾与关闭改动
+  7.19%，现累积端按 requested&&effective 门控，同曝光组开/关逐字节
+  一致改动 0%。真实包围高光恢复仍待实拍验证。
+- 此前 v72.3.4：亮小方框、checkpoint 存储、参数开关四项修复。
+- **验证**：cargo 两档 lib 368 + synthetic 11 全过，JUnit 161 过，
+  锚点逐字节一致，GitHub Actions #188 全绿。真机验证中。
 
 ## v72.3.4 更新要点
 
