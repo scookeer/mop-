@@ -5,20 +5,18 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.5** (versionCode 459 / crate 6.17.5)
+Current version: **v72.3.6** (versionCode 460 / crate 6.17.5)
 
 Download (GitHub Release, APK + source zip):
 
-https://github.com/scookeer/mop-/releases/tag/build-188-v72.3.5
+https://github.com/scookeer/mop-/releases/tag/build-189-v72.3.6
 
-> Status, stated plainly: v72.3.5 passed the host validation matrix
-> (cargo 368+11 both profiles, Kotlin 0 errors, JUnit 161, anchor
-> byte-identical) and a fully green GitHub Actions build (#188);
-> this release's screening fallback and HDR no-op fixes are **still
-> being verified on device**. The dual-fallback screening function is
-> in the engine but its history-baseline wiring is not done, so the
-> production path does not use it yet. Device reports are welcome
-> (template at the end).
+> Status, stated plainly: v72.3.6 passed Kotlin 0 errors, JUnit 174
+> and a fully green GitHub Actions build (#189); the engine is unchanged.
+> This release's three items (feedback local save, diagnostic dialog /
+> storage-cap fix, scene presets) are **still being verified on device**.
+> Screening history coefficients and AI shrink/denoise are not in this
+> release. Device reports are welcome (template at the end).
 
 ## Why
 
@@ -111,6 +109,21 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.6 highlights
+
+- **Scene presets**: one-tap deep-sky / landscape / meteor presets that
+  only batch-set existing parameters; background normalization defaults
+  on only in the deep-sky preset, off globally.
+- **Feedback local save**: feedback bundles can be saved to
+  Download/StarStackFeedback with explicit failure reporting; no network
+  permission restored, email feedback unchanged.
+- **Diagnostic dialog / storage cap**: old diagnostic logs are
+  acknowledged after display instead of re-popping on cold start;
+  storage-cap cleanup now covers band/frame/calib work files.
+- **Validation**: Kotlin 0 errors, JUnit 174, GitHub Actions #189 green.
+  Device verification in progress; screening coefficients and AI runtime
+  unverified and not included.
 
 ## v72.3.5 highlights
 
