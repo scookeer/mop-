@@ -12,7 +12,7 @@ plugins {
 val crateVersion = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
     .find(rootProject.file("rust/Cargo.toml").readText())?.groupValues?.get(1)
     ?: error("rust/Cargo.toml 未找到 [package] version")
-val appVersion = "72.3.8"
+val appVersion = "72.3.9"
 
 android {
     namespace = "com.muse.starfieldstacker"
@@ -24,10 +24,14 @@ android {
         applicationId = "com.muse.starfieldstacker"
         minSdk = 26
         targetSdk = 34 // Keep current platform behavior during the migration.
-        versionCode = 462
+        versionCode = 463
         versionName = "$crateVersion-starstack-v$appVersion"
         buildConfigField("String", "ENGINE_CRATE_VERSION", "\"$crateVersion\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // 引擎 native 仅 arm64 构建; 限定 ABI 防 ORT AAR 四 ABI
+        // .so 全量入包 (实测 AAR 59,335,382B, arm64 .so
+        // 未压缩 36,429,976B)。代价: x86 模拟器不可装。
+        ndk { abiFilters += "arm64-v8a" }
     }
 
     buildFeatures { compose = true; buildConfig = true }
@@ -98,6 +102,15 @@ dependencies {
     implementation("androidx.compose.runtime:runtime")
     debugImplementation("androidx.compose.ui:ui-tooling")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
+    // AI 链标准 ORT 运行时 (实验默认关): AAR 1.32.0 已落盘
+    // 实测 59,335,382B 四 ABI sha256 8e8dbb41..ad628,
+    // abiFilters 只取 arm64; asset 二进制不入 patch, 按
+    // assets/ai/denoise_fp16.onnx 路径/哈希落位 (NOTICE/
+    // provenance 同目录)。AAR manifest 带 INTERNET+
+    // telemetry provider, 已在 AndroidManifest merger 移除,
+    // 不恢复联网权限。denoise 自训项目自有 provenance 已清 (见 assets/ai/PROVENANCE.md);
+    // custom build 为后续体积档。
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 
     testImplementation("junit:junit:4.13.2")
 }

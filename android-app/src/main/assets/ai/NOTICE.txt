@@ -1,0 +1,18 @@
+AI denoise model asset (experimental, default off)
+File: denoise_fp16.onnx
+Bytes: 2194382
+MD5: bd8939fc98fcef412b5f6ec0f492c281
+SHA256: d546969d600d6928e2096e7308180bf6fcce7ff9a21ebd6b972498faca3efff4
+IO: [1,4,512,512] fp16 -> [1,3,512,512] fp16 (40 nodes)
+
+PROVENANCE: Self-trained by the project (2026-12-29/30), project-owned,
+distributed with the app. Training data: four project-owned sample
+groups, 24 crops total (M42/M45/NGC7000/FarmDrill) plus procedurally
+generated synthetic noise. No NASA/ESO imagery and no third-party
+pretrained weights were used. Original photographers of the four sample
+groups are not recorded in the sample package manifest and are unknown.
+Full hash chain: see PROVENANCE.md in this directory.
+Project license not yet selected; this notice does not select one.
+The nox MIT license does not cover this model. ONNX Runtime is MIT
+(Microsoft); its AAR telemetry/INTERNET manifest entries are removed
+by the app manifest merger.

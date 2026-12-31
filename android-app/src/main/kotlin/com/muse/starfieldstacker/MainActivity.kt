@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
         const val REQ_PERM_PANO = 1008 // 全景保存 (API<29) 存储权限; 选图已并入向导共用 REQ_PICK
         const val REQ_PERM_TL = 1009 // 延时保存 (API<29) 存储权限
         const val REQ_PICK_FOLDER = 1010 // 文件夹导入 (OPEN_DOCUMENT_TREE)
+        const val REQ_NOX_IMPORT = 1011 // noX 可选包本地导入 (OPEN_DOCUMENT, 不联网)
 
         // v1.4 输出格式: 与结果绑定的保存状态 (格式在堆栈时确定, TIFF
         // 需要堆栈期导出浮点数据; 保存时按 resultFormat 写出并回报大小)
@@ -443,6 +444,7 @@ class MainActivity : ComponentActivity() {
                 },
                 onExportDiag = { shareDiag() },
                 onFeedback = { showFeedbackDialog() },
+                onImportNoxPack = { pickNoxPack() },
                 onHistoryRerun = { runId -> rerunFromHistory(runId) },
                 onHistoryDelete = { runId ->
                     if (stackVm.deleteHistory(runId)) {
@@ -1464,6 +1466,7 @@ class MainActivity : ComponentActivity() {
             versionText = nativeStatusText,
             selectedCount = selected.size,
             formatFilter = formatFilter,
+            noxPackLabel = NoxPack.statusLabel(NoxPack.status(filesDir)),
             photoUris = selected.toList(),
             photoNames = photoNamesCache,
             referenceIndex = referenceIndex,
@@ -1954,8 +1957,42 @@ class MainActivity : ComponentActivity() {
         refreshComposeUi()
     }
 
+    /** noX 可选包导入入口: 本地文件选择, 不下载不联网;
+     *  无包时 UI 明示未装, 导入校验 sha256 后原子落盘。 */
+    private fun pickNoxPack() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        startActivityForResult(intent, REQ_NOX_IMPORT)
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_NOX_IMPORT) {
+            val uri = if (resultCode == RESULT_OK) data?.data else null
+            if (uri == null) return
+            Toast.makeText(this, "noX 包校验导入中（约 109MB）…", Toast.LENGTH_SHORT).show()
+            Thread {
+                val tmp = java.io.File(cacheDir, "nox_import_tmp.onnx")
+                val st = try {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        tmp.outputStream().use { input.copyTo(it) }
+                    } ?: throw IllegalStateException("open_failed")
+                    NoxPack.install(filesDir, tmp, NoxPack.LICENSE_TEXT)
+                } catch (e: Exception) {
+                    NoxPack.Status(NoxPack.State.UNREADABLE, detail = "import_exception")
+                } finally { tmp.delete() }
+                runOnUiThread {
+                    Toast.makeText(this,
+                        if (st.state == NoxPack.State.READY) "noX 可选包已就绪"
+                        else "noX 导入失败：${st.detail}（须 fp16 版 108,852,679B）",
+                        Toast.LENGTH_LONG).show()
+                    refreshComposeUi()
+                }
+            }.start()
+            return
+        }
         if (requestCode == REQ_PICK_FOLDER) {
             if (resultCode == RESULT_OK) data?.data?.let { onFolderPicked(it) }
             return
@@ -2959,15 +2996,19 @@ class MainActivity : ComponentActivity() {
             // AI链 provider (副本): denoise fp16 内置 assets
             // (2.19MB, sigma MAD 口径 AiChainProvider), nox
             // fp16 可选包 109MB (NoxPack manifest/sha/原子)。
-            // 运行时未落地/魅族未验: 阶段独立降级明示
-            // (denoise inference_failed / shrink 无包
-            // no_model_pack), 像素不动, 不假装生效; 双关时
-            // 不查包不读模型, 逐字节不变。
+            // 标准 ORT 运行时已接线 (OrtAiRuntime, AAR
+            // 四 ABI abiFilters 仅 arm64, APK 增量 stored
+            // .so 口径 38,589,990B+对齐填充, CPU EP 默认/XNNPACK
+            // opt-in/NNAPI 不加); 编排下发 (成品图 ->
+            // provider starless/denoised 文件 -> 引擎) 未
+            // 落地/魅族未验: 引擎 effective=0 reason 明示
+            // (no_model/no_starless), 像素不动, 不假装生效;
+            // 双关时不查包不读模型不探运行时, 逐字节不变。
             val pack = if (effective.starShrinkNox)
                 NoxPack.status(filesDir) else null
             val plan = AiChainProvider.stagePlan(
                 effective.aiDenoise, effective.starShrinkNox,
-                pack, runtimeAvailable = false,
+                pack, runtimeAvailable = OrtAiRuntime.isAvailable(),
                 landscape = parameterState.mode ==
                     PhotographyMode.LANDSCAPE.workflowId)
             if (effective.aiDenoise)
@@ -3041,6 +3082,25 @@ class MainActivity : ComponentActivity() {
         opt.screenExclude = screenExcludeSelection
         opt.screenUndo = screenUndoSelection
         opt.screenProtect = screenProtectIdx()
+        // 筛片历史填充 (实验默认关): 开关 screen_history 开时才读
+        // 近3次同键 (workflowId+tone) 成功趟 diag 聚合真实值下发;
+        // 关时保持 0/0/-1, 引擎历史臂不触发、diag 明示。记录方在
+        // StackViewModel.recordSuccessfulRun (成功趟 frame_score)。
+        if (parameterState.options["screen_history"] == true) run {
+            val histKey = ScreenHistoryLogic.keyFor(
+                workflow.workflowId, effective.toneDeepsky)
+            val histEntries = ScreenHistoryLogic.parse(
+                getSharedPreferences("starstack_screen_history", MODE_PRIVATE)
+                    .getString("entries", ""))
+            val fill = ScreenHistoryLogic.aggregate(
+                histEntries, histKey, System.currentTimeMillis())
+            opt.screenHistoryScore = fill.score
+            opt.screenHistorySample = fill.sample
+            opt.screenHistoryAgeSec = fill.ageSec
+            CrashLog.mark(
+                "筛片历史填充 key=$histKey runs=${fill.runs} " +
+                    "score=${fill.score} sample=${fill.sample} age=${fill.ageSec}s")
+        }
         opt.excludeCircles = ArrayList(excludeCircles)
         opt.excludeAspect = excludeAspect
         opt.enhanceMode = if ((parameterState.choices["tone"] ?: 0) == 0)

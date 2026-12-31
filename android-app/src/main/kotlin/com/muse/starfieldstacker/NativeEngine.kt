@@ -327,6 +327,11 @@ class NativeEngine {
                 sb.append("ai_denoise_sigma=").append(o.aiDenoiseSigma).append('\n')
                 sb.append("ai_denoise_sigma_cap_hit=").append(if (o.aiDenoiseSigmaCapHit) 1 else 0).append('\n')
                 sb.append("ai_denoise_alpha=1.0\n")
+                // provider denoised starless 文件下发 (编排落地后
+                // 填; 空 = 未下发, 引擎 reason=no_model 明示)
+                if (o.aiDenoiseDenoisedFile.isNotEmpty())
+                    sb.append("ai_denoise_denoised_file=")
+                        .append(o.aiDenoiseDenoisedFile).append('\n')
             }
             if (o.starShrinkNox) {
                 // 可选包 diag 透传: 包未就绪/运行时未落地时
@@ -335,6 +340,13 @@ class NativeEngine {
                 sb.append("star_shrink_pack_version=").append(o.starShrinkPackVersion).append('\n')
                 sb.append("star_shrink_model_sha256=").append(o.starShrinkModelSha256).append('\n')
             }
+            // provider starless 文件下发 (降噪单开亦需分离底图,
+            // 故独立于缩星开关写; 空 = 未下发不写键, 引擎
+            // reason=no_starless 明示)
+            if ((o.starShrinkNox || o.aiDenoise) &&
+                o.starShrinkStarlessFile.isNotEmpty())
+                sb.append("star_shrink_starless_file=")
+                    .append(o.starShrinkStarlessFile).append('\n')
             // calib_cfa 恒写 0/1 (默认开有帧触发; 0=legacy/无帧跳过)
             sb.append("calib_cfa=").append(if (o.calibCfa) 1 else 0).append('\n')
             // 界面意图恒写: calib_cfa 已被无帧门控, 对账 requested 用意图键
@@ -407,6 +419,20 @@ class NativeEngine {
             if (screenProtectIdx.isNotEmpty()) {
                 sb.append("screen_protect=").append(screenProtectIdx.joinToString(",")).append('\n')
             }
+            // 筛片历史三键恒写真实值 (防连跑残留/缺键猜): 无同键
+            // 历史写 0/0/-1 明示禁用历史臂, 不编造基线。填充方为
+            // ScreenHistoryLogic (近3次同键 diag 聚合), 本层只钉死
+            // 下发并做有限性/范围钳制, 坏值回落无历史口径。
+            val histScore = o.screenHistoryScore
+                .takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+            sb.append("screen_history_score=")
+                .append(if (histScore > 0.0) histScore else 0.0).append('\n')
+            sb.append("screen_history_sample=")
+                .append(if (histScore > 0.0) o.screenHistorySample.coerceAtLeast(0) else 0)
+                .append('\n')
+            sb.append("screen_history_age=")
+                .append(if (histScore > 0.0) o.screenHistoryAgeSec.coerceAtLeast(0L) else -1L)
+                .append('\n')
             if (o.normalizeBg) sb.append("norm_bg=1\n")
             sb.append("exposure_match=").append(if (o.exposureMatch) 1 else 0).append('\n')
             sb.append("hdr=").append(if (o.hdrBracket) 1 else 0).append('\n')
@@ -824,6 +850,10 @@ class NativeEngine {
         @JvmField var aiDenoiseSigmaRaw: Float = 0f
         @JvmField var aiDenoiseSigma: Float = 0f
         @JvmField var aiDenoiseSigmaCapHit: Boolean = false
+        /** provider denoised starless argb 文件 (空=未下发)。 */
+        @JvmField var aiDenoiseDenoisedFile: String = ""
+        /** provider starless argb 文件 (降噪单开/双开共用底图)。 */
+        @JvmField var starShrinkStarlessFile: String = ""
         /** CFA 拜耳域校准 (界面默认开, MainActivity 有帧才置 true)。 */
         @JvmField var calibCfa: Boolean = false
         /** 界面 CFA 意图 (无帧门控前); 对账 requested 用, spec 恒写。 */
@@ -876,6 +906,13 @@ class NativeEngine {
         @JvmField var screenUndo: List<Int> = emptyList()
         /** 流星帧免疫名单 (spec screen_protect, 引擎帧序 idx)。 */
         @JvmField var screenProtect: List<Int> = emptyList()
+        /** 筛片历史基线 (spec screen_history_score): 近3次同键 diag
+         *  聚合真实值, ScreenHistoryLogic 填充; 0=无历史禁用历史臂。 */
+        @JvmField var screenHistoryScore: Double = 0.0
+        /** 历史基线样本帧总数 (spec screen_history_sample); 无历史=0。 */
+        @JvmField var screenHistorySample: Int = 0
+        /** 最近同键 diag 距今秒数 (spec screen_history_age); 无历史=-1。 */
+        @JvmField var screenHistoryAgeSec: Long = -1L
         @JvmField var exposureMatch: Boolean = false
         /** HDR 包围曝光合成 (默认关): 增益归一 + 饱和感知权重。 */
         @JvmField var hdrBracket: Boolean = false

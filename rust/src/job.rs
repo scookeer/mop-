@@ -1866,6 +1866,13 @@ fn lin_options(spec: &Spec) -> LinOptions {
     opt.screen_protect = parse_idx("screen_protect");
     opt.screen_exclude = parse_idx("screen_exclude");
     opt.screen_undo = parse_idx("screen_undo");
+    // 筛片历史基线三键 (Kotlin 填充): 坏值回落禁用口径 0/0/-1 明示。
+    opt.screen_history_score = spec.get_f32("screen_history_score", 0.0);
+    if !opt.screen_history_score.is_finite() || opt.screen_history_score < 0.0 || opt.screen_history_score > 1.0 {
+        opt.screen_history_score = 0.0;
+    }
+    opt.screen_history_sample = spec.get_i32("screen_history_sample", 0).max(0);
+    opt.screen_history_age = spec.get_i32("screen_history_age", -1).max(-1);
     // R57: 默认开启逐帧天空背景归一化 (norm_bg=0 可关闭)，消除大漂移晚拍帧边缘竖直拼缝。
     opt.normalize_bg = spec.get_bool("norm_bg", true);
     opt.exposure_match = spec.get_bool("exposure_match", false);
@@ -4009,6 +4016,7 @@ fn finish_linear(
     result.set("score_baseline", if r.score_baseline.is_empty() { "na" } else { &r.score_baseline });
     result.set("screen_counts", if r.screen_counts.is_empty() { "na" } else { &r.screen_counts });
     result.set("screen_undo", &r.screen_undo_diag);
+    result.set("screen_history_diag", if r.screen_history_diag.is_empty() { "na" } else { &r.screen_history_diag });
     // 背景提取 diag 恒写 (未请求 requested=0, 不靠缺键猜)
     result.set_i64("bg_extract_requested", if r.bg_extract_requested { 1 } else { 0 });
     result.set_i64("bg_extract_effective", if r.bg_extract_effective { 1 } else { 0 });

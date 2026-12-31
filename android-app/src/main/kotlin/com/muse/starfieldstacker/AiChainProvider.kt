@@ -22,11 +22,12 @@ import kotlin.math.sqrt
  *   tile512/step256/border128 中心裁切 (冻结口径)。
  * - 两开关默认关; 关时不查包/不读模型/不推理。任一阶段
  *   失败只降级该阶段 (reason 明示, 像素不动), 另一阶段照常。
- * - 运行时 (ORT/ncnn) 尚未落地/魅族未验: 默认
- *   UnavailableAiRuntime, 开开关 reason=inference_failed
- *   明示, 不假装生效。真实运行时接入时实现 AiInferenceRuntime
- *   即可, 本文件纯逻辑 (sigma/归一/tiling/fp16/混合) 不依赖
- *   Android, 可定向单测 (fake runtime)。
+ * - 运行时: 标准 ORT 接线见 OrtAiRuntime (副本, CPU EP
+ *   默认/XNNPACK opt-in/NNAPI 不加, session 串行驻留);
+ *   魅族未验, 编排下发未落地前引擎 effective=0 reason
+ *   明示, 不假装生效。UnavailableAiRuntime 保留为降级
+ *   占位。本文件纯逻辑 (sigma/归一/tiling/fp16/混合)
+ *   不依赖 Android, 可定向单测 (fake runtime)。
  * - denoise 模型许可/署名未随材料提供, 内置分发前须补齐。
  */
 object AiChainProvider {

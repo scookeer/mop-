@@ -182,6 +182,12 @@ pub struct LinOptions {
     pub screen_protect: Vec<i32>,
     pub screen_exclude: Vec<i32>,
     pub screen_undo: Vec<i32>,
+    /// 筛片历史基线 (spec screen_history_score/sample/age, Kotlin 近3次
+    /// 同键聚合填充): score<=0 或 sample<=0 禁用历史臂; age=-1 未知,
+    /// 只上报不拦截 (过期策略未定)。默认 0/0/-1 = 无历史逐字节不变。
+    pub screen_history_score: f32,
+    pub screen_history_sample: i32,
+    pub screen_history_age: i32,
     /// 逐帧天空背景归一化: 加性对齐到参考帧 (spec norm_bg=1)。
     pub normalize_bg: bool,
     /// 基于未饱和星点积分亮度的混合曝光匹配。
@@ -323,6 +329,9 @@ impl Default for LinOptions {
             screen_protect: Vec::new(),
             screen_exclude: Vec::new(),
             screen_undo: Vec::new(),
+            screen_history_score: 0.0,
+            screen_history_sample: 0,
+            screen_history_age: -1,
             normalize_bg: true,
             exposure_match: false,
             checkpoint_dir: None,
@@ -814,6 +823,8 @@ pub struct LinResult {
     pub score_baseline: String,
     pub screen_counts: String,
     pub screen_undo_diag: String,
+    /// 筛片历史 diag (恒写): requested/effective/reason/score/sample/age/变更/护栏。
+    pub screen_history_diag: String,
     /// 背景提取 diag (恒写): requested/effective + 格数/修正/平坦度。
     pub bg_extract_requested: bool,
     pub bg_extract_effective: bool,
@@ -940,6 +951,7 @@ impl Default for LinResult {
             score_baseline: String::new(),
             screen_counts: String::new(),
             screen_undo_diag: String::new(),
+            screen_history_diag: String::new(),
             bg_extract_requested: false,
             bg_extract_effective: false,
             bg_extract_diag: String::new(),
@@ -2420,7 +2432,12 @@ fn stack_aligned_inner(
             manual_exclude: opt.screen_exclude.clone(),
             undo: opt.screen_undo.clone(),
         };
-        let sp = quality::screen(&quals, &so);
+        // 历史臂: score 有效且 sample>0 才进 screen_dual; 否则 score 传 0
+        // 禁用并在 diag 明示原因 (不编造样本)。
+        let hist_score = if opt.screen_history_score.is_finite()
+            && opt.screen_history_score > 0.0 && opt.screen_history_score <= 1.0
+            && opt.screen_history_sample > 0 { opt.screen_history_score } else { 0.0 };
+        let sp = quality::screen_dual(&quals, &so, hist_score);
         if opt.screen {
             sum.push_str(&sp.note);
             for (i, sc) in sp.scores.iter().enumerate() {
@@ -2437,6 +2454,10 @@ fn stack_aligned_inner(
             r.score_baseline = sp.baseline.clone();
             r.screen_counts = sp.diag_counts();
             r.screen_undo_diag = sp.undo_applied.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            r.screen_history_diag = format!("{},sample={},age={}{}",
+                sp.history_diag, opt.screen_history_sample, opt.screen_history_age,
+                if opt.screen_history_score > 0.0 && opt.screen_history_sample <= 0 {
+                    ",gate=sample_missing" } else { "" });
             if opt.screen_apply {
                 let already: std::collections::HashSet<i32> = qplan.rejected.iter().map(|(i, _)| *i).collect();
                 let mut kept = n as usize - already.len();
@@ -2457,6 +2478,14 @@ fn stack_aligned_inner(
                 qplan.rejected.sort_by_key(|(i, _)| *i);
             }
         }
+    }
+    if r.screen_history_diag.is_empty() {
+        r.screen_history_diag = format!(
+            "requested={},effective=0,reason={},score={:.3},sample={},age={},changed=0,guard_promoted=0,keep=na",
+            if opt.screen_history_score > 0.0 { 1 } else { 0 },
+            if opt.screen { "no_frames" } else { "screen_off" },
+            if opt.screen_history_score.is_finite() { opt.screen_history_score } else { 0.0 },
+            opt.screen_history_sample, opt.screen_history_age);
     }
     if opt.hdr_bracket {
         // 只记 requested; effective/曝光组/增益统计对齐后按 valid

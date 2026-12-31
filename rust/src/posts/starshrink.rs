@@ -25,6 +25,15 @@ pub const SHRINK_REF_P95: f32 = 0.55;
 pub const SHRINK_LO: f32 = 0.20;
 pub const SHRINK_HI: f32 = 0.35;
 pub const SHRINK_GAMMA_BRIGHT: f32 = 1.5;
+/// NGC 类致密星云纹理门控: 默认档门覆盖 >2.5% (NGC 实测
+/// 6.910%/changed 4.654%; 其余四组覆盖 <=~1.7%) 时回退
+/// R4 + bright_hi x1.4286 档 (host 臂 changed 0.998%/
+/// 半高 -6.8%); 回退后 changed 仍 >2% 则整段回退像素
+/// effective=0 reason=changed_gate_fallback 明示。
+pub const DENSITY_COVER_TRIGGER_PCT: f32 = 2.5;
+pub const DENSITY_FALLBACK_R: f32 = 4.0;
+pub const DENSITY_BRIGHT_FACTOR: f32 = 1.4286;
+pub const CHANGED_FALLBACK_PCT: f32 = 2.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct StarShrinkDiag {
@@ -37,14 +46,18 @@ pub struct StarShrinkDiag {
     pub n_bright: usize,
     pub gate_cover_pct: f32,
     pub changed_pct: f32,
+    pub density_fallback: bool,
+    pub radius_used: f32,
 }
 
 impl StarShrinkDiag {
     pub fn to_diag_string(&self) -> String {
         format!(
-            "r{:.0}_f{:.2} scale={:.4} lo={:.4} hi={:.4} p95={:.4} bright={} gate_cover={:.3}% changed={:.3}% changed_def=luma299_587_114_gt1dn_per_pixel",
-            SHRINK_R, SHRINK_FLOOR, self.scale, self.lo, self.hi,
-            self.p95_peak31, self.n_bright, self.gate_cover_pct, self.changed_pct
+            "r{:.0}_f{:.2} scale={:.4} lo={:.4} hi={:.4} p95={:.4} bright={} gate_cover={:.3}% changed={:.3}% density_fallback={} changed_def=luma299_587_114_gt1dn_per_pixel",
+            if self.radius_used > 0.0 { self.radius_used } else { SHRINK_R },
+            SHRINK_FLOOR, self.scale, self.lo, self.hi,
+            self.p95_peak31, self.n_bright, self.gate_cover_pct, self.changed_pct,
+            if self.density_fallback { 1 } else { 0 }
         )
     }
 }
@@ -132,47 +145,54 @@ pub fn star_shrink_apply_base(rgb: &mut [f32], starless: &[f32], base: &[f32], w
     diag.scale = shrink_scale(diag.p95_peak31);
     diag.lo = SHRINK_LO * diag.scale;
     diag.hi = SHRINK_HI * diag.scale;
-    // 亮峰中心 + 门控距离 (只须 d<=R 精确, 逐峰盖 (2R+1)^2 窗取 min)
-    let mut dist = vec![f32::INFINITY; n];
-    let r = SHRINK_R as i32;
-    for y in 0..h {
-        for x in 0..w {
-            let v = s[y * w + x];
-            if v < diag.hi {
-                continue;
-            }
-            let mut is_max = true;
-            for dy in -2i32..=2 {
-                for dx in -2i32..=2 {
-                    let xx = x as i32 + dx;
-                    let yy = y as i32 + dy;
-                    // combo.py 5x5 极大用 -1 填充: 图外不参与竞争
-                    if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
-                        continue;
+    // 亮峰中心 + 门控距离 (只须 d<=R 精确, 逐峰盖窗取 min);
+    // 密度门控: 默认档覆盖超触发线回退 R4+bright 抬阈重算。
+    let compute_gate = |bright_hi: f32, radius: f32| -> (usize, Vec<f32>, usize) {
+        let mut dist = vec![f32::INFINITY; n];
+        let mut n_bright = 0usize;
+        let r = radius as i32;
+        for y in 0..h {
+            for x in 0..w {
+                let v = s[y * w + x];
+                if v < bright_hi { continue; }
+                let mut is_max = true;
+                for dy in -2i32..=2 {
+                    for dx in -2i32..=2 {
+                        let xx = x as i32 + dx;
+                        let yy = y as i32 + dy;
+                        if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 { continue; }
+                        if s[yy as usize * w + xx as usize] > v + 1e-9 { is_max = false; }
                     }
-                    if s[yy as usize * w + xx as usize] > v + 1e-9 {
-                        is_max = false;
+                }
+                if !is_max { continue; }
+                n_bright += 1;
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        let xx = x as i32 + dx;
+                        let yy = y as i32 + dy;
+                        if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 { continue; }
+                        let d = ((dx * dx + dy * dy) as f32).sqrt();
+                        let idx = yy as usize * w + xx as usize;
+                        if d < dist[idx] { dist[idx] = d; }
                     }
                 }
             }
-            if !is_max {
-                continue;
-            }
-            diag.n_bright += 1;
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    let xx = x as i32 + dx;
-                    let yy = y as i32 + dy;
-                    if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
-                        continue;
-                    }
-                    let d = ((dx * dx + dy * dy) as f32).sqrt();
-                    let idx = yy as usize * w + xx as usize;
-                    if d < dist[idx] {
-                        dist[idx] = d;
-                    }
-                }
-            }
+        }
+        let cover = dist.iter().filter(|&&d| d < radius).count();
+        (n_bright, dist, cover)
+    };
+    let (nb, dist0, cover0) = compute_gate(diag.hi, SHRINK_R);
+    diag.n_bright = nb;
+    diag.radius_used = SHRINK_R;
+    let mut dist = dist0;
+    if nb > 0 && 100.0 * cover0 as f32 / n as f32 > DENSITY_COVER_TRIGGER_PCT {
+        let (nb2, dist2, _cover2) =
+            compute_gate(diag.hi * DENSITY_BRIGHT_FACTOR, DENSITY_FALLBACK_R);
+        if nb2 > 0 {
+            diag.n_bright = nb2;
+            diag.radius_used = DENSITY_FALLBACK_R;
+            diag.density_fallback = true;
+            dist = dist2;
         }
     }
     if diag.n_bright == 0 {
@@ -185,7 +205,7 @@ pub fn star_shrink_apply_base(rgb: &mut [f32], starless: &[f32], base: &[f32], w
         let pk = peak[i].max(1e-6);
         let t = ((pk - diag.lo) / (diag.hi - diag.lo)).clamp(0.0, 1.0);
         let gamma = 1.0 + (SHRINK_GAMMA_BRIGHT - 1.0) * smoothstep(t);
-        let wgt = smoothstep((SHRINK_R - dist[i]) / SHRINK_FEATHER);
+        let wgt = smoothstep((diag.radius_used - dist[i]) / SHRINK_FEATHER);
         if wgt > 0.0 {
             gate_cover += 1;
         }
@@ -207,6 +227,16 @@ pub fn star_shrink_apply_base(rgb: &mut [f32], starless: &[f32], base: &[f32], w
     }
     diag.gate_cover_pct = 100.0 * gate_cover as f32 / n as f32;
     diag.changed_pct = 100.0 * changed as f32 / n as f32;
+    if diag.density_fallback && diag.changed_pct > CHANGED_FALLBACK_PCT {
+        // changed 回退: 恢复未缩重合成 (base+stars), 明示未生效
+        for i in 0..n {
+            for c in 0..3 {
+                rgb[i * 3 + c] = (base[i * 3 + c] + stars[i * 3 + c]).clamp(0.0, 1.0);
+            }
+        }
+        diag.reason = "changed_gate_fallback".to_string();
+        return diag;
+    }
     diag.effective = true;
     diag
 }
@@ -587,6 +617,39 @@ mod tests {
         assert!(s.contains("sigma_used=0.060000"), "{s}");
         assert!(s.contains("cap_hit=1"), "{s}");
         assert!(s.contains("alpha=1.00"), "{s}");
+    }
+
+    #[test]
+    fn dense_field_triggers_density_fallback() {
+        // 256x256 每 8px 一亮峰 (峰 .9 翼 .45): 覆盖远超 2.5%
+        let (w, h) = (256usize, 256usize);
+        let mut rgb = vec![0.05f32; w * h * 3];
+        let sl = vec![0.05f32; w * h * 3];
+        for gy in (4..h).step_by(8) {
+            for gx in (4..w).step_by(8) {
+                for dy in -2i32..=2 { for dx in -2i32..=2 {
+                    let v = if dx == 0 && dy == 0 { 0.95 } else { 0.50 };
+                    let idx = ((gy as i32 + dy) as usize * w + (gx as i32 + dx) as usize) * 3;
+                    rgb[idx] = v; rgb[idx + 1] = v; rgb[idx + 2] = v;
+                } }
+            }
+        }
+        let d = star_shrink_apply(&mut rgb, &sl, w, h);
+        assert!(d.density_fallback, "diag {:?}", d);
+        assert_eq!(d.radius_used, DENSITY_FALLBACK_R);
+        assert!(d.to_diag_string().contains("density_fallback=1"));
+    }
+
+    #[test]
+    fn sparse_field_no_density_fallback() {
+        let (w, h) = (256usize, 256usize);
+        let mut rgb = vec![0.05f32; w * h * 3];
+        let sl = vec![0.05f32; w * h * 3];
+        let idx = (128 * w + 128) * 3;
+        rgb[idx] = 0.95; rgb[idx + 1] = 0.95; rgb[idx + 2] = 0.95;
+        let d = star_shrink_apply(&mut rgb, &sl, w, h);
+        assert!(d.effective && !d.density_fallback, "diag {:?}", d);
+        assert_eq!(d.radius_used, SHRINK_R);
     }
 
     #[test]

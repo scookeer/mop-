@@ -7,6 +7,8 @@
 # Rust 侧通过 GetMethodID("onProgress", "(IILjava/lang/String;)Z") 回调
 -keep class com.muse.starfieldstacker.NativeEngine$ProgressCallback { *; }
 -keep class com.muse.starfieldstacker.NativeEngine$* { *; }
+# ORT Java API 经 JNI 回调 native, R8 开启时保留 (真机验)
+-keep class ai.onnxruntime.** { *; }
 # 清单里按类名引用的组件
 -keep class com.muse.starfieldstacker.StackService { *; }
 -keep class com.muse.starfieldstacker.DiagFileProvider { *; }

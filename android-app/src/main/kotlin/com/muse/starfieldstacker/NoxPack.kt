@@ -25,6 +25,32 @@ object NoxPack {
     const val STEP = 256
     const val BORDER = 128
     const val ANCHOR_REF = "report-anchor01+report-fp16"
+    /** 导入落盘随附 LICENSE 原文 (MIT, 双署名)。 */
+    const val LICENSE_TEXT = """My code is made available under the MIT License, detailed below. Sections of
+code in nox.py, as indicated by comments, are Copyright (c) 2018-2019 Nikita
+Misiura and are used under the same MIT License.
+
+MIT License
+
+Copyright (c) 2023 charvey2718
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE."""
 
     enum class State { NO_PACK, UNREADABLE, INCOMPATIBLE, READY }
 
@@ -50,6 +76,14 @@ object NoxPack {
     }
 
     fun packDir(filesDir: File) = File(filesDir, "nox_pack")
+
+    /** UI 状态文案: 无包明示未装+导入方式, 不静默。 */
+    fun statusLabel(st: Status): String = when (st.state) {
+        State.NO_PACK -> "noX 可选包：未装（约 109MB，不随基础包分发；点导入选择 nox_color_fp16.onnx，校验 sha256 后落盘）"
+        State.READY -> "noX 可选包：已就绪（fp16，sha256 已校验）"
+        State.UNREADABLE -> "noX 可选包：不可读（${st.detail}），请重新导入"
+        State.INCOMPATIBLE -> "noX 可选包：口径不符（${st.detail}），请导入 fp16 版"
+    }
 
     fun manifestJson(): String = """{
   "pack_id": "$PACK_ID",

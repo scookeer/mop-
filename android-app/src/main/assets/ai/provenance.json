@@ -1,0 +1,13 @@
+{
+  "file": "denoise_fp16.onnx",
+  "bytes": 2194382,
+  "md5": "bd8939fc98fcef412b5f6ec0f492c281",
+  "sha256": "d546969d600d6928e2096e7308180bf6fcce7ff9a21ebd6b972498faca3efff4",
+  "io": "[1,4,512,512] fp16 -> [1,3,512,512] fp16",
+  "nodes": 40,
+  "author": "project (self-trained 2026-12-29/30)",
+  "training_data": "four project-owned sample groups, 24 crops (M42/M45/NGC7000/FarmDrill) + synthetic noise; no NASA/ESO imagery, no third-party pretrained weights",
+  "original_photographers": null,
+  "ownership": "project-owned, distributed with the app; project license not yet selected",
+  "detail": "PROVENANCE.md"
+}

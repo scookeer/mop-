@@ -1,0 +1,99 @@
+package com.muse.starfieldstacker
+
+import java.io.File
+
+/**
+ * VM 硬接线纯逻辑 (副本, 未合并; 实验默认关):
+ * Options 变体 (首趟 AI 关 / 二趟文件键开)、成品
+ * argb 读回、provider 文件生成。StackViewModel 三
+ * 分支统一经 stackWithAi 调 AiTwoPassOrchestrator;
+ * 双关不进本文件任何路径, 单趟逐字节同锚。
+ */
+object AiVmWire {
+
+    /** 全字段浅拷贝 (Options 为 @JvmField 可变类)。 */
+    fun cloneOptions(src: NativeEngine.Options): NativeEngine.Options {
+        val dst = NativeEngine.Options()
+        for (f in NativeEngine.Options::class.java.fields) {
+            // 跳过 static 字段 (Kotlin 合成 $stable 为 public static final,
+            // 反射 set 必抛 IllegalAccessException, AI 开态真机同崩)。
+            if (java.lang.reflect.Modifier.isStatic(f.modifiers)) continue
+            f.set(dst, f.get(src))
+        }
+        return dst
+    }
+
+    /** 首趟: AI 双关、文件键空, 其余同参。 */
+    fun pass1Options(src: NativeEngine.Options): NativeEngine.Options =
+        cloneOptions(src).apply {
+            aiDenoise = false
+            starShrinkNox = false
+            aiDenoiseDenoisedFile = ""
+            starShrinkStarlessFile = ""
+            aiDenoiseSigmaRaw = 0f
+            aiDenoiseSigma = 0f
+            aiDenoiseSigmaCapHit = false
+        }
+
+    /** 二趟: 开关同用户、文件/sigma 下发、provider
+     *  reason 清空 (已就绪, 引擎 reason 以实际为准)。 */
+    fun pass2Options(
+        src: NativeEngine.Options,
+        files: AiTwoPassOrchestrator.ProviderFiles
+    ): NativeEngine.Options = cloneOptions(src).apply {
+        starShrinkStarlessFile = files.starlessFile
+        aiDenoiseDenoisedFile = files.denoisedFile
+        aiDenoiseSigmaRaw = files.sigmaRaw
+        aiDenoiseSigma = files.sigmaUsed
+        aiDenoiseSigmaCapHit = files.capHit
+        if (aiDenoise) aiDenoiseProviderReason = ""
+        if (starShrinkNox) starShrinkProviderReason = ""
+    }
+
+    /** 成品 LE i32 argb -> RGB 0..1 交错; 尺寸不符抛
+     *  argb_unreadable 由编排回退首趟明示。 */
+    fun readArgbRgb(file: File, w: Int, h: Int): FloatArray {
+        val expect = w.toLong() * h.toLong() * 4L
+        if (!file.isFile || file.length() != expect || w <= 0 || h <= 0)
+            throw IllegalStateException("argb_unreadable")
+        val bytes = file.readBytes()
+        val out = FloatArray(w * h * 3)
+        for (i in 0 until w * h) {
+            val o = i * 4
+            out[i * 3] = (bytes[o + 2].toInt() and 0xff) / 255f
+            out[i * 3 + 1] = (bytes[o + 1].toInt() and 0xff) / 255f
+            out[i * 3 + 2] = (bytes[o].toInt() and 0xff) / 255f
+        }
+        return out
+    }
+
+    /**
+     * provider: nox 分离 starless (链 A 降噪单开亦需),
+     * denoiseOn 时 denoise 只施 starless; 缩星单开
+     * denoisedFile 空、sigma 0 明示未推理。
+     */
+    fun providerFiles(
+        runtime: AiChainProvider.AiInferenceRuntime,
+        rgb: FloatArray, w: Int, h: Int, dir: File,
+        denoiseOn: Boolean
+    ): AiTwoPassOrchestrator.ProviderFiles {
+        val t0 = System.nanoTime()
+        val nox = AiChainProvider.noxStarless(rgb, w, h, runtime)
+        val starless = File(dir, "ai_starless.argb")
+        AiChainProvider.writeArgbFile(nox.starlessRgb, w, h, starless)
+        if (!denoiseOn) {
+            return AiTwoPassOrchestrator.ProviderFiles(
+                starless.absolutePath, "", 0f, 0f, false,
+                nox.tiles, (System.nanoTime() - t0) / 1_000_000)
+        }
+        val den = AiChainProvider.denoiseStarless(
+            nox.starlessRgb, w, h, runtime)
+        val denoised = File(dir, "ai_denoised.argb")
+        AiChainProvider.writeArgbFile(den.denoisedRgb, w, h, denoised)
+        return AiTwoPassOrchestrator.ProviderFiles(
+            starless.absolutePath, denoised.absolutePath,
+            den.stats.sigmaRaw, den.stats.sigma,
+            den.stats.sigmaCapHit, nox.tiles + den.tiles,
+            (System.nanoTime() - t0) / 1_000_000)
+    }
+}

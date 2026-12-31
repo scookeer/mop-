@@ -426,6 +426,36 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         }
         historyEntries = kept
         persistHistory()
+        recordScreenHistory(result)
+    }
+
+    /**
+     * 筛片历史记录方: 成功趟 frame_score/frame_action diag 聚合成
+     * 趟分数 (keep 帧 total 中位数) 按同键 (workflowId+tone) 落盘,
+     * 供下一趟 ScreenHistoryLogic 近3次聚合填充。无筛片 diag
+     * (旧引擎/未评分) 不记, 不编造; 写入失败不影响堆栈结果。
+     */
+    private fun recordScreenHistory(result: ResultData) {
+        try {
+            if (result.workflowId < 0) return
+            val run = ScreenHistoryLogic.runScore(
+                result.encoded.frameScoreRaw, result.encoded.frameActionRaw)
+                ?: return
+            val prefs = app.getSharedPreferences(
+                "starstack_screen_history", Context.MODE_PRIVATE)
+            val entries = ScreenHistoryLogic.parse(prefs.getString("entries", ""))
+            val entry = ScreenHistoryLogic.Entry(
+                key = ScreenHistoryLogic.keyFor(result.workflowId, result.toneDeepsky),
+                timestampMs = System.currentTimeMillis(),
+                runScore = run.first,
+                sample = run.second
+            )
+            prefs.edit().putString(
+                "entries",
+                ScreenHistoryLogic.serialize(ScreenHistoryLogic.append(entries, entry))
+            ).apply()
+        } catch (_: Exception) {
+        }
     }
 
     /**
@@ -935,7 +965,7 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                     for (i in 0 until n) frames.add(NativeEngine.FrameRef(groupKind, srcFiles[i]))
                     CrashLog.mark("$groupLabel 帧组已识别：$n 张，${w}×${h}，走原生线性管线")
                     checkCancelled(taskId)
-                    res = NativeEngine.stack(wd, "linear", frames, opt, w, h, progress)
+                    res = stackWithAi(taskId, wd, "linear", frames, opt, w, h, progress)
                     CrashLog.mark("$groupLabel stack 返回")
                 } else if (anyRaw) {
                     // 任一帧为受支持 DNG / 相机 RAW -> 整组走线性管线 (Rust)。
@@ -1040,7 +1070,7 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                     CrashLog.mark("调用 native stack 前（引擎=linear）")
                     checkCancelled(taskId) // V6: 阶段边界取消（native 调用前）
-                    res = NativeEngine.stack(wd, "linear", frames, opt, w, h, progress)
+                    res = stackWithAi(taskId, wd, "linear", frames, opt, w, h, progress)
                     CrashLog.mark("stack 返回")
                 } else {
                     // 纯 JPG/PNG 组: 每帧按原生显示尺寸解码 (EXIF 已
@@ -1108,7 +1138,7 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                     opt.calibBias = prepCalibJpg("bias", opt.calibBiasUris)
                     opt.calibFlat = prepCalibJpg("flat", opt.calibFlatUris)
                     checkCancelled(taskId) // V6: 阶段边界取消（native 调用前）
-                    res = NativeEngine.stack(wd, "8bit", frames, opt, w, h, progress)
+                    res = stackWithAi(taskId, wd, "8bit", frames, opt, w, h, progress)
                     CrashLog.mark("stack 返回")
                 }
                 checkCancelled(taskId) // V6: native 返回后若已请求取消 -> 丢弃结果
@@ -1169,6 +1199,78 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                 globalBusy.set(false)
             }
         }, "starfield-worker", 32L * 1024 * 1024).start()
+    }
+
+
+    /**
+     * AI 二趟 VM 硬接线 (副本, 未合并; 实验默认关):
+     * 双关直调单趟 (不查包/不读模型/不探运行时, 锚
+     * 逐字节不变); 任一开经 AiTwoPassOrchestrator
+     * 首趟 AI 关 -> ORT provider -> 二趟同帧同参重跑,
+     * 三分支 (FITS/TIFF、RAW、8bit) 共用本入口, 帧/
+     * calib 只备一次。阻断/provider 失败/二趟失败回退
+     * 首趟, diag 追加 summary 明示三态 (off/阻断或
+     * 失败 reason/effective=1), 不假装生效; 取消上抛。
+     * denoise license/AAR 落盘/真机仍为硬门。
+     */
+    private fun stackWithAi(
+        taskId: Long, wd: File, engine: String,
+        frames: List<NativeEngine.FrameRef>,
+        opt: NativeEngine.Options, w: Int, h: Int,
+        progress: NativeEngine.ProgressCallback
+    ): NativeEngine.Result {
+        if (!opt.aiDenoise && !opt.starShrinkNox)
+            return NativeEngine.stack(wd, engine, frames, opt, w, h, progress)
+        val pack = NoxPack.status(app.filesDir)
+        val basePlan = AiChainProvider.stagePlan(
+            opt.aiDenoise, opt.starShrinkNox,
+            if (opt.starShrinkNox) pack else null,
+            runtimeAvailable = OrtAiRuntime.isAvailable(),
+            landscape = opt.mode == NativeEngine.MODE_LANDSCAPE)
+        // 链 A 降噪单开亦需 nox 分离底图: 包未就绪同阻断
+        val packReason = if (pack.state == NoxPack.State.READY) ""
+            else pack.engineReason
+        val plan = if (opt.aiDenoise && basePlan.denoiseReason.isEmpty()
+            && packReason.isNotEmpty())
+            basePlan.copy(denoiseReason = packReason) else basePlan
+        val outcome = AiTwoPassOrchestrator.execute(
+            opt.aiDenoise, opt.starShrinkNox, plan,
+            isCancelled = { isCancelRequested() },
+            pass1 = {
+                NativeEngine.stack(wd, engine, frames,
+                    AiVmWire.pass1Options(opt), w, h, progress)
+            },
+            provider = { first ->
+                checkCancelled(taskId)
+                progress.onProgress(500, 1000, "AI 推理中")
+                val argb = first.argbFile
+                    ?: throw IllegalStateException("argb_unreadable")
+                val rgb = AiVmWire.readArgbRgb(
+                    File(argb), first.w, first.h)
+                val model = try {
+                    app.assets.open(AiChainProvider.DENOISE_ASSET)
+                        .use { it.readBytes() }
+                } catch (t: Throwable) {
+                    throw IllegalStateException("no_model")
+                }
+                if (model.size.toLong() != AiChainProvider.DENOISE_BYTES)
+                    throw IllegalStateException("no_model")
+                OrtAiRuntime(model,
+                    File(NoxPack.packDir(app.filesDir),
+                        NoxPack.MODEL_FILE)).use { runtime ->
+                    AiVmWire.providerFiles(runtime, rgb,
+                        first.w, first.h, wd, opt.aiDenoise)
+                }
+            },
+            pass2 = { files ->
+                checkCancelled(taskId)
+                NativeEngine.stack(wd, engine, frames,
+                    AiVmWire.pass2Options(opt, files), w, h, progress)
+            })
+        CrashLog.mark(outcome.diag)
+        outcome.result.summary =
+            outcome.result.summary + "\n" + outcome.diag
+        return outcome.result
     }
 
     // ---------- 保活 (V6.2 自 MainActivity 迁入: 前台服务 + 部分唤醒锁) ----------

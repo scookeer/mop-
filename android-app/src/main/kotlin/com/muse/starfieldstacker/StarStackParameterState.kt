@@ -134,7 +134,7 @@ data class StarStackParameterState(
             "quality_weight", "normalize_bg", "exposure_match", "hdr_bracket",
             "dark_subtract", "bias_subtract", "tone_deepsky", "spcc", "reject_winsor", "calib_cfa",
             // v70 第④期幽灵键定性: clip_chroma_guard 给开关 (见 defaultOptions 注)
-            "clip_chroma_guard", "bg_extract", "star_shrink_nox", "ai_denoise",
+            "clip_chroma_guard", "bg_extract", "star_shrink_nox", "ai_denoise", "screen_history",
             // 进阶延时摄影开关 (只在 workflowId=7 生效, 堆栈 Policy 不读):
             // 去闪烁/星点对齐/地面冻结, 默认全开, 开/关成片可对比。
             "tl_deflicker", "tl_align", "tl_ground_freeze"
@@ -186,6 +186,9 @@ data class StarStackParameterState(
             "star_shrink_nox" to false,
             // AI降噪候选默认关 (与缩星独立; mi li材料缺失时 effective=0 明示)
             "ai_denoise" to false,
+            // 筛片历史臂实验默认关: 关时不填充历史三键 (0/0/-1), 引擎历史臂不触发;
+            // 系数 0.92/0.75 未真实标定, 开后 diag 明示 requested/effective/reason。
+            "screen_history" to false,
             // 延时默认: 去闪烁/星点对齐/地面冻结全开 (进阶版口径);
             // 旧存档无此键读回默认开, 与新装一致。
             "tl_deflicker" to true, "tl_align" to true, "tl_ground_freeze" to true

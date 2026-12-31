@@ -79,6 +79,8 @@ data class StarStackComposeUiState(
     val selectedCount: Int = 0,
     /** 选图格式筛选 0全部 1JPG 2DNG 3RAW 4TIFF 5FITS。 */
     val formatFilter: Int = 0,
+    /** noX 可选包状态文案 (无包明示, MainActivity 组装)。 */
+    val noxPackLabel: String = "",
     val selectedSummary: String = "尚未选择照片",
     val mode: Int = 0,
     val horizon: Float = 0.5f,
@@ -305,6 +307,7 @@ fun StarStackComposeScreen(
     onScreenUndoExclude: () -> Unit = {},
     onResetDefaults: () -> Unit = {},
     onFeedback: () -> Unit = {},
+    onImportNoxPack: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var screenName by rememberSaveable { mutableStateOf(TopScreen.HOME.name) }
@@ -434,6 +437,7 @@ fun StarStackComposeScreen(
                         onEditMask = onEditMask,
                         onMaskPaintClear = onMaskPaintClear,
                         onResetDefaults = onResetDefaults,
+                        onImportNoxPack = onImportNoxPack,
                         onSavePano = onSavePano,
                         onSaveTimelapse = onSaveTimelapse,
                         onShareTimelapse = onShareTimelapse,
@@ -781,7 +785,8 @@ private fun WizardContent(
     onScreenExcludeBad: (List<Int>) -> Unit = {},
     onScreenUndoExclude: () -> Unit = {},
     onResetDefaults: () -> Unit = {},
-    onFeedback: () -> Unit = {}
+    onFeedback: () -> Unit = {},
+    onImportNoxPack: () -> Unit = {}
 ) {
     // 步进指示: ①选图 → ②参数 → ③处理, 点按可跳 (运行中锁定编辑但可查看)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -829,7 +834,7 @@ private fun WizardContent(
                 state, locked, onBooleanOption, onChoiceOption)
             else -> ParamsStepContent(state, locked, onPreset, onScenePreset, onHorizonChange, onBooleanOption,
                 onChoiceOption, onSpccHintChange, onEditExclusions, onEditMask, onMaskPaintClear,
-                onResetDefaults)
+                onResetDefaults, onImportNoxPack)
         }
         else -> when {
             isPano -> PanoResultStepContent(state, onSavePano, onOpenViewer,
@@ -1047,7 +1052,8 @@ private fun ParamsStepContent(
     onBooleanOption: (String, Boolean) -> Unit, onChoiceOption: (String, Int) -> Unit,
     onSpccHintChange: (String, String) -> Unit, onEditExclusions: () -> Unit,
     onEditMask: () -> Unit, onMaskPaintClear: () -> Unit,
-    onResetDefaults: () -> Unit = {}
+    onResetDefaults: () -> Unit = {},
+    onImportNoxPack: () -> Unit = {}
 ) {
     // v70 第①期参数分组折叠展开状态 (高级默认收起, 其余默认展开), 第②期原样承接。
     var alignExpanded by rememberSaveable { mutableStateOf(true) }
@@ -1355,10 +1361,22 @@ Text("校准帧在第①步选图页的折叠槽里选（暗/偏/平各显张数
                 warning = if (state.options["star_shrink_nox"] == true)
                     "候选项已开：翼收益未保留；摘要会明示 requested/effective。" else null,
                 enabled = !locked)
+            if (state.noxPackLabel.isNotEmpty()) {
+                Text(state.noxPackLabel, style = MaterialTheme.typography.bodySmall,
+                    color = StarPalette.Muted)
+                TextButton(onClick = onImportNoxPack, enabled = !locked) {
+                    Text("导入 noX 可选包（本地文件，不联网下载）")
+                }
+            }
             ToggleRow("AI降噪（mi li候选）", "ai_denoise", state, onBooleanOption,
-                description = "关（默认）：成片与既往版本一致，与缩星开关独立。开：双开串联 A 序（noX 分离后降噪只施 starless、缩星只施星层）；降噪模型 fp16 已内置（2.19MB，4 通道/sigma MAD 口径）；推理运行时尚未落地/真机未验，当前开后摘要明示 effective=0 reason=inference_failed、像素不动，不静默替代；与缩星双开时两阶段独立降级。",
+                description = "关（默认）：成片与既往版本一致，与缩星开关独立。开：双开串联 A 序（noX 分离后降噪只施 starless、缩星只施星层）；降噪模型 fp16 已内置（2.19MB，自训项目自有，sigma MAD 口径钳 0.06）；标准 ORT 运行时已接线。需先导入 noX 可选包做星层分离，未装包时摘要明示 effective=0/no_model_pack、像素不动，不静默替代；真机开/关对照未验（实验档）。",
                 warning = if (state.options["ai_denoise"] == true)
-                    "候选项已开：运行时未就绪，降噪将明示未生效（inference_failed）。" else null,
+                    "实验项已开：未导入 noX 可选包时降噪明示未生效（effective=0/no_model_pack）。" else null,
+                enabled = !locked)
+            ToggleRow("筛片历史臂（实验）", "screen_history", state, onBooleanOption,
+                description = "关（默认）：不使用历史基线，筛片与既往版本一致，diag 三键 0/0/-1 明示。开：用近 3 次同场景成功趟的筛片分数中位数抬高降权线（系数 0.92/0.75，真实坏帧未标定），整组同坏时可能多降权、护栏保底 keep≥3；摘要明示 requested/effective/reason。",
+                warning = if (state.options["screen_history"] == true)
+                    "实验项已开：系数未真实标定，请看摘要 screen_history_diag。" else null,
                 enabled = !locked)
             ToggleRow("Winsorized 离群拒绝（实验）", "reject_winsor", state, onBooleanOption,
                 description = "关（默认）：旧单遍 σ 截断，成片与既往版本一致。开：迭代 Winsorized 中心/分通道 σ 再拒绝，强离群（卫星/飞机轨迹）拒绝更干净、误拒大降，但全量验证弱星峰计数下降（M45 prom40 188→165）、耗时增加（Pass B 多读 2 趟帧），收益未定版。",
