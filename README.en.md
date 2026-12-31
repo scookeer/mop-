@@ -7,7 +7,7 @@ freeze the foreground.**
 
 Current version: **v72.3.7** (versionCode 461 / crate 6.17.6)
 
-Download (GitHub Release, APK + source zip):
+Download (GitHub Release, APK only):
 
 https://github.com/scookeer/mop-/releases/tag/build-190-v72.3.7
 
