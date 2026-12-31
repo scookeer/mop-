@@ -5,27 +5,29 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.12** (versionCode 466 / crate 6.17.11)
+Current version: **v72.3.13** (versionCode 467 / crate 6.17.12)
 
 Download (GitHub Release, APK only):
 
-https://github.com/scookeer/mop-/releases/tag/build-195-v72.3.12
+https://github.com/scookeer/mop-/releases/tag/build-196-v72.3.13
 
-> Status, stated plainly: v72.3.12 passed cargo (379+11),
-> Kotlin 0 errors, JUnit 227, the synthetic anchor (md5 141200c0)
-> and a fully green GitHub Actions build (#195). The optional
-> noX pack is published and imported READY on device (sha256
-> verified), but v72.3.11 on-device arms still reported
-> effective=0/inference_failed with output byte-identical to
-> default — real AI effectiveness is not yet proven. This
-> version writes the inference error text and stage into diag
-> and retries once on XNNPACK after an OrtException, pending
-> on-device falsification. AI shrink/denoise and the
+> Status, stated plainly: v72.3.13 passed cargo (379+11),
+> Kotlin 0 errors, JUnit 228, the synthetic anchor (md5 141200c0)
+> and a fully green GitHub Actions build (#196). The optional
+> noX pack is imported READY on device (sha256 verified); after
+> this version fixed the whole-frame heap OOM, on-device M42
+> four-frame runs on a Meizu 20 measured AI denoise
+> effective=1 (changed 18.645%), star shrink effective=1
+> (changed 0.125%), and both effective=1 together — real AI
+> effectiveness proven on device for the first time
+> (experimental, off by default; an AI-on run takes on the
+> order of 10 minutes, and visual benefit across more scenes
+> is still to be compared). AI shrink/denoise and the
 > screening-history arm are all off by default; with them off,
 > output is byte-identical to before. The self-trained denoise
-> model (2.19MB) and ONNX Runtime (arm64) are bundled (APK
-> about 69.3MB). Shrink/denoise need the optional noX pack
-> (about 109MB):
+> model (2.19MB) and ONNX Runtime (arm64, deflate-packed) are
+> bundled (APK about 42.95MB). Shrink/denoise need the optional
+> noX pack (about 109MB):
 > https://github.com/scookeer/mop-/releases/download/nox-pack-v1/nox_color_fp16-v1.zip
 > Unzip and import the onnx from a local file in Parameters
 > (the app itself downloads nothing); without it, enabling AI
@@ -123,6 +125,27 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.13 highlights (experimental, off by default)
+
+- **AI actually effective (first on-device proof)**: v72.3.12
+  arms all hit the same OOM (one whole-frame float allocation
+  of 290,742,352B against a 512MiB heap). This version streams
+  the AI input: argb mmap off-heap, nox tile512/step256 direct
+  write, histogram denoise statistics with row-band
+  accumulation — zero whole-frame Java heap allocation; a
+  provider OOM falls back to the first pass with
+  reason=out_of_memory stated. Meizu 20, M42 four frames:
+  denoise effective=1 changed 18.645%, shrink effective=1
+  changed 0.125%, both effective=1 together. Cost: an AI-on
+  run takes on the order of 10 minutes; off by default.
+- **APK size**: native libs are deflate-packed
+  (useLegacyPackaging), APK 69,270,806 -> 42,951,086B
+  (26.3MB smaller); extracted at install, so disk use is
+  roughly doubled for the libs.
+- **Verification**: two patches applied with zero rejects,
+  cargo 379+11, Kotlin 0 errors, JUnit 228, anchor 141200c0
+  byte-identical, Actions #196 green. Off by default.
 
 ## v72.3.12 highlights (experimental, off by default)
 
