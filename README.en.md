@@ -5,19 +5,24 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.8** (versionCode 462 / crate 6.17.7)
+Current version: **v72.3.9** (versionCode 463 / crate 6.17.8)
 
 Download (GitHub Release, APK only):
 
-https://github.com/scookeer/mop-/releases/tag/build-191-v72.3.8
+https://github.com/scookeer/mop-/releases/tag/build-192-v72.3.9
 
-> Status, stated plainly: v72.3.8 passed cargo (375), Kotlin 0 errors,
-> JUnit 197, the synthetic anchor (md5 141200c0) and a fully green
-> GitHub Actions build (#191). It lands the AI shrink/denoise chain
-> code and diag definitions (off by default, no model asset or
-> runtime bundled; enabling it reports not-effective explicitly)
-> and fixes the About version line. On-device AI effect awaits the
-> runtime/asset batch. Device reports are welcome (template below).
+> Status, stated plainly: v72.3.9 (experimental) passed cargo
+> (379+11), Kotlin 0 errors, JUnit 218, the synthetic anchor
+> (md5 141200c0) and a fully green GitHub Actions build (#192).
+> AI shrink/denoise and the screening-history arm are all off by
+> default; with them off, output is byte-identical to before.
+> The self-trained denoise model (2.19MB) and ONNX Runtime (arm64)
+> are bundled, growing the APK to about 69.3MB. Shrink/denoise need
+> the optional noX pack (about 109MB, imported from a local file,
+> no network download); without it, enabling AI reports
+> effective=0/no_model_pack explicitly. On-device AI on/off
+> comparison and real screening calibration are not yet verified.
+> Device reports are welcome (template below).
 
 ## Why
 
@@ -110,6 +115,27 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.9 highlights (experimental, off by default)
+
+- **AI denoise/shrink enableable (off by default)**: bundled
+  self-trained denoise model fp16 (2,194,382B, project-owned,
+  provenance in-package) + ONNX Runtime 1.32.0 arm64-only.
+  Both need the optional noX pack for star-layer separation,
+  imported explicitly from a local file on the parameter page
+  (about 109MB, not in the base APK, no network); without the
+  pack, enabling reports effective=0/no_model_pack, pixels
+  unchanged. Dense fields get density/changed fallback, stated
+  in diag. On-device on/off comparison not yet verified.
+- **Screening-history arm (experimental, off by default)**:
+  when enabled, the median score of the last 3 successful runs
+  of the same scene raises the downweight line (coefficients
+  0.92/0.75, not calibrated on real bad frames), keep>=3 guard,
+  diag always writes requested/effective/reason.
+- **Size**: APK 69,270,806B (+38,519,880B vs v72.3.8, ORT .so
+  stored uncompressed); 16KB page alignment verified.
+- **Verified**: cargo 379+11, Kotlin 0 errors, JUnit 218,
+  anchor md5 141200c0 unchanged, GitHub Actions #192 green.
 
 ## v72.3.8 highlights
 
