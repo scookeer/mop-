@@ -184,7 +184,7 @@ data class StarStackParameterState(
             "bg_extract" to false,
             // 缩星候选默认关: 关时下发 star_shrink_nox=0 钉死, 成片不变
             "star_shrink_nox" to false,
-            // AI降噪候选默认关 (与缩星独立; mi li材料缺失时 effective=0 明示)
+            // AI降噪候选默认关 (与缩星独立; 实验态二趟编排, 无包/失败 effective=0 明示)
             "ai_denoise" to false,
             // 筛片历史臂实验默认关: 关时不填充历史三键 (0/0/-1), 引擎历史臂不触发;
             // 系数 0.92/0.75 未真实标定, 开后 diag 明示 requested/effective/reason。

@@ -711,6 +711,10 @@ class MainActivity : ComponentActivity() {
                     "bias_subtract" to if (request.options.containsKey("biasSubtract")) bool("biasSubtract") else true,
                     // 旧任务快照无此键 = 当时深空档未启用, 恢复时保持关, 不套用新默认开
                     "tone_deepsky" to bool("toneDeepsky"),
+                    // AI 两开关随快照恢复, 不静默清零 (旧快照无键保持关)
+                    "ai_denoise" to bool("aiDenoise"),
+                    "star_shrink_nox" to bool("starShrinkNox"),
+                    "bg_extract" to bool("bgExtract"),
                     "fast" to bool("fastMode")
                 ),
                 choices = StarStackParameterState.defaultChoices + mapOf(
@@ -2988,6 +2992,7 @@ class MainActivity : ComponentActivity() {
         opt.hdrBracket = effective.hdrBracket
         opt.darkSubtract = effective.darkSubtract
         opt.toneDeepsky = effective.toneDeepsky
+        opt.toneDeepskyRequested = parameterState.options["tone_deepsky"] ?: true
         opt.rejectWinsor = effective.rejectWinsor
         opt.bgExtract = effective.bgExtract
         opt.starShrinkNox = effective.starShrinkNox
@@ -2999,10 +3004,12 @@ class MainActivity : ComponentActivity() {
             // 标准 ORT 运行时已接线 (OrtAiRuntime, AAR
             // 四 ABI abiFilters 仅 arm64, APK 增量 stored
             // .so 口径 38,589,990B+对齐填充, CPU EP 默认/XNNPACK
-            // opt-in/NNAPI 不加); 编排下发 (成品图 ->
-            // provider starless/denoised 文件 -> 引擎) 未
-            // 落地/魅族未验: 引擎 effective=0 reason 明示
-            // (no_model/no_starless), 像素不动, 不假装生效;
+            // opt-in/NNAPI 不加); 二趟编排已硬接
+            // (StackViewModel.stackWithAi: 首趟 AI 关 ->
+            // provider starless/denoised 文件 -> 第二趟
+            // 下发), 主机双开 eff1/1 已测、魅族真机未验;
+            // 无包/失败 effective=0 reason 明示并降级
+            // 回首趟, 不假装生效;
             // 双关时不查包不读模型不探运行时, 逐字节不变。
             val pack = if (effective.starShrinkNox)
                 NoxPack.status(filesDir) else null

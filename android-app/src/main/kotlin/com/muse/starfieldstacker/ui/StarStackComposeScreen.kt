@@ -1369,9 +1369,9 @@ Text("校准帧在第①步选图页的折叠槽里选（暗/偏/平各显张数
                 }
             }
             ToggleRow("AI降噪（mi li候选）", "ai_denoise", state, onBooleanOption,
-                description = "关（默认）：成片与既往版本一致，与缩星开关独立。开：双开串联 A 序（noX 分离后降噪只施 starless、缩星只施星层）；降噪模型 fp16 已内置（2.19MB，自训项目自有，sigma MAD 口径钳 0.06）；标准 ORT 运行时已接线。需先导入 noX 可选包做星层分离，未装包时摘要明示 effective=0/no_model_pack、像素不动，不静默替代；真机开/关对照未验（实验档）。",
+                description = "关（默认）：成片与既往版本一致，与缩星开关独立。开（实验态）：二趟编排已接线——首趟 AI 关出成品，noX 分离后降噪只施 starless（双开串联 A 序、缩星只施星层），第二趟同帧同参下发；降噪模型 fp16 已内置（2.19MB，自训项目自有，4 通道/sigma MAD 口径、sigma 输入钳 0.06），标准 ORT 运行时接线（arm64）；需 noX 可选包做分离，未装包/地景场景/任一阶段失败时明示 effective=0 与原因（如 no_model_pack）并降级回首趟，不静默替代；真机未验，摘要核 requested/effective。",
                 warning = if (state.options["ai_denoise"] == true)
-                    "实验项已开：未导入 noX 可选包时降噪明示未生效（effective=0/no_model_pack）。" else null,
+                    "候选项已开：实验态、真机未验；失败将明示降级回首趟，摘要核 requested/effective。" else null,
                 enabled = !locked)
             ToggleRow("筛片历史臂（实验）", "screen_history", state, onBooleanOption,
                 description = "关（默认）：不使用历史基线，筛片与既往版本一致，diag 三键 0/0/-1 明示。开：用近 3 次同场景成功趟的筛片分数中位数抬高降权线（系数 0.92/0.75，真实坏帧未标定），整组同坏时可能多降权、护栏保底 keep≥3；摘要明示 requested/effective/reason。",

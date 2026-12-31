@@ -36,8 +36,9 @@ import java.nio.ShortBuffer
  *   不读模型; 构造本身不建 session (懒建)。
  * - denoise provenance 本机判定不阻塞副本推进;
  *   正式分发口径以 NOTICE/provenance 为准, 本接线
- *   不擅自解除; 编排下发 (成品图 -> provider 文件 -> 引擎)
- *   未落地前引擎 effective=0 reason 明示, 不假装生效。
+ *   不擅自解除; 二趟编排已硬接 (首趟成品 -> provider
+ *   文件 -> 第二趟引擎), 真机未验, 失败 effective=0
+ *   reason 明示降级, 不假装生效。
  */
 class OrtAiRuntime(
     private val denoiseModel: ByteArray,

@@ -306,6 +306,9 @@ class NativeEngine {
             // 上一趟纯天空的深空调性串到后续地景/关开关的趟次,
             // 强行停止应用才恢复。与 ground_denoise 等同口径恒写 0/1。
             sb.append("tone_deepsky=").append(if (o.toneDeepsky) 1 else 0).append('\n')
+            // 深空档意图恒写: Policy 非纯天空模式清零时 diag 对账
+            // requested/effective/reason=mode_not_deepsky, 不静默清零无原因。
+            sb.append("tone_deepsky_requested=").append(if (o.toneDeepskyRequested) 1 else 0).append('\n')
             // reject_winsor 同理恒写 0/1: Rust 侧经 SF_REJECT_MODE
             // 环境变量生效, 关时写 0 钉死防同进程上一趟残留。
             sb.append("reject_winsor=").append(if (o.rejectWinsor) 1 else 0).append('\n')
@@ -315,7 +318,7 @@ class NativeEngine {
             // 引擎 effective=0 reason=no_starless 明示
             sb.append("star_shrink_nox=").append(if (o.starShrinkNox) 1 else 0).append('\n')
             // AI降噪恒写钉死 (默认关 0); 开时 provider reason 明示
-            // (mi li 材料缺失 = no_model, 引擎 effective=0 不静默替代)
+            // (无包/阻断 = no_model 等, 引擎 effective=0 不静默替代)
             sb.append("ai_denoise=").append(if (o.aiDenoise) 1 else 0).append('\n')
             if (o.aiDenoise) {
                 sb.append("ai_denoise_provider_reason=").append(o.aiDenoiseProviderReason).append('\n')
@@ -831,12 +834,14 @@ class NativeEngine {
         @JvmField var exportFits32: Boolean = false
         /** 深空主暗场全量相减 (需暗场/偏置帧); 默认关 = 旧语义只修坏点。 */
         @JvmField var darkSubtract: Boolean = false
+        /** 深空档用户意图 (参数页/预设值); Policy 清零时 diag 明示 reason。 */
+        @JvmField var toneDeepskyRequested: Boolean = false
         /** 深空调性档 (弱星云拉伸); Options 默认关, 纯天空模式由 Policy 默认开。 */
         @JvmField var toneDeepsky: Boolean = false
         /** Winsorized 离群拒绝 (高级选项, 默认关=legacy 保锚)。 */
         @JvmField var rejectWinsor: Boolean = false
         @JvmField var bgExtract: Boolean = false
-        /** 缩星候选 R5+中心窗+f0.60 (默认关; noX starless 提供方未落地前 effective=0 明示)。 */
+        /** 缩星候选 R5+中心窗+f0.60 (默认关; 二趟编排下发 starless, 无包/失败 effective=0 明示)。 */
         @JvmField var starShrinkNox: Boolean = false
         /** 可选包 provider diag (NoxPack 状态; 开关关时不写不查包)。 */
         @JvmField var starShrinkProviderReason: String = ""
@@ -844,7 +849,7 @@ class NativeEngine {
         @JvmField var starShrinkModelSha256: String = ""
         /** AI降噪候选 (默认关, 与缩星独立; 双开A序降噪只施starless)。 */
         @JvmField var aiDenoise: Boolean = false
-        /** 降噪 provider diag (mi li 材料缺失时 no_model 明示)。 */
+        /** 降噪 provider diag (无包/阻断时 reason 明示)。 */
         @JvmField var aiDenoiseProviderReason: String = ""
         /** 门控 sigma diag (钳 0.06; provider 推理后填, 默认 0=未推理)。 */
         @JvmField var aiDenoiseSigmaRaw: Float = 0f

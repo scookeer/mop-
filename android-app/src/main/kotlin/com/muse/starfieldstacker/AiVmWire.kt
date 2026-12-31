@@ -50,6 +50,40 @@ object AiVmWire {
         if (starShrinkNox) starShrinkProviderReason = ""
     }
 
+    /**
+     * 回退清单修正: 阻断/provider 失败/二趟失败回首趟时,
+     * 首趟 spec/result 的 AI requested 恒 0, 清单若原样展示
+     * 会把用户已开开关报成 requested=0 无 reason (真机五臂
+     * 现象)。按用户开关改写对应条目 requested=1/effective=0
+     * + 编排 reason; 未开开关条目不动。纯逻辑可单测。
+     */
+    fun amendFallbackChecklist(
+        checklist: List<EffectiveChecklist.Entry>,
+        denoiseOn: Boolean, shrinkOn: Boolean, reason: String
+    ): List<EffectiveChecklist.Entry> = checklist.map { e ->
+        when {
+            e.feature == "ai_denoise" && denoiseOn ->
+                e.copy(requested = "1", effective = "0",
+                    reason = reason.ifEmpty { "no_model" })
+            e.feature == "star_shrink_nox" && shrinkOn ->
+                e.copy(requested = "1", effective = "0",
+                    reason = reason.ifEmpty { "no_model_pack" })
+            else -> e
+        }
+    }
+
+    /** 回退 diag 明示行 (summary 尾部恒写, 与清单同口径)。 */
+    fun fallbackDiagLines(
+        denoiseOn: Boolean, shrinkOn: Boolean, reason: String
+    ): String = buildString {
+        if (denoiseOn) append(
+            "ai_denoise_requested=1\nai_denoise_effective=0\n" +
+                "ai_denoise_reason=${reason.ifEmpty { "no_model" }}\n")
+        if (shrinkOn) append(
+            "star_shrink_requested=1\nstar_shrink_effective=0\n" +
+                "star_shrink_reason=${reason.ifEmpty { "no_model_pack" }}\n")
+    }
+
     /** 成品 LE i32 argb -> RGB 0..1 交错; 尺寸不符抛
      *  argb_unreadable 由编排回退首趟明示。 */
     fun readArgbRgb(file: File, w: Int, h: Int): FloatArray {

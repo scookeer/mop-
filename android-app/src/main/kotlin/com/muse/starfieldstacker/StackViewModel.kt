@@ -613,6 +613,7 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             // 故自动纳入检查点 request_fingerprint, 旧检查点不会误续算。
             "darkSubtract" to opt.darkSubtract.toString(),
             "toneDeepsky" to opt.toneDeepsky.toString(),
+            "toneDeepskyRequested" to opt.toneDeepskyRequested.toString(),
             "exportFits32" to opt.exportFits32.toString(),
             // v68.45 drizzle 进快照 (fingerprint 全量哈希自动纳入;
             // drizzle 时引擎关检查点, 此处主要供重处理恢复参数)
@@ -628,7 +629,12 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             "screenApply" to opt.screenApply.toString(),
             "screenExclude" to ScreenLogic.formatIndexList(opt.screenExclude),
             "screenUndo" to ScreenLogic.formatIndexList(opt.screenUndo),
-            "screenProtect" to ScreenLogic.formatIndexList(opt.screenProtect)
+            "screenProtect" to ScreenLogic.formatIndexList(opt.screenProtect),
+            // AI 两开关进快照: 中断重处理恢复不静默清零
+            // (旧快照无键 = 当时未开, 恢复保持关)。
+            "aiDenoise" to opt.aiDenoise.toString(),
+            "starShrinkNox" to opt.starShrinkNox.toString(),
+            "bgExtract" to opt.bgExtract.toString()
         )
         return TaskRequestStore.Request(
             taskId = id,
@@ -740,11 +746,15 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             darkSubtract = bool("darkSubtract")
             // 旧快照无键 = 深空档当时未启用, 保持关 (新默认开只对新任务生效)
             toneDeepsky = bool("toneDeepsky")
+            toneDeepskyRequested = bool("toneDeepskyRequested")
             exportFits32 = bool("exportFits32")
             drizzleScale = float("drizzleScale").coerceIn(0f, 2f)
             drizzlePixfrac = float("drizzlePixfrac", 0.7f).coerceIn(0.3f, 1f)
             rejectWinsor = bool("rejectWinsor")
             calibCfa = bool("calibCfa")
+            aiDenoise = bool("aiDenoise")
+            starShrinkNox = bool("starShrinkNox")
+            bgExtract = bool("bgExtract")
             // 旧快照无键 = 当时 CFA 恒减偏置, 恢复保持开
             biasSubtract = if (request.options.containsKey("biasSubtract")) bool("biasSubtract") else true
             // 筛片: 旧快照无键走新默认 (只评分不自动删, 名单为空)
@@ -1268,6 +1278,16 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                     AiVmWire.pass2Options(opt, files), w, h, progress)
             })
         CrashLog.mark(outcome.diag)
+        if (outcome.requested && outcome.passes == 1) {
+            // 回首趟: 首趟清单 AI requested 恒 0, 按用户开关
+            // 改写 + diag 明示行, 不把已开报成 requested=0。
+            outcome.result.checklist = AiVmWire.amendFallbackChecklist(
+                outcome.result.checklist, opt.aiDenoise,
+                opt.starShrinkNox, outcome.reason)
+            outcome.result.summary = outcome.result.summary + "\n" +
+                AiVmWire.fallbackDiagLines(opt.aiDenoise,
+                    opt.starShrinkNox, outcome.reason)
+        }
         outcome.result.summary =
             outcome.result.summary + "\n" + outcome.diag
         return outcome.result

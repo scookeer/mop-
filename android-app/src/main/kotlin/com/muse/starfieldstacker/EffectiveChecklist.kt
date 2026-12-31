@@ -32,7 +32,8 @@ object EffectiveChecklist {
                 requested == "1" && (effective.toLongOrNull() ?: 0L) == 0L
             } else {
                 requested != "0" && requested.isNotEmpty() && effective != requested &&
-                    reason != "auto_rule" && reason != "not_applicable"
+                    reason != "auto_rule" && reason != "not_applicable" &&
+                    reason != "mode_not_deepsky"
             }
     }
 
@@ -50,6 +51,7 @@ object EffectiveChecklist {
         "conflict_disabled" -> "与冲突项同开被关"
         "auto_rule" -> "自动判定规则"
         "not_applicable" -> "非 TIFF 输入，不适用"
+        "mode_not_deepsky" -> "非纯天空/深空模式，深空档不适用（已明示清零）"
         "engine_default_always_on" -> "引擎默认恒开（界面关不掉，已明示）"
         "engine_version_mismatch" -> "引擎结果缺三件套键，版本不匹配"
         "no_trails" -> "无可用流星轨迹"
@@ -194,7 +196,7 @@ object EffectiveChecklist {
                 result["star_shrink_diag"] ?: ""
             )
         }
-        // AI降噪候选 (默认关; mi li材料缺失 reason=no_model 明示)
+        // AI降噪候选 (默认关; 实验态二趟编排, 无包/失败 reason 明示)
         run {
             val requested = result["ai_denoise_requested"] ?: req("ai_denoise", "0")
             val eff = result["ai_denoise_effective"]
@@ -203,6 +205,18 @@ object EffectiveChecklist {
                 "ai_denoise", "AI降噪(mi li候选)", requested, eff,
                 if (requested == "1" && eff != "1") (result["ai_denoise_reason"] ?: "").ifEmpty { "no_model" } else "",
                 (result["ai_denoise_diag"] ?: "") + " " + (result["ai_chain_diag"] ?: "")
+            )
+        }
+        // 深空档调性: Policy 仅纯天空放行, 其余 aligned 模式
+        // (地景/流星/彗星) 与非对齐模式一律清零; 此前 diag 无
+        // 条目无 reason 静默清零, 现恒写对账明示。
+        run {
+            val requested = req("tone_deepsky_requested", req("tone_deepsky"))
+            val eff = result["tone_deepsky_effective"] ?: req("tone_deepsky")
+            out += Entry(
+                "tone_deepsky", "深空档调性", requested, eff,
+                if (requested == "1" && eff != "1") "mode_not_deepsky" else "",
+                "mode ${spec["mode"] ?: "?"}"
             )
         }
         // TIFF 口径 (非 TIFF 输入引擎恒写 not_applicable)
