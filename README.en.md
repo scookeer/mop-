@@ -5,20 +5,19 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.7** (versionCode 461 / crate 6.17.6)
+Current version: **v72.3.8** (versionCode 462 / crate 6.17.7)
 
 Download (GitHub Release, APK only):
 
-https://github.com/scookeer/mop-/releases/tag/build-190-v72.3.7
+https://github.com/scookeer/mop-/releases/tag/build-191-v72.3.8
 
-> Status, stated plainly: v72.3.7 passed cargo job tests (23), Kotlin
-> 0 errors, JUnit 174, the synthetic anchor (md5 141200c0) and a fully
-> green GitHub Actions build (#190). Its two items (calibration diag
-> keys + flat-applied flag, comet copy fix) change no pixels and no
-> defaults; the real calibration chain and full comet chain still await
-> device / real-material verification. Screening history coefficients
-> and AI shrink/denoise are not in this release. Device reports are
-> welcome (template at the end).
+> Status, stated plainly: v72.3.8 passed cargo (375), Kotlin 0 errors,
+> JUnit 197, the synthetic anchor (md5 141200c0) and a fully green
+> GitHub Actions build (#191). It lands the AI shrink/denoise chain
+> code and diag definitions (off by default, no model asset or
+> runtime bundled; enabling it reports not-effective explicitly)
+> and fixes the About version line. On-device AI effect awaits the
+> runtime/asset batch. Device reports are welcome (template below).
 
 ## Why
 
@@ -111,6 +110,15 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.8 highlights
+
+- **AI chain code landed (off by default)**: shrink/denoise switches,
+  gating and ai_chain diag definitions; no model asset or runtime
+  bundled, enabling reports not-effective, no default/pixel changes.
+- **About version fix**: title follows versionName, no hardcoded version.
+- **Verified**: cargo 375, Kotlin 0 errors, JUnit 197, anchor
+  md5 141200c0 unchanged, GitHub Actions #191 green.
 
 ## v72.3.7 highlights
 
