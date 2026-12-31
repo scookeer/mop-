@@ -1,0 +1,603 @@
+//! 缩星候选档 R5+中心窗+f0.60 (spec star_shrink_nox=1, 默认关): noX 分离
+//! 的 starless 显示域图由外部提供 (star_shrink_starless_file, 与成品
+//! argb 同尺寸的 LE i32 argb 原始文件; 模型推理不在引擎内, 见集成
+//! 规格), 本模块做门控自适应 gamma + 重合成:
+//!   stars = clip(rgb - starless, 0, 1), s = luma(stars)
+//!   peak31 = 31x31 最大滤波(s); scale = clip(p95(peak31)/0.55, 0.60, 1)
+//!   lo/hi = 0.20/0.35 * scale; gamma = 1 + 0.5*smoothstep((peak31-lo)/(hi-lo))
+//!   亮峰中心 = s 的 5x5 局部极大且 s >= hi; gamma-1 乘空间权重
+//!   w(d): d<=R-3 为 1, smoothstep 羽化至 d=R=5 为 0
+//!   out = clip(starless + stars * (s/peak31)^(gamma-1), 0, 1)  (RGB 等比)
+//! 证据口径同 nox-verify centerwin 臂 (1024 显示域裁切): M45 半高
+//! -19.4%/改动 0.747%, M42 半高 -15.4%/改动 0.328%, prom/背景无损;
+//! 翼收益双组几乎全失 (-1.2%/-0.0%, 翼窗口 r5-15 在 R5 门控外),
+//! 过 A 建议线靠半高单项, 验收线未定, 本档不作定版判定。
+//! 关时不读文件不触像素, 逐字节不变; 开但 starless 缺失/尺寸不符/
+//! 无亮峰时 effective=0 + reason 明示, 像素不动 (不静默劣化)。
+
+use super::*;
+use crate::store::BandStore;
+
+pub const SHRINK_R: f32 = 5.0;
+pub const SHRINK_FEATHER: f32 = 3.0;
+pub const SHRINK_FLOOR: f32 = 0.60;
+pub const SHRINK_REF_P95: f32 = 0.55;
+pub const SHRINK_LO: f32 = 0.20;
+pub const SHRINK_HI: f32 = 0.35;
+pub const SHRINK_GAMMA_BRIGHT: f32 = 1.5;
+
+#[derive(Clone, Debug, Default)]
+pub struct StarShrinkDiag {
+    pub effective: bool,
+    pub reason: String,
+    pub scale: f32,
+    pub lo: f32,
+    pub hi: f32,
+    pub p95_peak31: f32,
+    pub n_bright: usize,
+    pub gate_cover_pct: f32,
+    pub changed_pct: f32,
+}
+
+impl StarShrinkDiag {
+    pub fn to_diag_string(&self) -> String {
+        format!(
+            "r{:.0}_f{:.2} scale={:.4} lo={:.4} hi={:.4} p95={:.4} bright={} gate_cover={:.3}% changed={:.3}% changed_def=luma299_587_114_gt1dn_per_pixel",
+            SHRINK_R, SHRINK_FLOOR, self.scale, self.lo, self.hi,
+            self.p95_peak31, self.n_bright, self.gate_cover_pct, self.changed_pct
+        )
+    }
+}
+
+/// 自适应 scale: p95 峰值低的场 (M42 类) 降 lo/hi 补强度,
+/// floor 0.60 封底, 高峰场 (M45 类 scale~0.9976) 近恒等。
+pub fn shrink_scale(p95_peak31: f32) -> f32 {
+    (p95_peak31 / SHRINK_REF_P95).clamp(SHRINK_FLOOR, 1.0)
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// numpy percentile 默认 linear 插值口径。
+fn percentile95(v: &[f32]) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mut s: Vec<f32> = v.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let rank = 0.95 * (s.len() - 1) as f64;
+    let lo = rank.floor() as usize;
+    let hi = (lo + 1).min(s.len() - 1);
+    (s[lo] as f64 + (s[hi] as f64 - s[lo] as f64) * (rank - lo as f64)) as f32
+}
+
+/// peak31 邻域峰值: 中心对称 31x31 窗口 ——行 y-15..=y+15、
+/// 列 x-15..=x+15 (edge 填充), 与 centerwin.py
+/// maxfilter31_center 同口径。旧证据窗为非对称行 y-30..=y;
+/// 中心窗 R5 双组数字见集成规格 (M45 改动 0.747%、
+/// M42 改动 0.328%), 定版/验收待定, 不作判定。
+fn maxfilter31(s: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut tmp = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut m = f32::MIN;
+            for dx in -15i32..=15 {
+                let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                m = m.max(s[y * w + xx]);
+            }
+            tmp[y * w + x] = m;
+        }
+    }
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut m = f32::MIN;
+            for dy in -15i32..=15 {
+                let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                m = m.max(tmp[yy * w + x]);
+            }
+            out[y * w + x] = m;
+        }
+    }
+    out
+}
+
+/// 纯函数核心: rgb/starless 为交织 f32 RGB 0..1, 原地写回 rgb。
+/// 无亮峰时不写像素, effective=false reason=no_bright_peaks。
+pub fn star_shrink_apply(rgb: &mut [f32], starless: &[f32], w: usize, h: usize) -> StarShrinkDiag {
+    star_shrink_apply_base(rgb, starless, starless, w, h)
+}
+
+/// 双开串联版: 星层仍由原 starless 分离, 重合成底图换成降噪后
+/// starless (base); base=starless 时与单开逐字节一致。
+pub fn star_shrink_apply_base(rgb: &mut [f32], starless: &[f32], base: &[f32], w: usize, h: usize) -> StarShrinkDiag {
+    let n = w * h;
+    let mut diag = StarShrinkDiag::default();
+    if n == 0 || rgb.len() < n * 3 || starless.len() < n * 3 || base.len() < n * 3 {
+        diag.reason = "bad_input".to_string();
+        return diag;
+    }
+    let mut stars = vec![0f32; n * 3];
+    let mut s = vec![0f32; n];
+    for i in 0..n {
+        for c in 0..3 {
+            stars[i * 3 + c] = (rgb[i * 3 + c] - starless[i * 3 + c]).clamp(0.0, 1.0);
+        }
+        s[i] = 0.299 * stars[i * 3] + 0.587 * stars[i * 3 + 1] + 0.114 * stars[i * 3 + 2];
+    }
+    let peak = maxfilter31(&s, w, h);
+    diag.p95_peak31 = percentile95(&peak);
+    diag.scale = shrink_scale(diag.p95_peak31);
+    diag.lo = SHRINK_LO * diag.scale;
+    diag.hi = SHRINK_HI * diag.scale;
+    // 亮峰中心 + 门控距离 (只须 d<=R 精确, 逐峰盖 (2R+1)^2 窗取 min)
+    let mut dist = vec![f32::INFINITY; n];
+    let r = SHRINK_R as i32;
+    for y in 0..h {
+        for x in 0..w {
+            let v = s[y * w + x];
+            if v < diag.hi {
+                continue;
+            }
+            let mut is_max = true;
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    let xx = x as i32 + dx;
+                    let yy = y as i32 + dy;
+                    // combo.py 5x5 极大用 -1 填充: 图外不参与竞争
+                    if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
+                        continue;
+                    }
+                    if s[yy as usize * w + xx as usize] > v + 1e-9 {
+                        is_max = false;
+                    }
+                }
+            }
+            if !is_max {
+                continue;
+            }
+            diag.n_bright += 1;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let xx = x as i32 + dx;
+                    let yy = y as i32 + dy;
+                    if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
+                        continue;
+                    }
+                    let d = ((dx * dx + dy * dy) as f32).sqrt();
+                    let idx = yy as usize * w + xx as usize;
+                    if d < dist[idx] {
+                        dist[idx] = d;
+                    }
+                }
+            }
+        }
+    }
+    if diag.n_bright == 0 {
+        diag.reason = "no_bright_peaks".to_string();
+        return diag;
+    }
+    let mut gate_cover = 0usize;
+    let mut changed = 0usize;
+    for i in 0..n {
+        let pk = peak[i].max(1e-6);
+        let t = ((pk - diag.lo) / (diag.hi - diag.lo)).clamp(0.0, 1.0);
+        let gamma = 1.0 + (SHRINK_GAMMA_BRIGHT - 1.0) * smoothstep(t);
+        let wgt = smoothstep((SHRINK_R - dist[i]) / SHRINK_FEATHER);
+        if wgt > 0.0 {
+            gate_cover += 1;
+        }
+        let g = 1.0 + (gamma - 1.0) * wgt;
+        let ratio = (s[i] / pk).clamp(0.0, 1.0);
+        let factor = if s[i] > 0.0 { ratio.max(1e-9).powf(g - 1.0) } else { 1.0 };
+        // 分阶段 changed 口径: 缩星阶段相对未缩重合成 (base+stars),
+        // 不含降噪底图差异 (总 changed 在 ai_chain 另计)。
+        let y0 = 0.299 * (base[i*3] + stars[i*3]).clamp(0.0, 1.0)
+            + 0.587 * (base[i*3+1] + stars[i*3+1]).clamp(0.0, 1.0)
+            + 0.114 * (base[i*3+2] + stars[i*3+2]).clamp(0.0, 1.0);
+        for c in 0..3 {
+            rgb[i * 3 + c] = (base[i * 3 + c] + stars[i * 3 + c] * factor).clamp(0.0, 1.0);
+        }
+        let y1 = 0.299 * rgb[i * 3] + 0.587 * rgb[i * 3 + 1] + 0.114 * rgb[i * 3 + 2];
+        if (y1 - y0).abs() > 1.0 / 255.0 {
+            changed += 1;
+        }
+    }
+    diag.gate_cover_pct = 100.0 * gate_cover as f32 / n as f32;
+    diag.changed_pct = 100.0 * changed as f32 / n as f32;
+    diag.effective = true;
+    diag
+}
+
+fn argb_to_rgb(px: i32) -> [f32; 3] {
+    let u = px as u32;
+    [
+        ((u >> 16) & 0xFF) as f32 / 255.0,
+        ((u >> 8) & 0xFF) as f32 / 255.0,
+        (u & 0xFF) as f32 / 255.0,
+    ]
+}
+
+fn rgb_to_argb(c: [f32; 3]) -> i32 {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u32;
+    (0xFF00_0000u32 | (q(c[0]) << 16) | (q(c[1]) << 8) | q(c[2])) as i32
+}
+
+/// argb 平面入口: 读外部 starless argb 原始文件 (LE i32, 同尺寸),
+/// 施加后写回。文件缺失/尺寸不符/无亮峰: effective=0 + reason,
+/// 像素不动。内存: 全图 f32 交织 x2 + 平面, 大图分带化未做
+/// (候选档保留项, 见集成规格)。
+pub fn star_shrink_nox_argb(
+    store: &mut BandStore,
+    p_argb: i32,
+    w: i32,
+    h: i32,
+    starless_path: Option<&str>,
+) -> PRes<StarShrinkDiag> {
+    let mut diag = StarShrinkDiag::default();
+    let path = match starless_path {
+        Some(p) if !p.is_empty() => p,
+        _ => {
+            diag.reason = "no_starless".to_string();
+            return Ok(diag);
+        }
+    };
+    let n = (w as usize) * (h as usize);
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => {
+            diag.reason = "starless_unreadable".to_string();
+            return Ok(diag);
+        }
+    };
+    if bytes.len() != n * 4 {
+        diag.reason = "starless_size_mismatch".to_string();
+        return Ok(diag);
+    }
+    let mut starless = vec![0f32; n * 3];
+    for i in 0..n {
+        let px = i32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]);
+        starless[i * 3..i * 3 + 3].copy_from_slice(&argb_to_rgb(px));
+    }
+    let mut rgb = vec![0f32; n * 3];
+    let mut y0 = 0;
+    while y0 < h {
+        let rows = 256.min(h - y0);
+        let band = band_i(store, p_argb, w, y0, rows)?;
+        for (j, &px) in band.iter().enumerate() {
+            let i = (y0 as usize) * (w as usize) + j;
+            rgb[i * 3..i * 3 + 3].copy_from_slice(&argb_to_rgb(px));
+        }
+        y0 += rows;
+    }
+    diag = star_shrink_apply(&mut rgb, &starless, w as usize, h as usize);
+    if !diag.effective {
+        return Ok(diag);
+    }
+    let mut y0 = 0;
+    while y0 < h {
+        let rows = 256.min(h - y0);
+        let mut band = vec![0i32; (rows * w) as usize];
+        for j in 0..band.len() {
+            let i = (y0 as usize) * (w as usize) + j;
+            band[j] = rgb_to_argb([rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]]);
+        }
+        store.write_band_i(p_argb, y0, &band, rows)?;
+        y0 += rows;
+    }
+    Ok(diag)
+}
+
+
+/// AI 降噪阶段 diag (mi li 候选, 默认关): 模型不在引擎内,
+/// provider 对 starless 施加 4 通道降噪 (sigma 原值) 后下发
+/// denoised starless argb 文件 + sigma 原值; 材料缺失时
+/// effective=0 reason=no_model 明示, 禁静默替代 sigma/代理降噪。
+#[derive(Clone, Debug, Default)]
+pub struct AiDenoiseDiag {
+    pub effective: bool,
+    pub reason: String,
+    pub sigma: f32,
+    /// 门控 diag: sigma 原始值 (钳 0.06 前) 与钳触发; alpha 恒 1。
+    pub sigma_raw: f32,
+    pub sigma_cap_hit: bool,
+    pub changed_pct: f32,
+    /// 归一/sigma 聚合域声明: global_scalar=主臂 (全局标量
+    /// median/p99.9 + 归一 luma 水平差 sigma); per_channel
+    /// 仅敏感性对照, 不作验收主臂。provider 下发时声明,
+    /// 未声明按 global_scalar 明示, 不静默猜测。
+    pub agg: String,
+}
+impl AiDenoiseDiag {
+    pub fn to_diag_string(&self) -> String {
+        format!("provider={} sigma={:.6} sigma_raw={:.6} sigma_used={:.6} cap_hit={} alpha=1.00 sigma_source={} agg={} changed={:.3}% changed_def=luma299_587_114_gt1dn_per_pixel",
+            if self.effective { "external_denoised_starless" } else { "none" },
+            self.sigma, self.sigma_raw, self.sigma,
+            if self.sigma_cap_hit { 1 } else { 0 },
+            if self.sigma > 0.0 { "provider_raw" } else { "missing" },
+            if self.agg.is_empty() { "global_scalar" } else { &self.agg },
+            self.changed_pct)
+    }
+}
+
+fn read_argb_rgb(path: &str, n: usize) -> Result<Vec<f32>, &'static str> {
+    let bytes = std::fs::read(path).map_err(|_| "unreadable")?;
+    if bytes.len() != n * 4 { return Err("size_mismatch"); }
+    let mut rgb = vec![0f32; n * 3];
+    for i in 0..n {
+        let px = i32::from_le_bytes([bytes[i*4],bytes[i*4+1],bytes[i*4+2],bytes[i*4+3]]);
+        rgb[i*3..i*3+3].copy_from_slice(&argb_to_rgb(px));
+    }
+    Ok(rgb)
+}
+
+
+/// 逐通道三口径 (total 成品 vs 原成品): any/R/G/B 任一或单
+/// 通道 |Δ|>1DN 像素占比 (分母 w*h) + RGB 有符号均值 DN。
+/// luma changed 会掩盖单通道系统偏 (B -2DN 仅 0.228DN luma),
+/// 五键恒写: any_changed/r_changed/g_changed/b_changed/
+/// rgb_signed_mean_dn; 关/失败为全 0。像素路径零改。
+#[derive(Clone, Copy, Default)]
+struct ChannelStats { any: f32, rgb_pct: [f32; 3], signed_mean_dn: [f32; 3] }
+fn channel_stats(rgb: &[f32], orig: &[f32], n: usize) -> ChannelStats {
+    if n == 0 { return ChannelStats::default(); }
+    let (mut any, mut per) = (0usize, [0usize; 3]);
+    let mut sum = [0f64; 3];
+    for i in 0..n {
+        let mut hit = false;
+        for c in 0..3 {
+            let d = rgb[i*3+c] - orig[i*3+c];
+            sum[c] += d as f64 * 255.0;
+            if d.abs() > 1.0/255.0 { per[c] += 1; hit = true; }
+        }
+        if hit { any += 1; }
+    }
+    let pct = |k: usize| 100.0 * k as f32 / n as f32;
+    ChannelStats { any: pct(any),
+        rgb_pct: [pct(per[0]), pct(per[1]), pct(per[2])],
+        signed_mean_dn: [ (sum[0]/n as f64) as f32, (sum[1]/n as f64) as f32, (sum[2]/n as f64) as f32 ] }
+}
+
+/// 双开串联入口 (A 序): nox starless 分离 -> 降噪只施 starless
+/// (provider 文件) -> 缩星只施星层 -> 重合成。任一阶段失败只
+/// 降级该阶段: 降噪材料缺失时缩星照常, 缩星无亮峰时降噪照常;
+/// 两阶段皆未生效像素不动。返回 (缩星 diag, 降噪 diag, 链路 diag)。
+#[allow(clippy::too_many_arguments)]
+pub fn ai_chain_argb(
+    store: &mut BandStore, p_argb: i32, w: i32, h: i32,
+    shrink_on: bool, denoise_on: bool,
+    starless_path: Option<&str>, denoised_path: Option<&str>,
+    sigma: f32, sigma_raw: f32, sigma_cap_hit: bool,
+    denoise_provider_reason: &str, agg: &str,
+) -> PRes<(StarShrinkDiag, AiDenoiseDiag, String)> {
+    let mut sd = StarShrinkDiag::default();
+    let mut dd = AiDenoiseDiag::default();
+    dd.agg = match agg {
+        "per_channel" => "per_channel".to_string(),
+        _ => "global_scalar".to_string(),
+    };
+    if sigma.is_finite() && sigma > 0.0 { dd.sigma = sigma; }
+    if sigma_raw.is_finite() && sigma_raw > 0.0 { dd.sigma_raw = sigma_raw; }
+    dd.sigma_cap_hit = sigma_cap_hit;
+    let n = (w as usize) * (h as usize);
+    // 降噪 provider 门: 无 denoised 文件 = mi li 材料/模型缺失,
+    // reason 用 provider 白名单口径 (默认 no_model), 不猜测替代。
+    let mut denoised: Option<Vec<f32>> = None;
+    if denoise_on && denoise_provider_reason == "scene_landscape" {
+        // 景观场景门控关: 即使 denoised 文件已下发也不施加,
+        // effective=0 明示, 像素不动 (镇安 lap 反升证据)。
+        dd.reason = "scene_landscape".to_string();
+    } else if denoise_on {
+        match denoised_path {
+            Some(path) if !path.is_empty() => {
+                if dd.sigma <= 0.0 {
+                    dd.reason = "sigma_missing".to_string();
+                } else {
+                    match read_argb_rgb(path, n) {
+                        Ok(v) => denoised = Some(v),
+                        Err("unreadable") => dd.reason = "denoised_unreadable".to_string(),
+                        Err(_) => dd.reason = "denoised_size_mismatch".to_string(),
+                    }
+                }
+            }
+            _ => {
+                dd.reason = if denoise_provider_reason.is_empty() {
+                    "no_model".to_string()
+                } else { denoise_provider_reason.to_string() };
+            }
+        }
+    }
+    // starless 分离底图: 双阶段共用; 缺失时两阶段皆降级明示
+    // (降噪已有更具体的 provider reason 时保留)。
+    let starless = match starless_path {
+        Some(path) if !path.is_empty() => match read_argb_rgb(path, n) {
+            Ok(v) => Some(v),
+            Err("unreadable") => { sd.reason = "starless_unreadable".to_string(); None }
+            Err(_) => { sd.reason = "starless_size_mismatch".to_string(); None }
+        },
+        _ => { sd.reason = "no_starless".to_string(); None }
+    };
+    // 分阶段 changed: denoise=denoised vs starless, shrink=
+    // 缩星相对未缩重合成, total=成品 vs 原图 (luma >1DN);
+    // changed 定义: |Δ(0.299R+0.587G+0.114B)|>1/255 (严格大于1DN),
+    // 分母=w*h 像素 (非3*w*h通道样本), alpha 不计; 验收口径待拍板, 三者恒并报。
+    let chain = |sd: &StarShrinkDiag, dd: &AiDenoiseDiag, total: f32, cs: &ChannelStats| format!(
+        "order=nox>denoise_starless>shrink_stars>recompose denoise_eff={} shrink_eff={} base={} agg={} denoise_changed={:.3}% shrink_changed={:.3}% total_changed={:.3}% changed_def=luma299_587_114_gt1dn_per_pixel any_changed={:.3}% r_changed={:.3}% g_changed={:.3}% b_changed={:.3}% rgb_signed_mean_dn={:.3}/{:.3}/{:.3} channel_def=any_rgb_gt1dn_per_pixel_total",
+        if dd.effective {1} else {0}, if sd.effective {1} else {0},
+        if dd.effective {"denoised_starless"} else {"starless"},
+        if dd.agg.is_empty() { "global_scalar" } else { &dd.agg },
+        dd.changed_pct, sd.changed_pct, total,
+        cs.any, cs.rgb_pct[0], cs.rgb_pct[1], cs.rgb_pct[2],
+        cs.signed_mean_dn[0], cs.signed_mean_dn[1], cs.signed_mean_dn[2]);
+    let starless = match starless {
+        Some(v) => v,
+        None => {
+            if denoise_on && dd.reason.is_empty() { dd.reason = "no_starless".to_string(); }
+            if !shrink_on { sd.reason.clear(); }
+            return Ok((sd.clone(), dd.clone(), chain(&sd, &dd, 0.0, &ChannelStats::default())));
+        }
+    };
+    if !shrink_on { sd.reason.clear(); }
+    // 读成品 rgb
+    let mut rgb = vec![0f32; n * 3];
+    let mut y0 = 0;
+    while y0 < h {
+        let rows = 256.min(h - y0);
+        let band = band_i(store, p_argb, w, y0, rows)?;
+        for (j, &px) in band.iter().enumerate() {
+            let i = (y0 as usize) * (w as usize) + j;
+            rgb[i*3..i*3+3].copy_from_slice(&argb_to_rgb(px));
+        }
+        y0 += rows;
+    }
+    let orig = rgb.clone();
+    if let Some(dn) = &denoised {
+        let mut changed = 0usize;
+        for i in 0..n {
+            let y = |v: &[f32]| 0.299*v[i*3] + 0.587*v[i*3+1] + 0.114*v[i*3+2];
+            if (y(dn) - y(&starless)).abs() > 1.0/255.0 { changed += 1; }
+        }
+        dd.changed_pct = 100.0 * changed as f32 / n.max(1) as f32;
+        dd.effective = true;
+    }
+    let base: &[f32] = if dd.effective { denoised.as_deref().unwrap() } else { &starless };
+    if shrink_on {
+        sd = star_shrink_apply_base(&mut rgb, &starless, base, w as usize, h as usize);
+        if !sd.effective && dd.effective {
+            // 缩星降级 (无亮峰) 不吞降噪: 底图换 denoised, 星层原样
+            for i in 0..n { for c in 0..3 {
+                let stars = (orig[i*3+c] - starless[i*3+c]).clamp(0.0, 1.0);
+                rgb[i*3+c] = (base[i*3+c] + stars).clamp(0.0, 1.0);
+            } }
+        }
+    } else if dd.effective {
+        for i in 0..n { for c in 0..3 {
+            let stars = (orig[i*3+c] - starless[i*3+c]).clamp(0.0, 1.0);
+            rgb[i*3+c] = (base[i*3+c] + stars).clamp(0.0, 1.0);
+        } }
+    }
+    let total_changed = if sd.effective || dd.effective {
+        let mut ch = 0usize;
+        for i in 0..n {
+            let y = |v: &[f32]| 0.299*v[i*3] + 0.587*v[i*3+1] + 0.114*v[i*3+2];
+            if (y(&rgb) - y(&orig)).abs() > 1.0/255.0 { ch += 1; }
+        }
+        100.0 * ch as f32 / n.max(1) as f32
+    } else { 0.0 };
+    if sd.effective || dd.effective {
+        let mut y0 = 0;
+        while y0 < h {
+            let rows = 256.min(h - y0);
+            let mut band = vec![0i32; (rows * w) as usize];
+            for j in 0..band.len() {
+                let i = (y0 as usize) * (w as usize) + j;
+                band[j] = rgb_to_argb([rgb[i*3], rgb[i*3+1], rgb[i*3+2]]);
+            }
+            store.write_band_i(p_argb, y0, &band, rows)?;
+            y0 += rows;
+        }
+    }
+    Ok((sd.clone(), dd.clone(), chain(&sd, &dd, total_changed, &channel_stats(&rgb, &orig, n))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denoise_diag_agg_defaults_global_scalar() {
+        let d = AiDenoiseDiag::default();
+        assert!(d.to_diag_string().contains("agg=global_scalar"), "{}", d.to_diag_string());
+        let d2 = AiDenoiseDiag { agg: "per_channel".into(), ..Default::default() };
+        assert!(d2.to_diag_string().contains("agg=per_channel"));
+    }
+
+    #[test]
+    fn channel_stats_exposes_single_channel_bias() {
+        // 4px: B 全 -2DN, R 一像素 +2DN; luma 口径会掩盖 B 偏
+        let orig = vec![0.2f32; 12];
+        let mut rgb = orig.clone();
+        for i in 0..4 { rgb[i*3+2] -= 2.0/255.0; }
+        rgb[0] += 2.0/255.0;
+        let cs = channel_stats(&rgb, &orig, 4);
+        assert!((cs.any - 100.0).abs() < 1e-4);
+        assert!((cs.rgb_pct[0] - 25.0).abs() < 1e-4);
+        assert_eq!(cs.rgb_pct[1], 0.0);
+        assert!((cs.rgb_pct[2] - 100.0).abs() < 1e-4);
+        assert!((cs.signed_mean_dn[2] + 2.0).abs() < 1e-3);
+        let z = channel_stats(&orig, &orig, 4);
+        assert_eq!((z.any, z.rgb_pct, z.signed_mean_dn), (0.0, [0.0;3], [0.0;3]));
+    }
+
+    #[test]
+    fn shrink_scale_floor_and_identity() {
+        assert_eq!(shrink_scale(0.0), 0.60);
+        assert_eq!(shrink_scale(0.2323), 0.60); // M42 p95: floor 决定
+        assert!((shrink_scale(0.5487) - 0.9976).abs() < 1e-3); // M45 近恒等
+        assert_eq!(shrink_scale(0.9), 1.0);
+    }
+
+    #[test]
+    fn gated_gamma_shrinks_wing_keeps_peak_and_far() {
+        // 64x64: 中心亮星 (峰 0.9, 翼裙), 远处弱星, starless 全 0.05
+        let (w, h) = (64usize, 64usize);
+        let mut rgb = vec![0.05f32; w * h * 3];
+        let sl = vec![0.05f32; w * h * 3];
+        let set = |rgb: &mut [f32], x: usize, y: usize, v: f32| {
+            for c in 0..3 {
+                rgb[(y * w + x) * 3 + c] = v;
+            }
+        };
+        set(&mut rgb, 32, 32, 0.95);
+        set(&mut rgb, 34, 32, 0.35); // d=2 翼, 门内 w=1
+        set(&mut rgb, 40, 32, 0.35); // d=8 门外
+        set(&mut rgb, 8, 8, 0.20); // 弱星远离亮峰
+        let orig = rgb.clone();
+        let d = star_shrink_apply(&mut rgb, &sl, w, h);
+        assert!(d.effective, "diag {:?}", d);
+        assert_eq!(d.n_bright, 1);
+        let at = |rgb: &[f32], x: usize, y: usize| rgb[(y * w + x) * 3];
+        assert!((at(&rgb, 32, 32) - 0.95).abs() < 1e-6, "峰保住 {}", at(&rgb, 32, 32));
+        assert!(at(&rgb, 34, 32) < at(&orig, 34, 32) - 0.05, "门内翼压低 {}", at(&rgb, 34, 32));
+        assert!((at(&rgb, 40, 32) - 0.35).abs() < 1e-6, "门外不动 {}", at(&rgb, 40, 32));
+        assert!((at(&rgb, 8, 8) - 0.20).abs() < 1e-6, "弱星不动 {}", at(&rgb, 8, 8));
+    }
+
+    #[test]
+    fn dual_base_recompose_keeps_shrink_and_denoised_base() {
+        let (w, h) = (64usize, 64usize);
+        let mut rgb = vec![0.05f32; w * h * 3];
+        let sl = vec![0.05f32; w * h * 3];
+        let base = vec![0.03f32; w * h * 3]; // 降噪后底图更暗
+        rgb[(32 * w + 32) * 3] = 0.95; rgb[(32 * w + 32) * 3 + 1] = 0.95; rgb[(32 * w + 32) * 3 + 2] = 0.95;
+        let d = star_shrink_apply_base(&mut rgb, &sl, &base, w, h);
+        assert!(d.effective);
+        assert!((rgb[0] - 0.03).abs() < 1e-6, "远处=denoised底图 {}", rgb[0]);
+        assert!((rgb[(32 * w + 32) * 3] - 0.93).abs() < 1e-6, "峰=底图+星层 {}", rgb[(32*w+32)*3]);
+    }
+
+    #[test]
+    fn denoise_diag_reports_sigma_gate() {
+        let d = AiDenoiseDiag { effective: true, sigma: 0.06,
+            sigma_raw: 0.16773, sigma_cap_hit: true, ..Default::default() };
+        let s = d.to_diag_string();
+        assert!(s.contains("sigma_raw=0.167730"), "{s}");
+        assert!(s.contains("sigma_used=0.060000"), "{s}");
+        assert!(s.contains("cap_hit=1"), "{s}");
+        assert!(s.contains("alpha=1.00"), "{s}");
+    }
+
+    #[test]
+    fn no_bright_peaks_is_explicit_noop() {
+        let (w, h) = (32usize, 32usize);
+        let mut rgb = vec![0.10f32; w * h * 3];
+        let sl = vec![0.08f32; w * h * 3];
+        let orig = rgb.clone();
+        let d = star_shrink_apply(&mut rgb, &sl, w, h);
+        assert!(!d.effective);
+        assert_eq!(d.reason, "no_bright_peaks");
+        assert_eq!(rgb, orig, "effective=0 像素逐字节不动");
+    }
+}

@@ -311,6 +311,30 @@ class NativeEngine {
             sb.append("reject_winsor=").append(if (o.rejectWinsor) 1 else 0).append('\n')
             // 背景提取恒写钉死 (默认关 0), 防 env/残留静默生效或不生效
             sb.append("bg_extract=").append(if (o.bgExtract) 1 else 0).append('\n')
+            // 缩星候选恒写钉死 (默认关 0); starless 文件未下发时
+            // 引擎 effective=0 reason=no_starless 明示
+            sb.append("star_shrink_nox=").append(if (o.starShrinkNox) 1 else 0).append('\n')
+            // AI降噪恒写钉死 (默认关 0); 开时 provider reason 明示
+            // (mi li 材料缺失 = no_model, 引擎 effective=0 不静默替代)
+            sb.append("ai_denoise=").append(if (o.aiDenoise) 1 else 0).append('\n')
+            if (o.aiDenoise) {
+                sb.append("ai_denoise_provider_reason=").append(o.aiDenoiseProviderReason).append('\n')
+                // 聚合域主臂 global_scalar (逐通道仅敏感性对照)
+                sb.append("ai_denoise_aggregation=global_scalar\n")
+                // 门控 diag: sigma_raw/used/cap_hit/alpha (provider
+                // 推理后下发; 未推理时 raw=0 明示缺失不猜测)
+                sb.append("ai_denoise_sigma_raw=").append(o.aiDenoiseSigmaRaw).append('\n')
+                sb.append("ai_denoise_sigma=").append(o.aiDenoiseSigma).append('\n')
+                sb.append("ai_denoise_sigma_cap_hit=").append(if (o.aiDenoiseSigmaCapHit) 1 else 0).append('\n')
+                sb.append("ai_denoise_alpha=1.0\n")
+            }
+            if (o.starShrinkNox) {
+                // 可选包 diag 透传: 包未就绪/运行时未落地时
+                // 引擎 reason=no_model_pack 等明示, 像素不动
+                sb.append("star_shrink_provider_reason=").append(o.starShrinkProviderReason).append('\n')
+                sb.append("star_shrink_pack_version=").append(o.starShrinkPackVersion).append('\n')
+                sb.append("star_shrink_model_sha256=").append(o.starShrinkModelSha256).append('\n')
+            }
             // calib_cfa 恒写 0/1 (默认开有帧触发; 0=legacy/无帧跳过)
             sb.append("calib_cfa=").append(if (o.calibCfa) 1 else 0).append('\n')
             // 界面意图恒写: calib_cfa 已被无帧门控, 对账 requested 用意图键
@@ -786,6 +810,20 @@ class NativeEngine {
         /** Winsorized 离群拒绝 (高级选项, 默认关=legacy 保锚)。 */
         @JvmField var rejectWinsor: Boolean = false
         @JvmField var bgExtract: Boolean = false
+        /** 缩星候选 R5+中心窗+f0.60 (默认关; noX starless 提供方未落地前 effective=0 明示)。 */
+        @JvmField var starShrinkNox: Boolean = false
+        /** 可选包 provider diag (NoxPack 状态; 开关关时不写不查包)。 */
+        @JvmField var starShrinkProviderReason: String = ""
+        @JvmField var starShrinkPackVersion: String = ""
+        @JvmField var starShrinkModelSha256: String = ""
+        /** AI降噪候选 (默认关, 与缩星独立; 双开A序降噪只施starless)。 */
+        @JvmField var aiDenoise: Boolean = false
+        /** 降噪 provider diag (mi li 材料缺失时 no_model 明示)。 */
+        @JvmField var aiDenoiseProviderReason: String = ""
+        /** 门控 sigma diag (钳 0.06; provider 推理后填, 默认 0=未推理)。 */
+        @JvmField var aiDenoiseSigmaRaw: Float = 0f
+        @JvmField var aiDenoiseSigma: Float = 0f
+        @JvmField var aiDenoiseSigmaCapHit: Boolean = false
         /** CFA 拜耳域校准 (界面默认开, MainActivity 有帧才置 true)。 */
         @JvmField var calibCfa: Boolean = false
         /** 界面 CFA 意图 (无帧门控前); 对账 requested 用, spec 恒写。 */

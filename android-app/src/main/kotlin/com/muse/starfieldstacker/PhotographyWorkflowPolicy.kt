@@ -34,6 +34,10 @@ internal data class EffectivePhotographyOptions(
     val drizzlePixfrac: Float,
     /** 背景提取 (默认关); 星点对齐模式生效。 */
     val bgExtract: Boolean,
+    /** 缩星候选 (默认关); 星点对齐模式生效。 */
+    val starShrinkNox: Boolean,
+    /** AI降噪候选 (默认关, 与缩星独立); 星点对齐模式生效。 */
+    val aiDenoise: Boolean,
     val horizon: Float
 )
 
@@ -90,6 +94,8 @@ internal object PhotographyWorkflowPolicy {
                 (choices["drizzle_pixfrac"] ?: 1).coerceIn(0, 4)
             ],
             bgExtract = aligned && (options["bg_extract"] ?: false),
+            starShrinkNox = aligned && (options["star_shrink_nox"] ?: false),
+            aiDenoise = aligned && (options["ai_denoise"] ?: false),
             horizon = if (mode.usesHorizonMask) state.horizon.coerceIn(0f, 1f) else 0.5f
         )
     }

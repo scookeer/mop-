@@ -227,6 +227,35 @@ pub struct LinOptions {
     /// drizzle drop 边长 (源 px, spec drizzle_pixfrac, 默认 0.8;
     /// 钳 0.3..1.0)。越小越锐、权重图涨落越大。
     pub drizzle_pixfrac: f32,
+    /// 缩星候选档 R5+中心窗+f0.60 (spec star_shrink_nox=1, 默认关):
+    /// noX starless 显示域图外部提供, 引擎做门控自适应 gamma
+    /// + 重合成。关时逐字节不变; 开但 starless 缺失时
+    /// effective=0 + reason 明示。翼收益不保留 (见 posts::starshrink)。
+    pub star_shrink_nox: bool,
+    /// starless argb 原始文件路径 (LE i32, 与成品同尺寸)。
+    pub star_shrink_starless_file: Option<String>,
+    /// 可选包/推理提供方 diag 透传 (App 侧 NoxPack 状态):
+    /// provider_reason 白名单 no_model_pack/model_pack_unreadable/
+    /// model_pack_incompatible/inference_failed; 无 starless 且
+    /// 本字段非空时 reason 用它替代 no_starless 明示。
+    pub star_shrink_provider_reason: String,
+    pub star_shrink_pack_version: String,
+    pub star_shrink_model_sha256: String,
+    pub star_shrink_tiles: i64,
+    pub star_shrink_infer_wall_ms: i64,
+    /// AI 降噪候选 (spec ai_denoise=1, 默认关, 与缩星独立):
+    /// mi li 4 通道模型材料缺失, provider 未落地; 开但无
+    /// denoised starless 文件/sigma 原值时 effective=0 明示,
+    /// 禁静默替代。双开 A 序见 posts::starshrink::ai_chain_argb。
+    pub ai_denoise: bool,
+    pub ai_denoise_denoised_file: Option<String>,
+    /// sigma 原值 (provider 下发; <=0 = 缺失, 不猜测)。
+    pub ai_denoise_sigma: f32,
+    pub ai_denoise_sigma_raw: f32,
+    pub ai_denoise_sigma_cap_hit: bool,
+    pub ai_denoise_provider_reason: String,
+    /// 聚合域声明: global_scalar 主臂 / per_channel 仅敏感性。
+    pub ai_denoise_aggregation: String,
 }
 
 impl Default for LinOptions {
@@ -311,6 +340,20 @@ impl Default for LinOptions {
             frame_offsets: Vec::new(),
             drizzle_scale: 0.0,
             drizzle_pixfrac: 0.8,
+            star_shrink_nox: false,
+            star_shrink_starless_file: None,
+            star_shrink_provider_reason: String::new(),
+            star_shrink_pack_version: String::new(),
+            star_shrink_model_sha256: String::new(),
+            star_shrink_tiles: 0,
+            star_shrink_infer_wall_ms: 0,
+            ai_denoise: false,
+            ai_denoise_denoised_file: None,
+            ai_denoise_sigma: 0.0,
+            ai_denoise_sigma_raw: 0.0,
+            ai_denoise_sigma_cap_hit: false,
+            ai_denoise_provider_reason: String::new(),
+            ai_denoise_aggregation: String::new(),
         }
     }
 }
@@ -775,6 +818,17 @@ pub struct LinResult {
     pub bg_extract_requested: bool,
     pub bg_extract_effective: bool,
     pub bg_extract_diag: String,
+    /// 缩星候选 diag (恒写): requested/effective/reason + 档位参数。
+    pub star_shrink_requested: bool,
+    pub star_shrink_effective: bool,
+    pub star_shrink_reason: String,
+    pub star_shrink_diag: String,
+    /// AI 降噪 + 双开链路 diag (恒写)。
+    pub ai_denoise_requested: bool,
+    pub ai_denoise_effective: bool,
+    pub ai_denoise_reason: String,
+    pub ai_denoise_diag: String,
+    pub ai_chain_diag: String,
 }
 
 impl Default for LinResult {
@@ -889,6 +943,15 @@ impl Default for LinResult {
             bg_extract_requested: false,
             bg_extract_effective: false,
             bg_extract_diag: String::new(),
+            star_shrink_requested: false,
+            star_shrink_effective: false,
+            star_shrink_reason: String::new(),
+            star_shrink_diag: String::new(),
+            ai_denoise_requested: false,
+            ai_denoise_effective: false,
+            ai_denoise_reason: String::new(),
+            ai_denoise_diag: String::new(),
+            ai_chain_diag: String::new(),
         }
     }
 }
@@ -1383,6 +1446,22 @@ fn summary_phase(
             ));
         }
     }
+    if opt.star_shrink_nox {
+        sum.push_str(&format!(
+            "缩星(noX候选R5+中心窗+f0.60): requested=1 effective={} ({}{}); 翼部收益未保留 (R5 门控外翼裙不处理), 验收线未定\n",
+            if r.star_shrink_effective { 1 } else { 0 },
+            if r.star_shrink_reason.is_empty() { String::new() } else { format!("reason={} ", r.star_shrink_reason) },
+            r.star_shrink_diag
+        ));
+    }
+    if opt.ai_denoise {
+        sum.push_str(&format!(
+            "AI降噪(mi li候选): requested=1 effective={} ({}{}); 材料缺失时明示不静默替代, 双开A序降噪只施starless\n",
+            if r.ai_denoise_effective { 1 } else { 0 },
+            if r.ai_denoise_reason.is_empty() { String::new() } else { format!("reason={} ", r.ai_denoise_reason) },
+            r.ai_denoise_diag
+        ));
+    }
     sum.push_str(&mw_summary(opt));
     sum.push_str(&enhance_summary(opt.enhance_mode));
     sum.push_str("色彩处理: 高光保色调性 + 色度降噪 (仅调性成品)\n");
@@ -1793,6 +1872,58 @@ fn tone_phase(
         if let Some(d) = disp16 {
             posts::apply_chroma16(store, p_argb, d, w, h)?;
             r.disp16_planes = d;
+        }
+    }
+    // AI 双开串联 (默认双关): tone 后 argb 显示域 A 序施加
+    // (nox 分离 -> 降噪只施 starless -> 缩星只施星层 -> 重合成);
+    // disp16 导出时口径分叉, 两阶段明示冲突不施加。任一阶段
+    // 失败只降级该阶段 (mi li 材料缺失时缩星照常)。
+    r.ai_chain_diag = format!("order=nox>denoise_starless>shrink_stars>recompose denoise_eff=0 shrink_eff=0 base=starless agg={} denoise_changed=0.000% shrink_changed=0.000% total_changed=0.000% changed_def=luma299_587_114_gt1dn_per_pixel any_changed=0.000% r_changed=0.000% g_changed=0.000% b_changed=0.000% rgb_signed_mean_dn=0.000/0.000/0.000 channel_def=any_rgb_gt1dn_per_pixel_total",
+        if opt.ai_denoise_aggregation == "per_channel" { "per_channel" } else { "global_scalar" });
+    if opt.star_shrink_nox || opt.ai_denoise {
+        r.star_shrink_requested = opt.star_shrink_nox;
+        r.ai_denoise_requested = opt.ai_denoise;
+        if disp16.is_some() {
+            if opt.star_shrink_nox { r.star_shrink_reason = "conflict_disp16".to_string(); }
+            if opt.ai_denoise { r.ai_denoise_reason = "conflict_disp16".to_string(); }
+            r.ai_chain_diag = format!("order=nox>denoise_starless>shrink_stars>recompose denoise_eff=0 shrink_eff=0 base=starless agg={} denoise_changed=0.000% shrink_changed=0.000% total_changed=0.000% changed_def=luma299_587_114_gt1dn_per_pixel any_changed=0.000% r_changed=0.000% g_changed=0.000% b_changed=0.000% rgb_signed_mean_dn=0.000/0.000/0.000 channel_def=any_rgb_gt1dn_per_pixel_total",
+                if opt.ai_denoise_aggregation == "per_channel" { "per_channel" } else { "global_scalar" });
+        } else {
+            let (d, dd, chain) = posts::ai_chain_argb(
+                store, p_argb, w, h,
+                opt.star_shrink_nox, opt.ai_denoise,
+                opt.star_shrink_starless_file.as_deref(),
+                opt.ai_denoise_denoised_file.as_deref(),
+                opt.ai_denoise_sigma,
+                opt.ai_denoise_sigma_raw,
+                opt.ai_denoise_sigma_cap_hit,
+                &opt.ai_denoise_provider_reason,
+                &opt.ai_denoise_aggregation)?;
+            r.ai_chain_diag = chain;
+            if opt.ai_denoise {
+                r.ai_denoise_effective = dd.effective;
+                r.ai_denoise_reason = dd.reason.clone();
+                r.ai_denoise_diag = dd.to_diag_string();
+            }
+            if opt.star_shrink_nox {
+                r.star_shrink_effective = d.effective;
+                r.star_shrink_reason = d.reason.clone();
+                r.star_shrink_diag = d.to_diag_string();
+                let sha8: String = opt.star_shrink_model_sha256.chars().take(8).collect();
+                r.star_shrink_diag = format!(
+                    "{} provider={} pack_version={} model_sha256={} input_domain=display_rgb_0_1 tiles={} infer_wall_ms={}",
+                    r.star_shrink_diag,
+                    if r.star_shrink_effective { "nox_fp16" } else { "none" },
+                    if opt.star_shrink_pack_version.is_empty() { "na" } else { &opt.star_shrink_pack_version },
+                    if sha8.is_empty() { "na".to_string() } else { sha8 },
+                    opt.star_shrink_tiles, opt.star_shrink_infer_wall_ms);
+                if !r.star_shrink_effective
+                    && r.star_shrink_reason == "no_starless"
+                    && !opt.star_shrink_provider_reason.is_empty()
+                {
+                    r.star_shrink_reason = opt.star_shrink_provider_reason.clone();
+                }
+            }
         }
     }
     *t_tone += t_to.elapsed().as_secs_f64();

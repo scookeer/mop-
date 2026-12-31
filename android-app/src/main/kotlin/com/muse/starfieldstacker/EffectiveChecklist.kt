@@ -183,6 +183,28 @@ object EffectiveChecklist {
                 result["bg_extract_diag"] ?: ""
             )
         }
+        // 缩星候选 (默认关, requested/effective/reason 引擎同口径)
+        run {
+            val requested = result["star_shrink_requested"] ?: req("star_shrink_nox", "0")
+            val eff = result["star_shrink_effective"]
+            if (eff == null) out += missing("star_shrink_nox", "缩星(noX候选)", requested, "star_shrink_effective")
+            else out += Entry(
+                "star_shrink_nox", "缩星(noX候选)", requested, eff,
+                if (requested == "1" && eff != "1") (result["star_shrink_reason"] ?: "").ifEmpty { "no_starless" } else "",
+                result["star_shrink_diag"] ?: ""
+            )
+        }
+        // AI降噪候选 (默认关; mi li材料缺失 reason=no_model 明示)
+        run {
+            val requested = result["ai_denoise_requested"] ?: req("ai_denoise", "0")
+            val eff = result["ai_denoise_effective"]
+            if (eff == null) out += missing("ai_denoise", "AI降噪(mi li候选)", requested, "ai_denoise_effective")
+            else out += Entry(
+                "ai_denoise", "AI降噪(mi li候选)", requested, eff,
+                if (requested == "1" && eff != "1") (result["ai_denoise_reason"] ?: "").ifEmpty { "no_model" } else "",
+                (result["ai_denoise_diag"] ?: "") + " " + (result["ai_chain_diag"] ?: "")
+            )
+        }
         // TIFF 口径 (非 TIFF 输入引擎恒写 not_applicable)
         run {
             val requested = result["tiff_domain_requested"] ?: req("tiff_domain", "auto")

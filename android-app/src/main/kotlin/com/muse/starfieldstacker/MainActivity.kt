@@ -2953,6 +2953,33 @@ class MainActivity : ComponentActivity() {
         opt.toneDeepsky = effective.toneDeepsky
         opt.rejectWinsor = effective.rejectWinsor
         opt.bgExtract = effective.bgExtract
+        opt.starShrinkNox = effective.starShrinkNox
+        opt.aiDenoise = effective.aiDenoise
+        if (effective.aiDenoise || effective.starShrinkNox) {
+            // AI链 provider (副本): denoise fp16 内置 assets
+            // (2.19MB, sigma MAD 口径 AiChainProvider), nox
+            // fp16 可选包 109MB (NoxPack manifest/sha/原子)。
+            // 运行时未落地/魅族未验: 阶段独立降级明示
+            // (denoise inference_failed / shrink 无包
+            // no_model_pack), 像素不动, 不假装生效; 双关时
+            // 不查包不读模型, 逐字节不变。
+            val pack = if (effective.starShrinkNox)
+                NoxPack.status(filesDir) else null
+            val plan = AiChainProvider.stagePlan(
+                effective.aiDenoise, effective.starShrinkNox,
+                pack, runtimeAvailable = false,
+                landscape = parameterState.mode ==
+                    PhotographyMode.LANDSCAPE.workflowId)
+            if (effective.aiDenoise)
+                opt.aiDenoiseProviderReason = plan.denoiseReason
+            if (effective.starShrinkNox) {
+                opt.starShrinkProviderReason = plan.shrinkReason
+                opt.starShrinkPackVersion =
+                    pack?.manifest?.packVersion?.toString() ?: ""
+                opt.starShrinkModelSha256 =
+                    pack?.manifest?.modelSha256 ?: ""
+            }
+        }
         // v71: CFA 默认开但只在选了校准帧时触发; 无帧自动跳过
         // (spec 仍恒写 calib_cfa=0, 不报错、不静默假装校准)。
         opt.calibCfaRequested = effective.calibCfa

@@ -1,7 +1,21 @@
 package com.muse.starfieldstacker
 
-internal val ABOUT_TEXT: String =
-        "星野堆栈 v72.3.6\n\n" +
+/**
+ * 关于页正文首行随 versionName（单一来源，禁止手写版本号）：
+ * versionName 形如 "<crate>-starstack-v<app>"（build.gradle.kts 拼入），
+ * 取 app 段作首行；格式不符时原样展示 versionName，不静默写死旧版。
+ */
+internal fun aboutTitle(versionName: String): String {
+    val app = versionName.substringAfter("-starstack-v", "").trim()
+    return if (app.isNotEmpty()) "星野堆栈 v$app\n\n" else "星野堆栈 $versionName\n\n"
+}
+
+internal fun aboutText(versionName: String): String = aboutTitle(versionName) + ABOUT_BODY
+
+internal val ABOUT_TEXT: String
+    get() = aboutText(BuildConfig.VERSION_NAME)
+
+private val ABOUT_BODY: String =
         "源码与发布页: https://github.com/scookeer/mop-\n\n" +
         "手机端星空 RAW 堆栈：同机位星野照片按星点自动对齐后多帧平均降噪，" +
         "地面保持底图不糊，天空与地面在地平线处羽化融合。v70 界面改为任务向导式：" +

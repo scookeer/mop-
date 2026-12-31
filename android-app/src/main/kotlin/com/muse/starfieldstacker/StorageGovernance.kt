@@ -6,7 +6,7 @@ import java.io.File
  * 占用空间治理: 中间产物自动清理 + 占用统计。
  *
  * 原则: 用户成片 (MediaStore Pictures/Download/Movies) 永不自动删;
- * 模型/星表固定解包 (spcc/skyseg_ncnn) 只统计不清理;
+ * 模型/星表固定解包 (spcc/skyseg_ncnn) 与缩星可选包 (nox_pack) 只统计不清理 (nox_pack 可用户手动删除);
  * 中间产物 (工作目录/分享打包/diag/检查点/历史缩略图/mask)
  * 有上限与过期, 冷启动无任务在跑时清理崩溃/取消残留,
  * 连跑多趟占用有界不无限增长。
@@ -49,6 +49,7 @@ object StorageGovernance {
         dirStats(File(filesDir, "history_thumbs")),
         dirStats(File(filesDir, "spcc")),
         dirStats(File(filesDir, "skyseg_ncnn")),
+        dirStats(File(filesDir, "nox_pack")),
         dirStats(File(filesDir, "selfcheck"))
     )
 
@@ -243,7 +244,7 @@ object StorageGovernance {
             freed += pruneShareArtifacts(cacheDir, null)
             // 总量上限触发: 中间产物超限时连最近 checkpoint/result 一并清
             val intermediate = usage(cacheDir, filesDir)
-                .filter { it.name !in setOf("spcc", "skyseg_ncnn") }
+                .filter { it.name !in setOf("spcc", "skyseg_ncnn", "nox_pack") }
                 .sumOf { it.bytes }
             if (intermediate > INTERMEDIATE_CAP_BYTES) {
                 checkpointDirs(filesDir)

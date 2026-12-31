@@ -1350,6 +1350,16 @@ Text("校准帧在第①步选图页的折叠槽里选（暗/偏/平各显张数
             ToggleRow("背景梯度提取", "bg_extract", state, onBooleanOption,
                 description = "关（默认）：成片与既往版本一致。开：多项式+RBF 提取并扣除背景梯度（光污染/月光渐变），星云与星点保留；摘要明示 requested/effective。",
                 enabled = !locked)
+            ToggleRow("缩星（noX候选）", "star_shrink_nox", state, onBooleanOption,
+                description = "关（默认）：成片与既往版本一致。开：noX 分离星层后门控自适应 gamma 压亮星半高（候选档 R5+中心窗+f0.60，验收线未定）；翼部收益未保留，星晕外圈基本不变。需可选包 noX fp16 模型（约 109MB，不随基础包分发，显式导入后校验落盘）；未装包/运行时未就绪时摘要明示 effective=0 与原因，不静默生效。",
+                warning = if (state.options["star_shrink_nox"] == true)
+                    "候选项已开：翼收益未保留；摘要会明示 requested/effective。" else null,
+                enabled = !locked)
+            ToggleRow("AI降噪（mi li候选）", "ai_denoise", state, onBooleanOption,
+                description = "关（默认）：成片与既往版本一致，与缩星开关独立。开：双开串联 A 序（noX 分离后降噪只施 starless、缩星只施星层）；降噪模型 fp16 已内置（2.19MB，4 通道/sigma MAD 口径）；推理运行时尚未落地/真机未验，当前开后摘要明示 effective=0 reason=inference_failed、像素不动，不静默替代；与缩星双开时两阶段独立降级。",
+                warning = if (state.options["ai_denoise"] == true)
+                    "候选项已开：运行时未就绪，降噪将明示未生效（inference_failed）。" else null,
+                enabled = !locked)
             ToggleRow("Winsorized 离群拒绝（实验）", "reject_winsor", state, onBooleanOption,
                 description = "关（默认）：旧单遍 σ 截断，成片与既往版本一致。开：迭代 Winsorized 中心/分通道 σ 再拒绝，强离群（卫星/飞机轨迹）拒绝更干净、误拒大降，但全量验证弱星峰计数下降（M45 prom40 188→165）、耗时增加（Pass B 多读 2 趟帧），收益未定版。",
                 warning = if (state.options["reject_winsor"] == true)

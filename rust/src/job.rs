@@ -641,6 +641,38 @@ fn set_effective_triples(spec: &Spec, result: &mut JobResult) {
                 "engine_default_always_on"
             } else { "" });
     }
+    // 缩星候选三件套 (失败路径兜底; 成功路径 job 层已恒写)
+    {
+        let req = get(result, "star_shrink_requested")
+            .unwrap_or_else(|| b(spec.get_bool("star_shrink_nox", false)).into());
+        let eff = get(result, "star_shrink_effective").unwrap_or_else(|| "0".into());
+        set_if_absent(result, "star_shrink_requested", &req);
+        set_if_absent(result, "star_shrink_effective", &eff);
+        if get(result, "star_shrink_reason").is_none() {
+            result.set("star_shrink_reason",
+                if req == "1" && eff != "1" { "no_starless" } else { "" });
+        }
+        set_if_absent(result, "star_shrink_diag", "na");
+    }
+    // AI 降噪/链路 diag 兜底 (mi li 材料缺失默认 no_model)
+    {
+        let req = get(result, "ai_denoise_requested")
+            .unwrap_or_else(|| b(spec.get_bool("ai_denoise", false)).into());
+        let eff = get(result, "ai_denoise_effective").unwrap_or_else(|| "0".into());
+        set_if_absent(result, "ai_denoise_requested", &req);
+        set_if_absent(result, "ai_denoise_effective", &eff);
+        if get(result, "ai_denoise_reason").is_none() {
+            result.set("ai_denoise_reason",
+                if req == "1" && eff != "1" { "no_model" } else { "" });
+        }
+        set_if_absent(result, "ai_denoise_diag", "na");
+        set_if_absent(result, "ai_chain_diag",
+            if spec.get("ai_denoise_aggregation") == Some("per_channel") {
+                "order=nox>denoise_starless>shrink_stars>recompose denoise_eff=0 shrink_eff=0 base=starless agg=per_channel denoise_changed=0.000% shrink_changed=0.000% total_changed=0.000% changed_def=luma299_587_114_gt1dn_per_pixel any_changed=0.000% r_changed=0.000% g_changed=0.000% b_changed=0.000% rgb_signed_mean_dn=0.000/0.000/0.000 channel_def=any_rgb_gt1dn_per_pixel_total"
+            } else {
+                "order=nox>denoise_starless>shrink_stars>recompose denoise_eff=0 shrink_eff=0 base=starless agg=global_scalar denoise_changed=0.000% shrink_changed=0.000% total_changed=0.000% changed_def=luma299_587_114_gt1dn_per_pixel any_changed=0.000% r_changed=0.000% g_changed=0.000% b_changed=0.000% rgb_signed_mean_dn=0.000/0.000/0.000 channel_def=any_rgb_gt1dn_per_pixel_total"
+            });
+    }
     // 视频数据计数恒写 (无轨迹/无生长数据写 0, 不靠缺键猜)
     set_if_absent(result, "meteor_video_trails", "0");
     set_if_absent(result, "meteor_video_craft_excluded", "0");
@@ -1701,6 +1733,42 @@ fn lin_options(spec: &Spec) -> LinOptions {
         None => std::env::var("SF_BG_EXTRACT").map(|v| v == "1").unwrap_or(false),
     };
     opt.denoise_level = spec.get_i32("denoise_level", 0).clamp(0, 2); // v68.24 默认轻档
+    // 缩星候选默认关; starless 文件由 noX 提供方下发, 缺失时
+    // effective=0 reason=no_starless 明示, 不静默劣化。
+    opt.star_shrink_nox = spec.get_bool("star_shrink_nox", false);
+    opt.star_shrink_starless_file = spec.get("star_shrink_starless_file").map(|s| s.to_string());
+    // 可选包 provider diag 透传 (reason 白名单, 非法值丢弃
+    // 回落 no_starless, 不让外部字符串污染 diag 口径)
+    opt.star_shrink_provider_reason = match spec.get("star_shrink_provider_reason") {
+        Some(r @ ("no_model_pack" | "model_pack_unreadable"
+            | "model_pack_incompatible" | "inference_failed")) => r.to_string(),
+        _ => String::new(),
+    };
+    opt.star_shrink_pack_version =
+        spec.get("star_shrink_pack_version").unwrap_or("").to_string();
+    opt.star_shrink_model_sha256 =
+        spec.get("star_shrink_model_sha256").unwrap_or("").to_string();
+    opt.star_shrink_tiles = spec.get_i32("star_shrink_tiles", 0).max(0) as i64;
+    opt.star_shrink_infer_wall_ms =
+        spec.get_i32("star_shrink_infer_wall_ms", 0).max(0) as i64;
+    // AI 降噪候选默认关; mi li 材料缺失时 provider reason
+    // no_model 明示, sigma 原值缺失不静默替代。
+    opt.ai_denoise = spec.get_bool("ai_denoise", false);
+    opt.ai_denoise_denoised_file =
+        spec.get("ai_denoise_denoised_file").map(|s| s.to_string());
+    opt.ai_denoise_sigma = spec.get_f32("ai_denoise_sigma", 0.0);
+    opt.ai_denoise_sigma_raw = spec.get_f32("ai_denoise_sigma_raw", 0.0);
+    opt.ai_denoise_sigma_cap_hit =
+        spec.get_bool("ai_denoise_sigma_cap_hit", false);
+    opt.ai_denoise_provider_reason = match spec.get("ai_denoise_provider_reason") {
+        Some(r @ ("no_model" | "sigma_missing" | "sigma_domain_mismatch" | "scene_landscape"
+            | "inference_failed")) => r.to_string(),
+        _ => String::new(),
+    };
+    opt.ai_denoise_aggregation = match spec.get("ai_denoise_aggregation") {
+        Some(a @ ("global_scalar" | "per_channel")) => a.to_string(),
+        _ => String::new(),
+    };
     opt.meteor_star_veto = spec.get_bool("meteor_star_veto", true);
     opt.meteor_sky_strict = spec.get_bool("meteor_sky_strict", true);
     opt.meteor_enhance = std::env::var("SF_METEOR_ENHANCE").ok()
@@ -3945,6 +4013,18 @@ fn finish_linear(
     result.set_i64("bg_extract_requested", if r.bg_extract_requested { 1 } else { 0 });
     result.set_i64("bg_extract_effective", if r.bg_extract_effective { 1 } else { 0 });
     result.set("bg_extract_diag", if r.bg_extract_diag.is_empty() { "na" } else { &r.bg_extract_diag });
+    // 缩星候选 diag 恒写 (未请求 requested=0, 不靠缺键猜)
+    result.set_i64("star_shrink_requested", if r.star_shrink_requested { 1 } else { 0 });
+    result.set_i64("star_shrink_effective", if r.star_shrink_effective { 1 } else { 0 });
+    result.set("star_shrink_reason", &r.star_shrink_reason);
+    result.set("star_shrink_diag", if r.star_shrink_diag.is_empty() { "na" } else { &r.star_shrink_diag });
+    result.set_i64("ai_denoise_requested", if r.ai_denoise_requested { 1 } else { 0 });
+    result.set_i64("ai_denoise_effective", if r.ai_denoise_effective { 1 } else { 0 });
+    result.set("ai_denoise_reason", &r.ai_denoise_reason);
+    result.set("ai_denoise_diag", if r.ai_denoise_diag.is_empty() { "na" } else { &r.ai_denoise_diag });
+    result.set("ai_chain_diag", if r.ai_chain_diag.is_empty() {
+        "order=nox>denoise_starless>shrink_stars>recompose denoise_eff=0 shrink_eff=0 base=starless agg=global_scalar denoise_changed=0.000% shrink_changed=0.000% total_changed=0.000% changed_def=luma299_587_114_gt1dn_per_pixel any_changed=0.000% r_changed=0.000% g_changed=0.000% b_changed=0.000% rgb_signed_mean_dn=0.000/0.000/0.000 channel_def=any_rgb_gt1dn_per_pixel_total"
+    } else { &r.ai_chain_diag });
     result.set_i64("hdr_requested", if r.hdr_requested { 1 } else { 0 });
     result.set_i64("hdr_effective", if r.hdr_effective { 1 } else { 0 });
     result.set("hdr_groups_b64", &b64_encode(r.hdr_groups.as_bytes()));

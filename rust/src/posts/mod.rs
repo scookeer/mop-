@@ -23,6 +23,7 @@ mod meteor;
 mod milkyway;
 mod purity;
 mod recon;
+mod starshrink;
 mod tone;
 
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub use meteor::*;
 pub use milkyway::*;
 pub use purity::*;
 pub use recon::*;
+pub use starshrink::*;
 pub use tone::*;
 
 // 跨子模块共用的 crate 内项 (原 posts.rs 私有项)。
