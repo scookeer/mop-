@@ -18,6 +18,8 @@ internal data class EffectivePhotographyOptions(
     val trailGapFill: Int,
     /** 流星加强档位 (0关默认/1仅弱档/2全档); 仅流星融合模式且流星保留开时生效。 */
     val meteorEnhance: Int,
+    /** 加强意图档 (Policy 清零前偏好, diag 对账用)。 */
+    val meteorEnhanceRequested: Int,
     val clipChromaGuard: Boolean,
     val darkSubtract: Boolean,
     val toneDeepsky: Boolean,
@@ -30,6 +32,8 @@ internal data class EffectivePhotographyOptions(
     val biasSubtract: Boolean,
     /** 深空 drizzle 倍数 (0=关, 1.5/2.0); 仅深空模式生效。 */
     val drizzleScale: Float,
+    /** drizzle 意图倍数 (清零前偏好)。 */
+    val drizzleRequestedScale: Float,
     /** drizzle drop 边长 pixfrac (0.6..1.0)。 */
     val drizzlePixfrac: Float,
     /** 背景提取 (默认关); 星点对齐模式生效。 */
@@ -70,6 +74,7 @@ internal object PhotographyWorkflowPolicy {
             meteorEnhance = if (mode.supportsMeteorFusion &&
                 (mode.requiresMeteorFusion || (options["meteor"] ?: false)))
                 (choices["meteor_enhance"] ?: 0).coerceIn(0, 2) else 0,
+            meteorEnhanceRequested = (choices["meteor_enhance"] ?: 0).coerceIn(0, 2),
             clipChromaGuard = aligned && (options["clip_chroma_guard"] ?: true),
             // v68.30 深空档只在纯天空 (深空) 模式生效: 深空调性该模式默认开
             // (偏好缺省视为开, 用户关掉后保留), 主暗场相减默认关;
@@ -90,6 +95,9 @@ internal object PhotographyWorkflowPolicy {
                     else -> 0f
                 }
             } else 0f,
+            drizzleRequestedScale = when ((choices["drizzle"] ?: 0).coerceIn(0, 2)) {
+                1 -> 1.5f; 2 -> 2.0f; else -> 0f
+            },
             drizzlePixfrac = listOf(0.6f, 0.7f, 0.8f, 0.9f, 1.0f)[
                 (choices["drizzle_pixfrac"] ?: 1).coerceIn(0, 4)
             ],

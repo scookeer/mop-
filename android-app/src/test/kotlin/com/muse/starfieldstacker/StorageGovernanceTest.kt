@@ -1,6 +1,7 @@
 package com.muse.starfieldstacker
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -193,14 +194,144 @@ class StorageGovernanceTest {
         // 非工作文件 (用户相关/未知) 不清
         write(File(cache, "starfield-v3/keep-note.txt"), 1_000, now)
         val freed = StorageGovernance.enforceSessionBound(cache, files)
-        assertTrue("触顶释放量 freed=$freed", freed >= 600 * mb)
+        assertTrue("触顶释放量 freed=$freed", freed >= 550 * mb) // 当前 result 组 50MB 保护保留 (批6)
         val v3 = File(cache, "starfield-v3").listFiles()?.map { it.name } ?: emptyList()
-        assertEquals("v3 只剩非工作文件", listOf("keep-note.txt"), v3)
+        assertEquals("v3 只剩当前 result 组与非工作文件",
+            listOf("keep-note.txt", "result1.argb"), v3.sorted())
         val intermediate = StorageGovernance.usage(cache, files)
             .filter { it.name !in setOf("spcc", "skyseg_ncnn") }
             .sumOf { it.bytes }
         assertTrue("触顶后收敛 intermediate=$intermediate",
             intermediate <= StorageGovernance.INTERMEDIATE_CAP_BYTES)
+        root.deleteRecursively()
+    }
+
+    // ---- 批5存储反例回归 (freed0/nox误删/覆盖窄/usage漏) ----
+
+    @Test fun aiAndPreviewFilesCapConverge() {
+        // 旧版 ai_*/preview/mask 单名文件不入 purge 模式: 触顶 freed=0
+        val mb = 1024L * 1024
+        val root = Files.createTempDirectory("storage-ai-cap").toFile()
+        val cache = File(root, "cache"); val files = File(root, "files")
+        sparse(File(cache, "starfield-v3/ai_starless.argb"), 300 * mb, 1L)
+        sparse(File(cache, "starfield-v3/ai_denoised.argb"), 300 * mb, 1L)
+        val freed = StorageGovernance.enforceSessionBound(cache, files)
+        assertTrue("ai 触顶须释放 freed=$freed", freed >= 600 * mb)
+        assertFalse(File(cache, "starfield-v3/ai_starless.argb").exists())
+        assertFalse(File(cache, "starfield-v3/ai_denoised.argb").exists())
+        root.deleteRecursively()
+        // preview/mask 单名文件同理 (会话 + 冷启动)
+        val root2 = Files.createTempDirectory("storage-preview-cap").toFile()
+        val cache2 = File(root2, "cache"); val files2 = File(root2, "files")
+        for (n in listOf("base-preview.src", "tiff-preview.src", "mask-semantic.f32")) {
+            sparse(File(cache2, "starfield-v3/$n"), 200 * mb, 1L)
+        }
+        val freed2 = StorageGovernance.enforceSessionBound(cache2, files2)
+        assertTrue("preview 触顶须释放 freed=$freed2", freed2 >= 600 * mb)
+        assertEquals(0, File(cache2, "starfield-v3").listFiles()?.size ?: 0)
+        root2.deleteRecursively()
+    }
+
+    @Test fun noxPackNotCountedInSessionCap() {
+        // 旧版会话排除集漏 nox_pack: 450MiB checkpoint + 108.9MB nox
+        // 会话删 checkpoint、冷保留, 口径不一致。修复后两者都保留。
+        val mb = 1024L * 1024
+        val root = Files.createTempDirectory("storage-nox-cap").toFile()
+        val cache = File(root, "cache"); val files = File(root, "files")
+        val now = System.currentTimeMillis()
+        sparse(File(files, "starstack_checkpoints/task_1/native/x"), 450 * mb, now)
+        sparse(File(files, "nox_pack/model.onnx"), 108_852_679L, now)
+        StorageGovernance.enforceSessionBound(cache, files)
+        assertTrue("会话不因 nox 误删 checkpoint",
+            File(files, "starstack_checkpoints/task_1").exists())
+        assertTrue(File(files, "nox_pack/model.onnx").exists())
+        root.deleteRecursively()
+    }
+
+    @Test fun sessionBoundCoversDiagHistoryMaskPano() {
+        // 旧版会话 enforce 不管 diag/history/mask/pano: freed=0 全残留
+        val mb = 1024L * 1024
+        val root = Files.createTempDirectory("storage-session-cover").toFile()
+        val cache = File(root, "cache"); val files = File(root, "files")
+        val now = System.currentTimeMillis()
+        sparse(File(cache, "diag/feedback_1.zip"), 10 * mb, now)
+        sparse(File(cache, "diag/last-diag.txt"), 6 * mb, now)
+        repeat(30) { write(File(files, "history_thumbs/$it.jpg"), 1000, now + it) }
+        repeat(3) { write(File(files, "mask-paint-$it-f2.u8"), 1000, now + it) }
+        sparse(File(cache, "starfield-pano/x.argb"), 600 * mb, now)
+        val freed = StorageGovernance.enforceSessionBound(cache, files)
+        assertTrue("会话覆盖须释放 freed=$freed", freed > 600 * mb)
+        assertFalse(File(cache, "starfield-pano/x.argb").exists())
+        assertEquals(20, File(files, "history_thumbs").listFiles()?.size)
+        assertEquals(1, files.listFiles { f ->
+            f.isFile && f.name.startsWith("mask-paint-")
+        }?.size)
+        val diagBytes = File(cache, "diag").listFiles()
+            ?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+        assertTrue("diag 收敛 diagBytes=$diagBytes",
+            diagBytes <= StorageGovernance.DIAG_CAP_BYTES)
+        root.deleteRecursively()
+    }
+
+    @Test fun usageCountsRootFilesAndUniqueNames() {
+        // 旧版 usage 漏根级文件 (~161MB 只报 3000B) 且 selfcheck 同名两类
+        val mb = 1024L * 1024
+        val root = Files.createTempDirectory("storage-usage-root").toFile()
+        val cache = File(root, "cache"); val files = File(root, "files")
+        sparse(File(cache, "nox_import_tmp.onnx"), 108_852_679L, 1L)
+        sparse(File(files, "mask-paint-1-f2.u8"), 50 * mb, 1L)
+        sparse(File(files, "starstack_task_journal.bin"), 16_384L, 1L)
+        sparse(File(files, "starstack_task_request.bin"), 1_000L, 1L)
+        write(File(cache, "selfcheck/share_a.zip"), 1000, 1L)
+        write(File(files, "selfcheck/last.json"), 2000, 1L)
+        val usage = StorageGovernance.usage(cache, files)
+        val byName = usage.associateBy { it.name }
+        assertEquals(usage.size, byName.size) // 类别名唯一
+        assertEquals(108_852_679L, byName["nox_import_tmp"]!!.bytes)
+        assertEquals(50 * mb, byName["mask_paint"]!!.bytes)
+        assertEquals(17_384L, byName["task_state"]!!.bytes)
+        assertEquals(1000L, byName["selfcheck_cache"]!!.bytes)
+        assertEquals(2000L, byName["selfcheck_files"]!!.bytes)
+        assertEquals(
+            108_852_679L + 50 * mb + 17_384L + 3000L,
+            usage.sumOf { it.bytes }
+        )
+        // 冷启动清 nox 导入残留, 会话不清 (可能正在导入)
+        StorageGovernance.enforceSessionBound(cache, files)
+        assertTrue(File(cache, "nox_import_tmp.onnx").exists())
+        val report = StorageGovernance.purge(cache, files)
+        assertFalse(File(cache, "nox_import_tmp.onnx").exists())
+        assertTrue(report.freedBytes >= 108_852_679L)
+        root.deleteRecursively()
+    }
+
+    @Test fun purgeTaskCheckpointDeletesPart() {
+        val root = Files.createTempDirectory("storage-part").toFile()
+        val files = File(root, "files")
+        write(File(files, "starstack_checkpoints/task_9/native/x"), 1000, 1L)
+        write(File(files, "starstack_checkpoints/task_9.source"), 100, 1L)
+        write(File(files, "starstack_checkpoints/task_9.source.part"), 100, 1L)
+        val freed = StorageGovernance.purgeTaskCheckpoint(files, 9)
+        assertEquals(1200L, freed)
+        assertFalse(File(files, "starstack_checkpoints/task_9.source.part").exists())
+        root.deleteRecursively()
+    }
+
+    @Test fun sessionCapKeepsCurrentResultArgb() {
+        // 批6核查: 终态清理在保存到相册之前, 触顶删当前
+        // result*.argb 会致保存拦截; 最新组须保护, 旧组淘汰。
+        val root = Files.createTempDirectory("storage-keep-result").toFile()
+        val cache = File(root, "cache"); val files = File(root, "files")
+        val mb = 1024L * 1024
+        sparse(File(cache, "starfield-v3/result100_1.argb"), 100 * mb, 1_000L)
+        sparse(File(cache, "starfield-v3/result200_2.argb"), 100 * mb, 2_000L)
+        sparse(File(cache, "starfield-v3/result200_2.lin16r"), 100 * mb, 2_000L)
+        sparse(File(cache, "starfield-v3/frame0.src"), 400 * mb, 1_500L)
+        StorageGovernance.enforceSessionBound(cache, files)
+        assertTrue(File(cache, "starfield-v3/result200_2.argb").exists())
+        assertTrue(File(cache, "starfield-v3/result200_2.lin16r").exists())
+        assertFalse(File(cache, "starfield-v3/result100_1.argb").exists())
+        assertFalse(File(cache, "starfield-v3/frame0.src").exists())
         root.deleteRecursively()
     }
 }

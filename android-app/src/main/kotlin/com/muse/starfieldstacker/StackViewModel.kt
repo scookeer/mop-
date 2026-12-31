@@ -608,6 +608,8 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             "trailFade" to opt.trailFade.toString(),
             "trailGapFill" to opt.trailGapFill.toString(),
             "meteorEnhance" to opt.meteorEnhance.toString(),
+            "meteorEnhanceRequested" to opt.meteorEnhanceRequested.toString(),
+            "drizzleRequestedScale" to opt.drizzleRequestedScale.toString(),
             "clipChromaGuard" to opt.clipChromaGuard.toString(),
             // v68.30: 深空档三项进快照 options, fingerprint() 对 options 全量哈希,
             // 故自动纳入检查点 request_fingerprint, 旧检查点不会误续算。
@@ -742,6 +744,8 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             trailFade = int("trailFade").coerceIn(0, 3)
             trailGapFill = int("trailGapFill").coerceIn(0, 3)
             meteorEnhance = int("meteorEnhance").coerceIn(0, 2)
+            meteorEnhanceRequested = int("meteorEnhanceRequested").coerceIn(0, 2)
+            drizzleRequestedScale = float("drizzleRequestedScale").coerceIn(0f, 2f)
             clipChromaGuard = if (request.options.containsKey("clipChromaGuard")) bool("clipChromaGuard") else true
             darkSubtract = bool("darkSubtract")
             // 旧快照无键 = 深空档当时未启用, 保持关 (新默认开只对新任务生效)

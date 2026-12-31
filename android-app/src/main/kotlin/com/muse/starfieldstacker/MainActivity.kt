@@ -2979,6 +2979,8 @@ class MainActivity : ComponentActivity() {
         opt.removeGradient = parameterState.options["gradient"] ?: false
         opt.meteor = effective.meteor
         opt.meteorEnhance = effective.meteorEnhance
+        opt.meteorEnhanceRequested = effective.meteorEnhanceRequested
+        opt.drizzleRequestedScale = effective.drizzleRequestedScale
         opt.purity = parameterState.options["purity"] ?: false
         // interpCubic 不再由界面状态下发 (幽灵参数已清): 保持 Options 默认
         // false, NativeEngine 不写 interp_cubic 键, 引擎按模式取默认
@@ -3296,7 +3298,13 @@ class MainActivity : ComponentActivity() {
     // ---------- 保存 ----------
 
     private fun saveResult() {
-        if (resultBitmap == null) return
+        if (resultBitmap == null) {
+            // 无结果点保存不得静默无反馈 (批6核查)
+            Toast.makeText(this, "暂无可保存的结果，请先完成堆栈", Toast.LENGTH_LONG).show()
+            currentStatusText = "暂无可保存的结果，请先完成堆栈"
+            refreshComposeUi()
+            return
+        }
         if (Build.VERSION.SDK_INT < 29 &&
             checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
                 PackageManager.PERMISSION_GRANTED

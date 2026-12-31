@@ -291,6 +291,7 @@ class NativeEngine {
             // 流星加强恒写 0/1/2 钉死 (防连跑残留): 关=0 引擎跳过加强,
             // 成片与未加强逐字节一致; diag 回 requested/effective/增益分布。
             sb.append("meteor_enhance=").append(o.meteorEnhance.coerceIn(0, 2)).append('\n')
+            sb.append("meteor_enhance_requested=").append(o.meteorEnhanceRequested.coerceIn(0, 2)).append('\n')
             sb.append("purity=").append(if (o.purity) 1 else 0).append('\n')
             sb.append("enhance=").append(o.enhanceMode).append('\n')
             sb.append("mw=").append(o.mwEnhance).append('\n')
@@ -359,6 +360,7 @@ class NativeEngine {
             sb.append("bias_subtract=").append(if (o.biasSubtract) 1 else 0).append('\n')
             // drizzle 恒写 (关写 0): 引擎 spec 显式值压 env 残留
             sb.append("drizzle_scale=").append(if (o.drizzleScale > 1f) o.drizzleScale else 0f).append('\n')
+            sb.append("drizzle_requested_scale=").append(o.drizzleRequestedScale).append('\n')
             sb.append("drizzle_pixfrac=").append(o.drizzlePixfrac.coerceIn(0.3f, 1f)).append('\n')
             // SPCC 请求状态必须进 spec/diag: requested 与 effective
             // 分开记录, 未启用带原因码, 不再静默无痕。
@@ -825,6 +827,7 @@ class NativeEngine {
         @JvmField var meteor: Boolean = true
         /** 流星加强: 0关(默认)/1仅弱档/2全档, 只作用可信轨迹。 */
         @JvmField var meteorEnhance: Int = 0
+        @JvmField var meteorEnhanceRequested: Int = 0
         @JvmField var purity: Boolean = true
         @JvmField var enhanceMode: Int = ENHANCE_NATURAL
         @JvmField var mwEnhance: Int = MW_STANDARD
@@ -867,6 +870,7 @@ class NativeEngine {
         @JvmField var biasSubtract: Boolean = true
         /** 深空 drizzle 倍数 (0=关, 1.5/2.0) 与 pixfrac; 仅纯天空模式由 Policy 放行。 */
         @JvmField var drizzleScale: Float = 0f
+        @JvmField var drizzleRequestedScale: Float = 0f
         @JvmField var drizzlePixfrac: Float = 0.7f
         /** SPCC 星色校准 (Gaia BP-RP 回归, opt-in 默认关): 需星表包文件 + hint。 */
         @JvmField var spcc: Boolean = false

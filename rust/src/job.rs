@@ -472,6 +472,9 @@ pub fn run_job(spec_path: &Path, result_path: &Path, prog: JobProg) -> i32 {
             result.set("ok", "1");
         }
         Err(e) => {
+            if job == "comet" && e.contains("置信度过低") {
+                result.set("comet_reason", "locate_low_conf");
+            }
             // 失败路径也补三件套 (如 drizzle 冲突明确报错时
             // diag 仍可对账 requested/effective/reason)
             if matches!(job.as_str(), "stack" | "sho" | "comet") {
@@ -592,14 +595,19 @@ fn set_effective_triples(spec: &Spec, result: &mut JobResult) {
         // requested/effective (假生效)。未生效时 scale 恒写
         // 0.00 覆盖残留, diag 明示三件套。
         let spec_scale = spec.get_f32("drizzle_scale", 0.0);
+        // 意图键 (批6): Policy 非纯天空清零 scale 时意图保留,
+        // requested 认意图, reason=mode_not_deepsky 明示清零。
+        let intent_scale = spec.get_f32("drizzle_requested_scale", spec_scale);
         let eff_scale = get(result, "drizzle_scale")
             .and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-        let req = spec_scale > 1.0;
-        let eff = req && eff_scale > 1.0;
+        let req = spec_scale > 1.0 || intent_scale > 1.0;
+        let eff = spec_scale > 1.0 && eff_scale > 1.0;
         result.set("drizzle_requested", b(req));
         result.set("drizzle_effective", b(eff));
         let reason = if req && !eff {
-            if spec.get_bool("hdr", false) {
+            if spec_scale <= 1.0 && intent_scale > 1.0 {
+                "mode_not_deepsky"
+            } else if spec.get_bool("hdr", false) {
                 "conflict_hdr"
             } else if spec.get_i32("partial_mode", 0) != 0 {
                 "conflict_partial"
@@ -684,6 +692,39 @@ fn set_effective_triples(spec: &Spec, result: &mut JobResult) {
                 "order=nox>denoise_starless>shrink_stars>recompose denoise_eff=0 shrink_eff=0 base=starless agg=global_scalar denoise_changed=0.000% shrink_changed=0.000% total_changed=0.000% changed_def=luma299_587_114_gt1dn_per_pixel any_changed=0.000% r_changed=0.000% g_changed=0.000% b_changed=0.000% rgb_signed_mean_dn=0.000/0.000/0.000 channel_def=any_rgb_gt1dn_per_pixel_total"
             });
     }
+    // 彗星三件套 (批6): req=job 意图, eff=合成完成
+    // (comet_center 在场), 失败 reason 枚举恒写不靠缺键。
+    {
+        let req = spec.get("job") == Some("comet");
+        let eff = req && get(result, "comet_center").is_some();
+        result.set("comet_requested", b(req));
+        result.set("comet_effective", b(eff));
+        let reason = if req && !eff {
+            get(result, "comet_reason").filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "comet_failed".into())
+        } else { String::new() };
+        result.set("comet_reason", &reason);
+        result.set("comet_adaptive_effective",
+            b(req && spec.get_bool("comet_adaptive", true)));
+    }
+    // 流星加强结构化三件套 (批6): requested=意图档,
+    // effective=实际加强档 (planned>0), reason 枚举。
+    {
+        let spec_level = spec.get_i32("meteor_enhance", 0).clamp(0, 2);
+        let req = spec.get_i32("meteor_enhance_requested", spec_level).clamp(0, 2);
+        let planned: i64 = get(result, "meteor_enhance_planned")
+            .and_then(|v| v.parse().ok()).unwrap_or(0);
+        let level: i64 = get(result, "meteor_enhance_level")
+            .and_then(|v| v.parse().ok()).unwrap_or(spec_level as i64);
+        let eff = if planned > 0 { level } else { 0 };
+        result.set_i64("meteor_enhance_requested", req as i64);
+        result.set_i64("meteor_enhance_effective", eff);
+        result.set("meteor_enhance_reason",
+            if req > 0 && eff == 0 {
+                if spec_level == 0 { "mode_not_meteor_fusion" }
+                else { "no_trusted_trails" }
+            } else { "" });
+    }
     // 视频数据计数恒写 (无轨迹/无生长数据写 0, 不靠缺键猜)
     set_if_absent(result, "meteor_video_trails", "0");
     set_if_absent(result, "meteor_video_craft_excluded", "0");
@@ -705,6 +746,38 @@ mod effective_triples_tests {
     fn get(r: &JobResult, k: &str) -> String {
         r.kv.iter().rev().find(|(kk, _)| kk == k).map(|(_, v)| v.clone())
             .unwrap_or_else(|| panic!("缺键 {k}"))
+    }
+    #[test]
+    fn batch6_comet_intent_enhance_triples() {
+        // 彗星成功/失败两路恒写
+        let ok = run("job=comet\ncomet_adaptive=0\n",
+            &[("comet_center","10.00,20.00")]);
+        assert_eq!(get(&ok,"comet_requested"),"1");
+        assert_eq!(get(&ok,"comet_effective"),"1");
+        assert_eq!(get(&ok,"comet_reason"),"");
+        assert_eq!(get(&ok,"comet_adaptive_effective"),"0");
+        let bad = run("job=comet\n", &[("comet_reason","insufficient_frames")]);
+        assert_eq!(get(&bad,"comet_effective"),"0");
+        assert_eq!(get(&bad,"comet_reason"),"insufficient_frames");
+        let stack = run("job=stack\n", &[]);
+        assert_eq!(get(&stack,"comet_requested"),"0");
+        // drizzle 意图清零明示
+        let dz = run("job=stack\ndrizzle_scale=0\ndrizzle_requested_scale=2.0\n", &[]);
+        assert_eq!(get(&dz,"drizzle_requested"),"1");
+        assert_eq!(get(&dz,"drizzle_effective"),"0");
+        assert_eq!(get(&dz,"drizzle_reason"),"mode_not_deepsky");
+        // 加强意图清零 / 无可信轨迹 / 生效
+        let e1 = run("job=stack\nmeteor_enhance=0\nmeteor_enhance_requested=2\n", &[]);
+        assert_eq!(get(&e1,"meteor_enhance_requested"),"2");
+        assert_eq!(get(&e1,"meteor_enhance_effective"),"0");
+        assert_eq!(get(&e1,"meteor_enhance_reason"),"mode_not_meteor_fusion");
+        let e2 = run("job=stack\nmeteor_enhance=2\nmeteor_enhance_requested=2\n",
+            &[("meteor_enhance_planned","0"),("meteor_enhance_level","2")]);
+        assert_eq!(get(&e2,"meteor_enhance_reason"),"no_trusted_trails");
+        let e3 = run("job=stack\nmeteor_enhance=2\nmeteor_enhance_requested=2\n",
+            &[("meteor_enhance_planned","3"),("meteor_enhance_level","2")]);
+        assert_eq!(get(&e3,"meteor_enhance_effective"),"2");
+        assert_eq!(get(&e3,"meteor_enhance_reason"),"");
     }
     #[test]
     fn triples_all_groups_present_and_failures_named() {
@@ -4098,6 +4171,9 @@ fn finish_linear(
     result.set("frame_sources", &r.frame_sources.join(","));
     result.set_i64("meteor_changed", r.meteor_changed as i64);
     result.set_i64("weak_changed", r.meteor_weak_changed as i64);
+    result.set_i64("meteor_enhance_level", r.meteor_enhance_level as i64);
+    result.set_i64("meteor_enhance_planned", r.meteor_enhance_planned as i64);
+    result.set_i64("meteor_enhance_applied_px", r.meteor_enhance_applied_px);
     result.set_i64("weak_candidates", r.weak_candidates as i64);
     result.set_i64("weak_kept", r.weak_kept_components as i64);
     result.set_i64("weak_rejected", r.weak_rejected_components as i64);
@@ -4731,14 +4807,22 @@ fn job_comet(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
     let out_prefix = spec.get("out_prefix").ok_or("缺 out_prefix")?.to_string();
     let frames = spec.frames.clone();
     let n = frames.len();
+    result.set("comet_requested", "1");
+    result.set("comet_effective", "0");
     if n < 3 {
+        result.set("comet_reason", "insufficient_frames");
         return Err("彗星双栈至少需要 3 帧".into());
     }
     let mut summary = String::new();
     // 彗核首末位置: 手动优先, 否则自动定位 (DoG 弥散峰)。
     let (first, last) = if let (Some(f), Some(l)) = (spec.get("comet_first"), spec.get("comet_last")) {
-        (parse_xy(f).ok_or("comet_first 格式应为 x,y")?,
-         parse_xy(l).ok_or("comet_last 格式应为 x,y")?)
+        match (parse_xy(f), parse_xy(l)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                result.set("comet_reason", "bad_hint");
+                return Err("comet_first/comet_last 格式应为 x,y".into());
+            }
+        }
     } else if spec.get_bool("comet_auto", false) {
         let hint = spec.get("comet_hint").and_then(|s| {
             let p: Vec<f32> = s.split(',').filter_map(|t| t.trim().parse().ok()).collect();
@@ -4784,6 +4868,7 @@ fn job_comet(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
             (f, l)
         }
     } else {
+        result.set("comet_reason", "locate_failed");
         return Err("彗星双栈自动定位失败, 请换一组照片重试".into());
     };
     let ref_frac = match spec.get("comet_ref").unwrap_or("mid") {
@@ -4826,6 +4911,8 @@ fn job_comet(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
         }
         best
     };
+    result.set("comet_effective", "1");
+    result.set("comet_reason", "");
     result.set("comet_center", &format!("{:.2},{:.2}", center.0, center.1));
     result.set("comet_velocity", &format!("{:.3},{:.3}", vel.0, vel.1));
     result.set("comet_peak_star", &format!("{:.6}", peak(&star)));

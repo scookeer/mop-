@@ -707,6 +707,9 @@ pub struct LinResult {
     pub ref_level: i32,
     pub meteor_changed: i32,
     pub meteor_weak_changed: i32,
+    pub meteor_enhance_level: i32,
+    pub meteor_enhance_planned: i32,
+    pub meteor_enhance_applied_px: i64,
     pub weak_candidates: i32,
     pub weak_kept_components: i32,
     pub weak_rejected_components: i32,
@@ -870,6 +873,9 @@ impl Default for LinResult {
             ref_level: 0,
             meteor_changed: 0,
             meteor_weak_changed: 0,
+            meteor_enhance_level: 0,
+            meteor_enhance_planned: 0,
+            meteor_enhance_applied_px: 0,
             weak_candidates: 0,
             weak_kept_components: 0,
             weak_rejected_components: 0,
@@ -3219,6 +3225,9 @@ fn stack_aligned_inner(
             if opt.meteor_enhance != 0 {
                 satellite::apply_enhance(store, p_img, &mut trails, &enh_gains, w, &mut enh_diag)?;
             }
+            r.meteor_enhance_level = enh_diag.requested;
+            r.meteor_enhance_planned = enh_diag.planned as i32;
+            r.meteor_enhance_applied_px = enh_diag.applied_px as i64;
             r.line_diag.push_str(&enh_diag.summary_line());
             // D: 分类后保留口径与分类前检出数分开写, 避免「只保留 N 条」
             // 实际含待剔除飞行器的误读 (真机 116 DNG 趟 5 vs 4)。

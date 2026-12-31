@@ -27,6 +27,9 @@ class EffectiveChecklistTest {
         "drizzle_requested" to "0", "drizzle_effective" to "0", "drizzle_reason" to "",
         "drizzle_scale" to "0.00", "drizzle_pixfrac" to "0.70",
         "meteor_requested" to "1", "meteor_effective" to "120", "meteor_reason" to "",
+        "meteor_enhance_requested" to "0", "meteor_enhance_effective" to "0",
+        "meteor_enhance_reason" to "", "meteor_enhance_planned" to "0",
+        "meteor_enhance_applied_px" to "0",
         "meteor_changed" to "100", "weak_changed" to "20", "meteor_output_px" to "120", "weak_kept" to "3",
         "tiff_domain_requested" to "auto", "tiff_domain_effective" to "not_applicable",
         "tiff_domain_rule" to "not_tiff_input",
@@ -41,7 +44,7 @@ class EffectiveChecklistTest {
 
     @Test fun allOffTriplesComplete() {
         val entries = EffectiveChecklist.build(baseSpec(), baseResult())
-        assertEquals(15, entries.size) // +缩星/AI降噪两条对账 (批A) +深空档调性恒写条目 (v72.3.10)
+        assertEquals(16, entries.size) // +流星加强一条 (批6); 彗星仅 job=comet 出条目 // +缩星/AI降噪两条对账 (批A) +深空档调性恒写条目 (v72.3.10)
         entries.forEach {
             assertTrue(it.requested.isNotEmpty())
             assertTrue(it.effective.isNotEmpty())
@@ -208,5 +211,39 @@ class EffectiveChecklistTest {
         val e = entry(EffectiveChecklist.build(spec, res), "calib")
         assertTrue(e.notEffective)
         assertEquals("frames_present_not_applied", e.reason)
+    }
+
+    @Test fun cometEntryAndFailureReason() {
+        val spec = baseSpec().apply { this["job"] = "comet"; this["comet_adaptive"] = "0" }
+        val ok = baseResult().apply {
+            this["comet_requested"] = "1"; this["comet_effective"] = "1"
+            this["comet_reason"] = ""; this["comet_center"] = "10.0,20.0"
+            this["comet_velocity"] = "1.0,0.5"; this["comet_adaptive_effective"] = "0"
+        }
+        val entries = EffectiveChecklist.build(spec, ok)
+        assertEquals(17, entries.size)
+        assertFalse(entry(entries, "comet").notEffective)
+        val bad = baseResult().apply {
+            this["comet_requested"] = "1"; this["comet_effective"] = "0"
+            this["comet_reason"] = "insufficient_frames"
+        }
+        val e = entry(EffectiveChecklist.build(spec, bad), "comet")
+        assertTrue(e.notEffective); assertEquals("insufficient_frames", e.reason)
+    }
+
+    @Test fun intentClearedExplicit() {
+        val spec = baseSpec().apply {
+            this["drizzle_requested_scale"] = "2.0"; this["meteor_enhance_requested"] = "2"
+        }
+        val res = baseResult().apply {
+            this["drizzle_requested"] = "1"; this["drizzle_reason"] = "mode_not_deepsky"
+            this["meteor_enhance_requested"] = "2"; this["meteor_enhance_effective"] = "0"
+            this["meteor_enhance_reason"] = "mode_not_meteor_fusion"
+        }
+        val entries = EffectiveChecklist.build(spec, res)
+        assertEquals("mode_not_deepsky", entry(entries, "drizzle").reason)
+        assertEquals("mode_not_meteor_fusion", entry(entries, "meteor_enhance").reason)
+        assertFalse(entry(entries, "drizzle").notEffective)
+        assertFalse(entry(entries, "meteor_enhance").notEffective)
     }
 }

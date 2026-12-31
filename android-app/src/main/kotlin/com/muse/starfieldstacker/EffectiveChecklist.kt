@@ -33,7 +33,7 @@ object EffectiveChecklist {
             } else {
                 requested != "0" && requested.isNotEmpty() && effective != requested &&
                     reason != "auto_rule" && reason != "not_applicable" &&
-                    reason != "mode_not_deepsky"
+                    reason != "mode_not_deepsky" && reason != "mode_not_meteor_fusion"
             }
     }
 
@@ -51,7 +51,11 @@ object EffectiveChecklist {
         "conflict_disabled" -> "与冲突项同开被关"
         "auto_rule" -> "自动判定规则"
         "not_applicable" -> "非 TIFF 输入，不适用"
-        "mode_not_deepsky" -> "非纯天空/深空模式，深空档不适用（已明示清零）"
+        "mode_not_deepsky" -> "非纯天空/深空模式，不适用（已明示清零）"
+        "mode_not_meteor_fusion" -> "非流星融合模式，流星加强不适用（已明示清零）"
+        "no_trusted_trails" -> "无可信流星轨迹，未加强"
+        "locate_failed", "comet_failed" -> "彗核定位/双栈合成失败"
+        "bad_hint" -> "彗核手动坐标格式无效"
         "engine_default_always_on" -> "引擎默认恒开（界面关不掉，已明示）"
         "engine_version_mismatch" -> "引擎结果缺三件套键，版本不匹配"
         "no_trails" -> "无可用流星轨迹"
@@ -151,13 +155,16 @@ object EffectiveChecklist {
         // drizzle
         run {
             val scale = spec["drizzle_scale"]?.toFloatOrNull() ?: 0f
-            val requested = result["drizzle_requested"] ?: if (scale > 1f) "1" else "0"
+            val intent = spec["drizzle_requested_scale"]?.toFloatOrNull() ?: scale
+            val requested = result["drizzle_requested"] ?: if (scale > 1f || intent > 1f) "1" else "0"
             val eff = result["drizzle_effective"]
             if (eff == null) out += missing("drizzle", "drizzle 超分辨率", requested, "drizzle_effective")
             else out += Entry(
                 "drizzle", "drizzle 超分辨率", requested, eff,
                 if (requested == "1" && eff != "1")
-                    (result["drizzle_reason"] ?: "").ifEmpty { "not_applied" } else "",
+                    (result["drizzle_reason"] ?: "").ifEmpty {
+                        if (scale <= 1f && intent > 1f) "mode_not_deepsky" else "not_applied"
+                    } else "",
                 "scale ${result["drizzle_scale"] ?: "0"} · pixfrac ${result["drizzle_pixfrac"] ?: "-"}"
             )
         }
@@ -173,6 +180,33 @@ object EffectiveChecklist {
                 if (requested == "1" && (eff.toLongOrNull() ?: 0L) == 0L)
                     (result["meteor_reason"] ?: "").ifEmpty { "no_meteor_output" } else "",
                 "注入 ${result["meteor_changed"] ?: "?"}px · 弱信号保留 ${result["weak_kept"] ?: "?"} 段"
+            )
+        }
+        // 彗星双栈 (仅 job=comet 出条目; 三件套引擎恒写)
+        if (spec["job"] == "comet" || result.containsKey("comet_requested")) {
+            val requested = result["comet_requested"] ?: "1"
+            val eff = result["comet_effective"]
+            if (eff == null) out += missing("comet", "彗星双栈", requested, "comet_effective")
+            else out += Entry(
+                "comet", "彗星双栈", requested, eff,
+                if (requested == "1" && eff != "1")
+                    (result["comet_reason"] ?: "").ifEmpty { "comet_failed" } else "",
+                "中心 ${result["comet_center"] ?: "-"} · 速度 ${result["comet_velocity"] ?: "-"} · " +
+                    "亮度门 ${result["comet_adaptive_effective"] ?: spec["comet_adaptive"] ?: "?"}"
+            )
+        }
+        // 流星加强 (结构化三件套; 意图清零明示)
+        run {
+            val requested = result["meteor_enhance_requested"]
+                ?: req("meteor_enhance_requested", req("meteor_enhance"))
+            val eff = result["meteor_enhance_effective"]
+            if (eff == null) out += missing("meteor_enhance", "流星加强", requested, "meteor_enhance_effective")
+            else out += Entry(
+                "meteor_enhance", "流星加强", requested, eff,
+                if (requested != "0" && eff == "0")
+                    (result["meteor_enhance_reason"] ?: "").ifEmpty { "no_trusted_trails" } else "",
+                "规划 ${result["meteor_enhance_planned"] ?: "?"} 条 · 加强像素 " +
+                    "${result["meteor_enhance_applied_px"] ?: "?"}"
             )
         }
         // 背景提取 (默认关, requested/effective 引擎同口径)

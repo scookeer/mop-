@@ -607,7 +607,8 @@ object FrameIo {
      * 仅在确认没有任务在跑时调用 (终态/冷启动)。
      */
     @JvmStatic
-    fun purgeV3WorkFiles(cacheDir: File, cutoffMs: Long = Long.MAX_VALUE): Long {
+    fun purgeV3WorkFiles(cacheDir: File, cutoffMs: Long = Long.MAX_VALUE,
+                         keepResultPrefix: String? = null): Long {
         var freed = 0L
         try {
             val fs = File(cacheDir, "starfield-v3").listFiles()
@@ -616,13 +617,28 @@ object FrameIo {
                     if (!f.isFile) continue
                     if (f.lastModified() > cutoffMs) continue // 竞态中的新任务文件
                     val nm = f.name
+                    // 当前趟 result 组 (argb/lin16/...) 取图/保存前
+                    // 不得被触顶清理删 (批6核查新反例)
+                    if (keepResultPrefix != null && nm.startsWith(keepResultPrefix)) continue
                     val stale = (nm.startsWith("starfield_band_") && nm.endsWith(".tmp")) ||
                             ((nm.startsWith("frame") || nm.startsWith("calib_")) &&
                                 (nm.endsWith(".src") || nm.endsWith(".argb") || nm.endsWith(".src.part") || nm.endsWith(".argb.part"))) ||
                             nm.startsWith("result") ||
                             (nm.startsWith("sfbayer_") && (nm.endsWith(".u16") || nm.endsWith(".part"))) ||
                             (nm.startsWith("export.") && (nm.endsWith(".tif") || nm.endsWith(".fits") || nm.endsWith(".png"))) ||
-                            (nm.startsWith("job") && (nm.endsWith(".spec") || nm.endsWith(".result")))
+                            (nm.startsWith("job") && (nm.endsWith(".spec") || nm.endsWith(".result"))) ||
+                            // AI 流式中间文件 (ai_starless/ai_denoised.argb):
+                            // 不入模式时触顶 freed=0、帽永不收敛 (批5反例)
+                            (nm.startsWith("ai_") && nm.endsWith(".argb")) ||
+                            // 单名 preview/mask 中间文件 (同名覆盖有界,
+                            // 但计入用量不清理同样致触顶不收敛)
+                            nm in setOf(
+                                "base-preview.src", "base-preview.argb",
+                                "tiff-preview.src", "tiff-preview.argb",
+                                "mask-gray.f32", "mask-model.bin",
+                                "mask-semantic.f32", "mask-base.argb",
+                                "mask-preview.f32"
+                            )
                     if (stale) {
                         val len = f.length()
                         if (f.delete()) freed += len
