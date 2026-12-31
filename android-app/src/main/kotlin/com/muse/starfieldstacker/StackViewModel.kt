@@ -1281,12 +1281,20 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         if (outcome.requested && outcome.passes == 1) {
             // 回首趟: 首趟清单 AI requested 恒 0, 按用户开关
             // 改写 + diag 明示行, 不把已开报成 requested=0。
-            outcome.result.checklist = AiVmWire.amendFallbackChecklist(
+            val amended = AiVmWire.amendFallbackChecklist(
                 outcome.result.checklist, opt.aiDenoise,
                 opt.starShrinkNox, outcome.reason)
-            outcome.result.summary = outcome.result.summary + "\n" +
+            outcome.result.checklist = amended
+            // 三面同步: summary 首段与 DiagDump 落盘均为首趟
+            // req0 口径, 只改内存清单真机 diag 仍报 0。
+            outcome.result.summary = AiVmWire.amendFallbackSummary(
+                outcome.result.summary, amended, opt.aiDenoise,
+                opt.starShrinkNox, outcome.reason) + "\n" +
                 AiVmWire.fallbackDiagLines(opt.aiDenoise,
                     opt.starShrinkNox, outcome.reason)
+            DiagDump.appendCorrection(
+                AiVmWire.fallbackCorrectionBlock(amended,
+                    opt.aiDenoise, opt.starShrinkNox, outcome.reason))
         }
         outcome.result.summary =
             outcome.result.summary + "\n" + outcome.diag

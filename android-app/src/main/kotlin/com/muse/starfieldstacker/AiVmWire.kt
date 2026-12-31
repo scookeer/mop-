@@ -84,6 +84,37 @@ object AiVmWire {
                 "star_shrink_reason=${reason.ifEmpty { "no_model_pack" }}\n")
     }
 
+    /**
+     * 回退修正块: 首趟 NativeEngine.stack 已把 req0 清单写进
+     * DiagDump 落盘与 summary 首段, amend 只改内存清单不够
+     * (真机 UI true diag0 根因)。本块明示 supersede 首趟
+     * 清单, 含三件套行/b64/文本, 供 diag 追加与 summary 前置。
+     */
+    fun fallbackCorrectionBlock(
+        amended: List<EffectiveChecklist.Entry>,
+        denoiseOn: Boolean, shrinkOn: Boolean, reason: String
+    ): String = buildString {
+        append("ai_fallback_correction=1\n")
+        append("supersedes=pass1_checklist\n")
+        append(fallbackDiagLines(denoiseOn, shrinkOn, reason))
+        append(EffectiveChecklist.diagLines(amended))
+        append("effective_checklist_b64=")
+        append(java.util.Base64.getEncoder().encodeToString(
+            EffectiveChecklist.renderJson(amended)
+                .toByteArray(Charsets.UTF_8)))
+        append("\n")
+        append(EffectiveChecklist.renderText(amended))
+    }
+
+    /** summary 前置修正清单 (首段原 req0 清单保留但被 supersede)。 */
+    fun amendFallbackSummary(
+        summary: String,
+        amended: List<EffectiveChecklist.Entry>,
+        denoiseOn: Boolean, shrinkOn: Boolean, reason: String
+    ): String = "[AI回退修正清单 supersedes 首趟清单]\n" +
+        fallbackCorrectionBlock(amended, denoiseOn, shrinkOn, reason) +
+        "\n" + summary
+
     /** 成品 LE i32 argb -> RGB 0..1 交错; 尺寸不符抛
      *  argb_unreadable 由编排回退首趟明示。 */
     fun readArgbRgb(file: File, w: Int, h: Int): FloatArray {

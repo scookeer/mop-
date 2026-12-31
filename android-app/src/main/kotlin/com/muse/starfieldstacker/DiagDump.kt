@@ -89,6 +89,22 @@ object DiagDump {
         }
     }
 
+    /** AI 回退修正追加: 同步 lastText 与 cache diag 文件
+     * (分享/弹窗读此二处; Pictures 副本为首趟口径不回写)。 */
+    @JvmStatic
+    fun appendCorrection(block: String?) {
+        try {
+            if (block.isNullOrEmpty()) return
+            val addition = "\n===== AI回退修正 (supersedes 首趟清单) =====\n$block\n"
+            lastText?.let { lastText = it + addition }
+            val file = diagCacheFile()
+            if (file != null && file.exists()) {
+                FileOutputStream(file, true).use { it.write(addition.toByteArray(StandardCharsets.UTF_8)) }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     /** 终态清理后追加真实残留行 (与 precleanup 快照对照审计)。 */
     @JvmStatic
     fun appendStorageFinal() {
