@@ -4,17 +4,19 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.8**（versionCode 462 / crate 6.17.7）
+当前版本：**v72.3.9**（versionCode 463 / crate 6.17.8）
 
 下载（GitHub Release，仅 APK）：
 
-https://github.com/scookeer/mop-/releases/tag/build-191-v72.3.8
+https://github.com/scookeer/mop-/releases/tag/build-192-v72.3.9
 
-> 状态如实标注：v72.3.8 已通过 cargo 375、Kotlin 0 error、
-> JUnit 197、合成锚点 141200c0 与 GitHub Actions #191 全绿构建；
-> 本版入 AI 缩星/降噪链代码与 diag 口径（默认关、不带模型资产与
-> 运行时，开则明示未生效），关于页版本号随版本名；AI 真机生效
-> 待运行时/资产批次，欢迎反馈真机问题（见文末模板）。
+> 状态如实标注：v72.3.9 实验档已通过 cargo 379+11、Kotlin 0 error、
+> JUnit 218、合成锚点 141200c0 与 GitHub Actions #192 全绿构建；
+> AI 缩星/降噪与筛片历史臂默认全关，关时成片与既往版本逐字节一致。
+> 本版内置自训降噪模型（2.19MB）与 ONNX Runtime（arm64），APK 增至
+> 约 69.3MB；缩星需另行导入 noX 可选包（约 109MB，本地文件导入、
+> 不联网下载），未装包时开 AI 明示 effective=0/no_model_pack。
+> 真机 AI 开/关对照与筛片真实标定未验，欢迎反馈真机问题（见文末模板）。
 
 ## 为什么做这个
 
@@ -79,6 +81,22 @@ https://github.com/scookeer/mop-/releases/tag/build-191-v72.3.8
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.9 更新要点（实验档，默认关）
+
+- **AI 降噪/缩星可启用（默认关）**：内置自训降噪模型 fp16
+  （2,194,382B，项目自有，溯源见包内 PROVENANCE）+ ONNX Runtime
+  1.32.0 arm64-only；缩星/降噪都需 noX 可选包做星层分离，
+  在参数页显式导入本地文件（约 109MB，不随基础包分发、不联网），
+  未装包开则明示 effective=0/no_model_pack、像素不动。
+  NGC 密集场有密度/changed 回退并明示。真机开/关对照未验。
+- **筛片历史臂（实验，默认关）**：开关开后用近 3 次同场景成功趟
+  分数中位数抬高降权线（系数 0.92/0.75，真实坏帧未标定），
+  护栏保底 keep≥3，diag 三键常写 requested/effective/reason。
+- **体积**：APK 69,270,806B（较 v72.3.8 +38,519,880B，
+  ORT .so 未压缩存储口径）；16KB 页对齐已核。
+- **验证**：cargo 379+11 过、Kotlin 0 error、JUnit 218 过、
+  合成锚点 md5 141200c0 不变、GitHub Actions #192 全绿。
 
 ## v72.3.8 更新要点
 
