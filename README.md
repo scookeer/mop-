@@ -4,14 +4,14 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.14**（versionCode 468 / crate 6.17.13）
+当前版本：**v72.3.15**（versionCode 469 / crate 6.17.14）
 
 下载（GitHub Release，仅 APK）：
 
-https://github.com/scookeer/mop-/releases/tag/build-197-v72.3.14
+https://github.com/scookeer/mop-/releases/tag/build-198-v72.3.15
 
-> 状态如实标注：v72.3.14 已通过 cargo 380+11、Kotlin 0 error、
-> JUnit 236、合成锚点 141200c0 与 GitHub Actions #197 全绿构建。
+> 状态如实标注：v72.3.15 已通过 cargo 383+11、Kotlin 0 error、
+> JUnit 239、合成锚点 141200c0 与 GitHub Actions #198 全绿构建。
 > noX 可选包真机导入就绪（sha256 已校验）；本版修复整帧堆分配
 > OOM 后，魅族 20 真机 M42 四帧实测 AI 降噪 effective=1
 > （changed 18.645%）、缩星 effective=1（changed 0.125%）、
@@ -19,7 +19,7 @@ https://github.com/scookeer/mop-/releases/tag/build-197-v72.3.14
 > 默认全关；开态整趟约 10 分钟量级，成图观感收益待更多场景
 > 对照）。AI 缩星/降噪与筛片历史臂默认全关，关时成片与既往
 > 版本逐字节一致。内置自训降噪模型（2.19MB）与 ONNX Runtime
-> （arm64，deflate 入包），APK 约 42.96MB；缩星/降噪需另行
+> （arm64，deflate 入包），APK 约 42.97MB；缩星/降噪需另行
 > 导入 noX 可选包（约 109MB）：
 > https://github.com/scookeer/mop-/releases/download/nox-pack-v1/nox_color_fp16-v1.zip
 > 解压后在参数页选 onnx 本地导入（应用不联网下载）；未装包时
@@ -89,6 +89,28 @@ https://github.com/scookeer/mop-/releases/tag/build-197-v72.3.14
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.15 更新要点（功能批7+8+9 明示化，默认不变）
+
+- **全景/延时/星轨/选图（批7）**：全景 RAW/JPG 混排
+  顺序修复、延时持久化选择被 clamp 明示、星轨 0 帧
+  明示报错、全景追加/文件夹导入超上限明示、全景
+  保存失败明示。
+- **参数开关明示（批8）**：clip_chroma_guard/
+  gradient_level 补 requested/effective/reason 三元组
+  与无效禁用明示（此前真未生效/同像素误报）；
+  interp_cubic 删残留链、旧键明示不覆盖 lanczos3。
+- **导出/分享（批9）**：导出计划单一口径
+  （exportPlan），FITS/PNG16/TIFF 降级文案与 diag
+  明示（effective 粒度 tiff16/fits16/fits32/
+  tiff16_float）；分享主/预览文件恒重写防旧文件
+  冒充、失败明示删半截；竖拍蒙版方向不一致预览
+  明示忽略（mask_paint_ignored 恒写）；API<29
+  FITS 落 Downloads。
+- **验证**：三 patch 串行零 reject（仅 offset）、
+  cargo 383+11、Kotlin 0 error、JUnit 239、锚点
+  141200c0 四臂逐字节不变、Actions #198 全绿，
+  APK 42,965,498B。默认全关、关态像素不变。
 
 ## v72.3.14 更新要点（存储治理+清单明示，默认不变）
 
