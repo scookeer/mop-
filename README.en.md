@@ -5,28 +5,32 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.11** (versionCode 465 / crate 6.17.10)
+Current version: **v72.3.12** (versionCode 466 / crate 6.17.11)
 
 Download (GitHub Release, APK only):
 
-https://github.com/scookeer/mop-/releases/tag/build-194-v72.3.11
+https://github.com/scookeer/mop-/releases/tag/build-195-v72.3.12
 
-> Status, stated plainly: v72.3.11 passed cargo (379+11),
-> Kotlin 0 errors, JUnit 226, the synthetic anchor (md5 141200c0)
-> and a fully green GitHub Actions build (#194). It deep-fixes
-> enabled AI still reporting requested=0 on device: the amend
-> only changed the in-memory checklist while the written diag
-> and summary head froze pass-1 zeros; fallback now appends a
-> diag correction block and prepends a corrected summary list.
-> AI shrink/denoise and the screening-history arm are all off by
-> default; with them off, output is byte-identical to before.
-> The self-trained denoise model (2.19MB) and ONNX Runtime (arm64)
-> are bundled, growing the APK to about 69.3MB. Shrink/denoise need
-> the optional noX pack (about 109MB, imported from a local file,
-> no network download); without it, enabling AI reports
-> effective=0/no_model_pack explicitly. On-device AI on/off
-> comparison and real screening calibration are not yet verified.
-> Device reports are welcome (template below).
+> Status, stated plainly: v72.3.12 passed cargo (379+11),
+> Kotlin 0 errors, JUnit 227, the synthetic anchor (md5 141200c0)
+> and a fully green GitHub Actions build (#195). The optional
+> noX pack is published and imported READY on device (sha256
+> verified), but v72.3.11 on-device arms still reported
+> effective=0/inference_failed with output byte-identical to
+> default — real AI effectiveness is not yet proven. This
+> version writes the inference error text and stage into diag
+> and retries once on XNNPACK after an OrtException, pending
+> on-device falsification. AI shrink/denoise and the
+> screening-history arm are all off by default; with them off,
+> output is byte-identical to before. The self-trained denoise
+> model (2.19MB) and ONNX Runtime (arm64) are bundled (APK
+> about 69.3MB). Shrink/denoise need the optional noX pack
+> (about 109MB):
+> https://github.com/scookeer/mop-/releases/download/nox-pack-v1/nox_color_fp16-v1.zip
+> Unzip and import the onnx from a local file in Parameters
+> (the app itself downloads nothing); without it, enabling AI
+> reports effective=0/no_model_pack explicitly. Real screening
+> calibration is not yet verified. Device reports welcome.
 
 ## Why
 
@@ -119,6 +123,26 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.12 highlights (experimental, off by default)
+
+- **noX inference failure disclosed + fallback**: after READY
+  import, on-device arms still hit inference_failed with the
+  error swallowed. Diag now always writes ai_error_stage/
+  class/message (+b64 original) and the actual provider; on
+  OrtException without XNNPACK it closes the session and
+  retries once on XNNPACK (provider=xnnpack_fallback); OOM /
+  link errors are not retried. Host session + single tile is
+  eff1 (fp32 IO, fp16 internals); on-device eff1 pending.
+- **SPCC/flat disclosed**: SPCC solve failure now reports
+  requested=1/reason=not_solved (was silently 0);
+  flat_applied is written from fact, not inferred.
+- **PNG16 downgrade disclosed**: without lin16, PNG8 fallback
+  reports effective=png/reason=missing_lin16 with copy.
+- **Verification**: three patches serial, zero rejects; cargo
+  379+11, Kotlin 0 errors, JUnit 227, anchor 141200c0
+  byte-identical, Actions #195 green, APK 69,270,806B.
+  Off by default.
 
 ## v72.3.11 highlights (experimental, off by default)
 
