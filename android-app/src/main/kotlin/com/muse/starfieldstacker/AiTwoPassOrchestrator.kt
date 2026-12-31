@@ -91,7 +91,13 @@ object AiTwoPassOrchestrator {
             if (isCancelled()) throw t
             val cause = (t as? StageException)?.cause ?: t
             val stage = (t as? StageException)?.stage ?: "provider"
-            val reason = cause.message?.takeIf {
+            // Error (OOM 等) 同捕: 回退首趟成品, reason
+            // 明示 out_of_memory, 原文/类入 diag; 流式
+            // provider finally 已 unmap、runtime use 已关
+            // session 释放后才构造 diag, 避免二次 OOM。
+            val reason = if (cause is OutOfMemoryError)
+                "out_of_memory"
+            else cause.message?.takeIf {
                 it.matches(Regex("[a-z0-9_]+"))
             } ?: "inference_failed"
             val cls = cause.javaClass.name

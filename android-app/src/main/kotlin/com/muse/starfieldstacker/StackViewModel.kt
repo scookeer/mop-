@@ -1255,8 +1255,6 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                 progress.onProgress(500, 1000, "AI 推理中")
                 val argb = first.argbFile
                     ?: throw IllegalStateException("argb_unreadable")
-                val rgb = AiVmWire.readArgbRgb(
-                    File(argb), first.w, first.h)
                 val model = try {
                     app.assets.open(AiChainProvider.DENOISE_ASSET)
                         .use { it.readBytes() }
@@ -1268,7 +1266,7 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                 OrtAiRuntime(model,
                     File(NoxPack.packDir(app.filesDir),
                         NoxPack.MODEL_FILE)).use { runtime ->
-                    AiVmWire.providerFiles(runtime, rgb,
+                    AiVmWire.providerFiles(runtime, File(argb),
                         first.w, first.h, wd, opt.aiDenoise)
                 }
             },

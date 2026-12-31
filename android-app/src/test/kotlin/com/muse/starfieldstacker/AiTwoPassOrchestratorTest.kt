@@ -84,6 +84,24 @@ class AiTwoPassOrchestratorTest {
         assertTrue(lines.contains("ai_error_stage=nox_session_create"))
     }
 
+    @Test fun providerOomErrorFallsBackToPass1() {
+        // 首趟回退捕 Error: provider OOM (290742352B
+        // 整帧分配原文口径) 不上抛, 回首趟 eff0 明示。
+        val o = AiTwoPassOrchestrator.execute(true, true, ready,
+            pass1 = { "first" },
+            provider = { throw AiTwoPassOrchestrator.StageException(
+                "provider", OutOfMemoryError(
+                    "Failed to allocate a 290742352 byte " +
+                        "allocation")) },
+            pass2 = { "second" })
+        assertEquals("first", o.result)
+        assertEquals(1, o.passes)
+        assertEquals("out_of_memory", o.reason)
+        assertEquals("java.lang.OutOfMemoryError", o.errorClass)
+        assertTrue(o.diag.contains("290742352"))
+        assertTrue(!o.providerEffective)
+    }
+
     @Test fun cancellationRethrows() {
         try {
             AiTwoPassOrchestrator.execute(true, false, ready,

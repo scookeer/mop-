@@ -125,54 +125,39 @@ object AiVmWire {
             errorStage, errorClass, errorMessage) +
         "\n" + summary
 
-    /** 成品 LE i32 argb -> RGB 0..1 交错; 尺寸不符抛
-     *  argb_unreadable 由编排回退首趟明示。 */
-    fun readArgbRgb(file: File, w: Int, h: Int): FloatArray {
-        val expect = w.toLong() * h.toLong() * 4L
-        if (!file.isFile || file.length() != expect || w <= 0 || h <= 0)
-            throw IllegalStateException("argb_unreadable")
-        val bytes = file.readBytes()
-        val out = FloatArray(w * h * 3)
-        for (i in 0 until w * h) {
-            val o = i * 4
-            out[i * 3] = (bytes[o + 2].toInt() and 0xff) / 255f
-            out[i * 3 + 1] = (bytes[o + 1].toInt() and 0xff) / 255f
-            out[i * 3 + 2] = (bytes[o].toInt() and 0xff) / 255f
-        }
-        return out
-    }
-
     /**
-     * provider: nox 分离 starless (链 A 降噪单开亦需),
-     * denoiseOn 时 denoise 只施 starless; 缩星单开
-     * denoisedFile 空、sigma 0 明示未推理。
+     * provider 流式 (OOM 修复): 首趟成品 argb 文件 mmap
+     * 堆外 -> nox tile 直写 starless 文件 -> denoiseOn
+     * 时行带累积直写 denoised 文件。整帧堆 FloatArray
+     * 零分配 (旧 readArgbRgb+noxStarless+denoiseStarless
+     * 多份 290MB 级数组为真机 OOM 根因, 已移除 App
+     * 路径)。缩星单开 denoisedFile 空、sigma 0 明示。
      */
     fun providerFiles(
         runtime: AiChainProvider.AiInferenceRuntime,
-        rgb: FloatArray, w: Int, h: Int, dir: File,
+        argbFile: File, w: Int, h: Int, dir: File,
         denoiseOn: Boolean
     ): AiTwoPassOrchestrator.ProviderFiles {
         val t0 = System.nanoTime()
-        val nox = AiChainProvider.noxStarless(rgb, w, h, runtime)
         val starless = File(dir, "ai_starless.argb")
-        AiChainProvider.writeArgbFile(nox.starlessRgb, w, h, starless)
+        val nox = AiStreamProvider.noxToFile(argbFile, starless, w, h, runtime)
+        val provider = (runtime as? OrtAiRuntime)?.lastProvider
+            ?: runtime.name
         if (!denoiseOn) {
             return AiTwoPassOrchestrator.ProviderFiles(
                 starless.absolutePath, "", 0f, 0f, false,
                 nox.tiles, (System.nanoTime() - t0) / 1_000_000,
-                provider = (runtime as? OrtAiRuntime)
-                    ?.lastProvider ?: runtime.name)
+                provider = provider)
         }
-        val den = AiChainProvider.denoiseStarless(
-            nox.starlessRgb, w, h, runtime)
         val denoised = File(dir, "ai_denoised.argb")
-        AiChainProvider.writeArgbFile(den.denoisedRgb, w, h, denoised)
+        val den = AiStreamProvider.denoiseToFile(
+            starless, denoised, w, h, runtime)
         return AiTwoPassOrchestrator.ProviderFiles(
             starless.absolutePath, denoised.absolutePath,
             den.stats.sigmaRaw, den.stats.sigma,
             den.stats.sigmaCapHit, nox.tiles + den.tiles,
             (System.nanoTime() - t0) / 1_000_000,
-            provider = (runtime as? OrtAiRuntime)
-                ?.lastProvider ?: runtime.name)
+            provider = (runtime as? OrtAiRuntime)?.lastProvider
+                ?: runtime.name)
     }
 }
