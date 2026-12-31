@@ -4,15 +4,16 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.6**（versionCode 460 / crate 6.17.5）
+当前版本：**v72.3.7**（versionCode 461 / crate 6.17.6）
 
 下载（GitHub Release，APK + 源码 zip）：
 
-https://github.com/scookeer/mop-/releases/tag/build-189-v72.3.6
+https://github.com/scookeer/mop-/releases/tag/build-190-v72.3.7
 
-> 状态如实标注：v72.3.6 已通过 Kotlin 0 error、JUnit 174 与
-> GitHub Actions #189 全绿构建（引擎未改，锚点口径不变）；
-> 本版三项（反馈本地保存、诊断弹窗/存储触顶、场景预设）**真机验证中**，
+> 状态如实标注：v72.3.7 已通过 cargo job 23、Kotlin 0 error、
+> JUnit 174、合成锚点 141200c0 与 GitHub Actions #190 全绿构建；
+> 本版两项（校准 diag 三键+平场标记、彗星文案修正）不改成片像素、
+> 不改默认，真实校准整链与彗星完整链仍待真机/真实素材验证，
 > 筛片历史系数与 AI 缩星/降噪未入本版，欢迎反馈真机问题（见文末模板）。
 
 ## 为什么做这个
@@ -78,6 +79,16 @@ https://github.com/scookeer/mop-/releases/tag/build-189-v72.3.6
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.7 更新要点
+
+- **校准 diag 补齐**：无校准帧时 dark/bias subtracted 三键常写 0，
+  新增 flat_applied 标记平场是否生效，失败/未生效不再静默缺失。
+- **彗星文案修正**：删除不存在的手动标记入口说法，自动定位失败
+  明示换一组照片重试。
+- **验证**：cargo job 23 过、Kotlin 0 error、JUnit 174 过、
+  合成锚点 md5 141200c0 不变、GitHub Actions #190 全绿。
+  不改默认、不改成片像素；真实校准/彗星链待真实素材验证。
 
 ## v72.3.6 更新要点
 
