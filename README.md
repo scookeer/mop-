@@ -6,7 +6,7 @@
 
 当前版本：**v72.3.7**（versionCode 461 / crate 6.17.6）
 
-下载（GitHub Release，APK + 源码 zip）：
+下载（GitHub Release，仅 APK）：
 
 https://github.com/scookeer/mop-/releases/tag/build-190-v72.3.7
 
