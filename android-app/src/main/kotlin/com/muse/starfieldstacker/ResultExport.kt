@@ -89,9 +89,11 @@ internal class ResultExporter(private val context: Context) {
             } catch (_: Exception) {}
             return cs.count
         } else {
+            // 批9: 旧版路径同样尊重 toDownloads (FITS 不进 Pictures)
             val dir = File(
                 Environment.getExternalStoragePublicDirectory(
-                    Environment.DIRECTORY_PICTURES
+                    if (toDownloads) Environment.DIRECTORY_DOWNLOADS
+                    else Environment.DIRECTORY_PICTURES
                 ), "StarField"
             )
             if (!dir.exists()) dir.mkdirs()

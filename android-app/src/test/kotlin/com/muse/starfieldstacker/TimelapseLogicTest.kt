@@ -309,6 +309,20 @@ class TimelapseLogicTest {
     }
 
     @Test
+    fun clampedChoicesNamedNotSilent() {
+        val bad = StarStackParameterState(choices = mapOf(
+            "tl_fps" to 9, "tl_res" to -1, "tl_stride" to 2))
+        val clamped = TimelapseRules.clampedChoices(bad)
+        assertEquals(2, clamped.size)
+        assertTrue(clamped[0].contains("tl_fps=9"))
+        assertTrue(clamped[1].contains("tl_res=-1"))
+        // 生效档与明示一致; 合法档无钳制
+        assertEquals(30, TimelapseRules.paramsFrom(bad).fps)
+        assertEquals(0, TimelapseRules.paramsFrom(bad).resTier)
+        assertTrue(TimelapseRules.clampedChoices(StarStackParameterState()).isEmpty())
+    }
+
+    @Test
     fun priorKeyIncludesContentIdentity() {
         // 残留审计: 同 uri 文件被替换 (大小或 mtime 变) 不得误命中
         val base = TimelapseRules.priorKey("uri", 1000L, 123000L, 1080, 1440)

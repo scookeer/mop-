@@ -113,8 +113,8 @@ class PanoViewModel(app: Application) : AndroidViewModel(app) {
                 if (!dir.mkdirs()) throw java.io.IOException("无法创建工作目录")
                 // 张数多时降低单张尺寸，避免内存不足 (口径与并入前一致)
                 val maxDim = PanoRules.maxDimFor(uris.size)
-                val images = ArrayList<Triple<File, Int, Int>>()
-                val rawFiles = ArrayList<File>()
+                val inputs = ArrayList<String>()
+                val tempFiles = ArrayList<File>()
                 for ((i, uri) in uris.withIndex()) {
                     if (cancelled) throw java.io.IOException("已取消")
                     post("正在读取第 ${i + 1} / ${uris.size} 张…")
@@ -125,26 +125,27 @@ class PanoViewModel(app: Application) : AndroidViewModel(app) {
                         val input = app.contentResolver.openInputStream(uri)
                             ?: throw java.io.IOException("第 ${i + 1} 张无法读取")
                         input.use { inp -> file.outputStream().use { out -> inp.copyTo(out) } }
-                        rawFiles.add(file)
+                        tempFiles.add(file)
+                        inputs.add("raw:" + file.absolutePath)
                         continue
                     }
                     val bmp = FrameIo.decodeUpright(app.contentResolver, uri, maxDim)
                         ?: throw java.io.IOException("第 ${i + 1} 张无法读取")
                     val file = File(dir, "in$i.argb")
                     FrameIo.writeBitmapArgbFile(file, bmp)
-                    images.add(Triple(file, bmp.width, bmp.height))
+                    tempFiles.add(file)
+                    inputs.add("argb:${bmp.width},${bmp.height}," + file.absolutePath)
                     bmp.recycle()
                 }
-                val kv = NativeEngine.pano(dir, images, File(dir, "pano"), object : NativeEngine.ProgressCallback {
+                val kv = NativeEngine.pano(dir, inputs, File(dir, "pano"), object : NativeEngine.ProgressCallback {
                     override fun onProgress(done: Int, total: Int, text: String): Boolean {
                         // 回调由 JNI 线程调用: post 内通知更新已自带 try/catch,
                         // 不得带着 pending exception 返回 native。
                         post(if (cancelled) "正在取消拼接…" else text, done, total)
                         return !cancelled
                     }
-                }, rawFiles, maxDim)
-                images.forEach { it.first.delete() }
-                rawFiles.forEach { it.delete() }
+                }, maxDim)
+                tempFiles.forEach { it.delete() }
                 val out = File(kv["argb_file"] ?: throw java.io.IOException("引擎没有返回结果"))
                 val w = kv["width"]?.toIntOrNull() ?: 0
                 val h = kv["height"]?.toIntOrNull() ?: 0
@@ -245,8 +246,15 @@ class PanoViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun save(png: Boolean) {
-        val (file, w, h) = result ?: return
-        val s = state.value ?: return
+        val r = result
+        if (r == null) {
+            // 无结果点保存明示, 不静默 (与堆栈 saveResult 同口径)
+            publish((state.value ?: PanoUiState()).copy(
+                status = "没有可保存的全景结果，请先完成拼接", terminal = false))
+            return
+        }
+        val (file, w, h) = r
+        val s = state.value ?: PanoUiState(canSave = true)
         if (s.busy) return
         publish(s.copy(busy = true, saving = true, status = "正在保存…", canSave = false))
         val app = getApplication<Application>()

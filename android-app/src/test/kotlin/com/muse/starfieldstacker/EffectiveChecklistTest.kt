@@ -123,7 +123,15 @@ class EffectiveChecklistTest {
 
     @Test fun packFormatReconcile() {
         assertFalse(EffectiveChecklist.packEntry(FMT_TIFF, "tif", true).notEffective)
-        assertFalse(EffectiveChecklist.packEntry(FMT_FITS, "fits", true).notEffective)
+        assertFalse(EffectiveChecklist.packEntry(FMT_FITS, "fits", true, true).notEffective)
+        // 批9: FITS 只有 lin16 时实际 fits16, 不得冒充 fits32
+        val fits16 = EffectiveChecklist.packEntry(FMT_FITS, "fits", true, false)
+        assertEquals("fits16", fits16.effective)
+        assertEquals("missing_lin32", fits16.reason)
+        // 批9: TIFF 只有浮点平面时 effective 带粒度, 文案明示非线性
+        val tiffFloat = EffectiveChecklist.packEntry(FMT_TIFF, "tif", false, false, true)
+        assertEquals("tiff16_float", tiffFloat.effective)
+        assertEquals("float_planes", tiffFloat.reason)
         assertFalse(EffectiveChecklist.packEntry(FMT_PNG, "png", false).notEffective)
         val degraded = EffectiveChecklist.packEntry(FMT_FITS, "png", false)
         assertTrue(degraded.notEffective); assertEquals("no_linear_planes", degraded.reason)
@@ -138,6 +146,21 @@ class EffectiveChecklistTest {
         assertTrue(EffectiveChecklist.reasonLabel("missing_lin16").contains("PNG 8 位"))
         val failed = EffectiveChecklist.packEntry(FMT_TIFF, "", true)
         assertTrue(failed.notEffective); assertEquals("export_failed", failed.reason)
+    }
+
+    @Test fun exportPlanDowngradeLabels() {
+        // 批9: 保存/分享共用计划, 降级文案必须明示, 不静默
+        val fitsDown = EffectiveChecklist.exportPlan(FMT_FITS, false, false, false)
+        assertEquals(FMT_PNG, fitsDown.writeFmt); assertEquals("png", fitsDown.effective)
+        assertEquals("no_linear_planes", fitsDown.reason)
+        assertTrue(fitsDown.label.contains("FITS 已降级"))
+        val fits32 = EffectiveChecklist.exportPlan(FMT_FITS, true, true, false)
+        assertEquals("fits32", fits32.effective); assertEquals("", fits32.reason)
+        val tiffNone = EffectiveChecklist.exportPlan(FMT_TIFF, false, false, false)
+        assertEquals("0", tiffNone.effective)
+        assertEquals("no_linear_planes", tiffNone.reason)
+        val png16Down = EffectiveChecklist.exportPlan(FMT_PNG16, false, false, false)
+        assertTrue(png16Down.label.contains("已降级"))
     }
 
     @Test fun videoEntryTriples() {
@@ -170,6 +193,14 @@ class EffectiveChecklistTest {
         assertEquals(StarStackParameterState.defaultOptions, reset.options)
         assertEquals(StarStackParameterState.defaultChoices, reset.choices)
         assertTrue(EffectiveChecklist.dangerItems(reset, 10, 10, 10, null, false).isEmpty())
+        // 批8: gradient 强档只在档位真施加时警告
+        val gradStrong = StarStackParameterState().withChoice("gradient_level", 2)
+        assertFalse(EffectiveChecklist.dangerItems(gradStrong, 10, 10, 10, null, false)
+            .any { it.label.contains("去光污染强档") }) // 默认地景档位未施加
+        val skyStrong = gradStrong.copy(mode = PhotographyMode.SKY.workflowId)
+            .withBoolean("tone_deepsky", false)
+        assertTrue(EffectiveChecklist.dangerItems(skyStrong, 10, 10, 10, null, false)
+            .any { it.label.contains("去光污染强档") })
         assertTrue(EffectiveChecklist.maskWeightBlocksStart(0f, true))
         assertFalse(EffectiveChecklist.maskWeightBlocksStart(0.5f, true))
         assertFalse(EffectiveChecklist.maskWeightBlocksStart(0f, false))

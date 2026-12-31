@@ -1191,8 +1191,12 @@ SectionCard("参数") {
         }
         if (selectedMode.supportsRawFrameQuality) {
             ToggleRow("单通道色度离群保护", "clip_chroma_guard", state, onBooleanOption,
-                description = "开：σ 截断时额外拦截只在单个颜色通道出现的离群像素，防纯色热噪点与彩色频闪灯绕过亮度裁剪（默认开）；关：只按亮度裁剪，真实彩色瞬变保留更全但彩色噪点可能漏入。",
-                enabled = !locked)
+                description = if (state.options["purity"] == true)
+                    "开：σ 截断时额外拦截只在单个颜色通道出现的离群像素，防纯色热噪点与彩色频闪灯绕过亮度裁剪（默认开）；关：只按亮度裁剪，真实彩色瞬变保留更全但彩色噪点可能漏入。"
+                    else "纯净降噪已关：σ 截断不执行，本保护本趟不生效、不可调；开纯净降噪后可调。",
+                warning = if (state.options["purity"] != true)
+                    "纯净降噪已关，本保护本趟不生效。" else null,
+                enabled = !locked && state.options["purity"] == true)
             ToggleRow("自动剔除劣质帧", "quality_reject", state, onBooleanOption,
                 description = "开：自动去掉云遮、抖动等质量差的帧（RAW）；关：所有帧都参与，坏帧会拉低成片。",
                 enabled = !locked)
@@ -1233,17 +1237,25 @@ SectionCard("参数") {
             // 强度档不施加: 禁用并标注, 非深空不变 (不放行 glow)。
             val deepskyGlowSkipped = selectedMode.supportsDeepsky &&
                 (state.options["tone_deepsky"] ?: true)
+            // 地景线性梯度去除不消费强度档 (批8实测 0/2 档像素同值):
+            // 禁用并标注, 不让档位假生效。
+            val landscapeLevelUnused = selectedMode == PhotographyMode.LANDSCAPE
             ChoiceRow("去光污染强度", "gradient_level", listOf("轻", "标准", "强"), state, onChoiceOption,
-                description = if (deepskyGlowSkipped)
-                    "深空档已跳过天光 glow 减除（防弱星云被当背景扣除），强度档不施加、不可调；只做粗网格拉平。关深空档调性后可调。"
-                else "轻：只压明显光晕；标准：均衡；强：压得最平，但可能连弥散的弱星云一起压淡。",
+                description = when {
+                    deepskyGlowSkipped ->
+                        "深空档已跳过天光 glow 减除（防弱星云被当背景扣除），强度档不施加、不可调；只做粗网格拉平。关深空档调性后可调。"
+                    landscapeLevelUnused ->
+                        "地景模式走线性域梯度去除，不消费强度档，本档位不施加、不可调；纯天空/流星/彗星模式可调。"
+                    else -> "轻：只做粗网格拉平；标准：均衡减除天光；强：压得最平，但可能连弥散的弱星云一起压淡。"
+                },
                 warning = when {
                     deepskyGlowSkipped -> "深空档 glow 减除已跳过，本档位本趟不生效。"
+                    landscapeLevelUnused -> "地景模式强度档不施加，本档位本趟不生效。"
                     (state.choices["gradient_level"] ?: 1) == 2 ->
                         "强档可能压淡弥散星云与银河暗部，目标变淡时请改回标准。"
                     else -> null
                 },
-                enabled = !locked && !deepskyGlowSkipped)
+                enabled = !locked && !deepskyGlowSkipped && !landscapeLevelUnused)
         }
         if (selectedMode.supportsDeepsky) {
             ToggleRow("深空档调性（弱星云拉伸）", "tone_deepsky", state, onBooleanOption,
@@ -1295,7 +1307,7 @@ SectionCard("参数") {
 
     ParamGroup("输出", "成片格式与位深",
         outputExpanded, { outputExpanded = it }) {
-        ChoiceRow("输出格式", "format", listOf("JPG", "PNG", "TIFF 16 位", "PNG 16 位", "FITS 16 位"), state, onChoiceOption,
+        ChoiceRow("输出格式", "format", listOf("JPG", "PNG", "TIFF 16 位", "PNG 16 位", "FITS"), state, onChoiceOption,
             description = "JPG 体积小、可直接分享；PNG 无损；TIFF/PNG 16 位与 FITS 保留更多位深，适合后期软件再处理，文件也更大。",
             enabled = !locked)
     }

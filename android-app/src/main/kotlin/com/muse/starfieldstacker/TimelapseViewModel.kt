@@ -253,8 +253,13 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 保存 MP4 到相册 Movies/StarField; 失败明示原因。 */
     fun save() {
-        val file = resultFile ?: return
-        val s = state.value ?: return
+        val file = resultFile
+        if (file == null) {
+            publish((state.value ?: TimelapseUiState()).copy(
+                status = "没有可保存的延时视频，请先完成合成", terminal = false))
+            return
+        }
+        val s = state.value ?: TimelapseUiState(canSave = true)
         if (s.busy) return
         publish(s.copy(busy = true, saving = true, status = "正在保存…", canSave = false))
         val app = getApplication<Application>()

@@ -93,6 +93,24 @@ object TimelapseRules {
     fun priorCacheHit(key: String, lastKey: String?, hasPrior: Boolean): Boolean =
         key.isNotEmpty() && key == lastKey && hasPrior
 
+    /**
+     * 档位钳制明示: 持久化 choices 越界 (旧版残留/损坏) 时 paramsFrom
+     * 会钳到最近档, 此处列出被钳的键与原值→生效值, 调用方记 diag,
+     * 不静默改档。无钳制返回空列表。
+     */
+    fun clampedChoices(state: StarStackParameterState): List<String> {
+        val out = ArrayList<String>()
+        fun check(key: String, def: Int, options: List<Int>) {
+            val raw = state.choices[key] ?: return
+            val eff = raw.coerceIn(options.indices)
+            if (eff != raw) out += "$key=$raw→${options[eff]}(档$eff)"
+        }
+        check("tl_fps", 1, FPS_OPTIONS)
+        check("tl_res", 1, RES_LABELS.indices.toList())
+        check("tl_stride", 0, STRIDE_OPTIONS)
+        return out
+    }
+
     /** 抽帧后输出帧数 (下标 0, stride, 2*stride, ...)。 */
     fun outputCount(selectedCount: Int, stride: Int): Int =
         if (selectedCount <= 0) 0 else (selectedCount - 1) / max(1, stride) + 1

@@ -184,6 +184,9 @@ class WizardLogicTest {
         // 单张长边封顶与并入前下发口径一致: >6 张 2048, 否则 4096
         assertEquals(4096, PanoRules.maxDimFor(6))
         assertEquals(2048, PanoRules.maxDimFor(7))
+        // 选图追加超上限提醒 (与延时同口径, 未超不提醒)
+        assertEquals(null, PanoRules.overLimitNotice(12))
+        assertTrue(PanoRules.overLimitNotice(13)!!.contains("上限 12"))
     }
 
     @Test fun panoStageMappingFromExistingProgressText() {

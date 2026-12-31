@@ -2144,6 +2144,17 @@ mod semantic_v2_tests {
     }
 
     #[test]
+    fn paint_fits_portrait_landscape_direction() {
+        // 批9: 竖拍涂抹 (48x64) 只能套竖拍画面, 横拍 (64x48) 必须判不一致
+        let portrait = MaskPaint { w: 48, h: 64, cells: vec![0u8; 48 * 64], format: 2, weight: 1.0 };
+        assert!(portrait.fits(48, 64));
+        assert!(!portrait.fits(64, 48));
+        let landscape = MaskPaint { w: 64, h: 48, cells: vec![0u8; 64 * 48], format: 2, weight: 1.0 };
+        assert!(landscape.fits(64, 48));
+        assert!(!landscape.fits(48, 64));
+    }
+
+    #[test]
     fn strength_calibration_default_is_full() {
         assert_eq!(semantic_strength(0.35), 1.0);
         assert_eq!(semantic_strength(0.0), 0.0);

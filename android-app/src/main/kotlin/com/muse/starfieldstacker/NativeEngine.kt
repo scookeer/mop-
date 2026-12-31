@@ -398,7 +398,8 @@ class NativeEngine {
             }
             if (o.threads > 0) sb.append("threads=").append(o.threads).append('\n')
             if (o.threadsDecode > 0) sb.append("threads_decode=").append(o.threadsDecode).append('\n')
-            if (o.interpCubic) sb.append("interp_cubic=1\n")
+            // interp_cubic 旧键不再由 App 下发 (批8清残留): 无 UI 入口的
+            // 旧快照值不得覆盖分模式默认核; 引擎 spec 旧键兼容保留主机 A/B。
             sb.append("chroma_nr=").append(o.chromaNr.coerceIn(0, 3)).append('\n')
             // 静默防线: 只开时写的开关改恒写 0/1 (norm_bg 除外:
             // 引擎默认恒开, 写 0 会改像素破锚; 关时保持缺席,
@@ -680,16 +681,15 @@ class NativeEngine {
         @JvmStatic
         @Throws(IOException::class)
         fun pano(
-            workDir: File, images: List<Triple<File, Int, Int>>, outPrefix: File, cb: ProgressCallback?,
-            rawFiles: List<File> = emptyList(), maxDim: Int = 4096
+            workDir: File, inputs: List<String>, outPrefix: File, cb: ProgressCallback?,
+            maxDim: Int = 4096
         ): Map<String, String> {
+            // inputs 逐项即选图顺序: "raw:<路径>" / "argb:<宽>,<高>,<路径>",
+            // RAW/JPG 混排不打乱相邻重叠关系; pano_max_dim 恒写明示档位。
             val spec = StringBuilder("job=pano\n")
-            for (f in rawFiles) {
-                spec.append("image_raw=").append(f.absolutePath).append('\n')
-            }
-            if (rawFiles.isNotEmpty()) spec.append("pano_max_dim=").append(maxDim).append('\n')
-            for ((file, w, h) in images) {
-                spec.append("image=").append(w).append(',').append(h).append(',').append(file.absolutePath).append('\n')
+            spec.append("pano_max_dim=").append(maxDim).append('\n')
+            for (input in inputs) {
+                spec.append("pano_input=").append(input).append('\n')
             }
             spec.append("out_prefix=").append(outPrefix.absolutePath).append('\n')
             return runJobSpec(workDir, spec.toString(), cb)
@@ -705,7 +705,7 @@ class NativeEngine {
             paintFormat: Int = 1, paintWeight: Float = 1f,
             semanticFile: File? = null, semanticW: Int = 0, semanticH: Int = 0,
             semanticWeight: Float = 0.35f // v68.28: 全链统一 0.35 (旧 0.55)
-        ) {
+        ): Map<String, String> {
             val spec = "job=mask_render\n" +
                 "model_file=${modelFile.absolutePath}\n" +
                 "base_argb_file=${baseArgbFile.absolutePath}\n" +
@@ -719,7 +719,7 @@ class NativeEngine {
                     "semantic_mask_file=${semanticFile.absolutePath}\n" +
                     "semantic_mask_w=$semanticW\nsemantic_mask_h=$semanticH\n" +
                     "semantic_weight=$semanticWeight\n" else "")
-            runJobSpec(workDir, spec, null)
+            return runJobSpec(workDir, spec, null)
         }
 
         private fun parseTrails(text: String?): List<Trail> {
@@ -895,8 +895,6 @@ class NativeEngine {
         @JvmField var maskPaintWeight: Float = 1f
         @JvmField var threads: Int = 0
         @JvmField var threadsDecode: Int = 0
-        /** 重采样核旧键: true 写 interp_cubic=1; 现行恒 false 不写键, 引擎按 v70 策略 A 分模式默认 (深空 lanczos3/其余 bilinear), summary 明示实际核。 */
-        @JvmField var interpCubic: Boolean = false
         /** 彩噪：色度收缩档位 0=标准(现行基线) 1/2/3=渐强（仅 RAW 线性管线）。 */
         @JvmField var chromaNr: Int = 0
         /** 帧质量：自动剔除云遮/失焦/抖动帧（仅 RAW 线性管线）。 */

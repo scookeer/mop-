@@ -205,7 +205,7 @@ object TrailVideoGenerator {
         onProgress: (done: Int, total: Int) -> Unit
     ): Outcome {
         val frames = result.growthFrames
-        if (frames in 1..9) {
+        if (frames < 10) {
             throw IOException("星轨帧数太少（$frames 帧），生长视频至少需要 10 帧")
         }
         val growthPath = result.growthFile

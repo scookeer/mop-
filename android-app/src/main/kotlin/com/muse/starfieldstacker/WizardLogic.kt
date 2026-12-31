@@ -313,6 +313,12 @@ object PanoRules {
         else -> null
     }
 
+    /** 选图追加后超上限提醒; 未超返回 null (与延时提醒同口径)。 */
+    fun overLimitNotice(count: Int): String? =
+        if (count > MAX_FRAMES)
+            "注意：全景上限 $MAX_FRAMES 张，当前 $count 张，超出将明确报错，请删减。"
+        else null
+
     /** 单张长边封顶 (与 PanoViewModel 下发 maxDim 同口径)。 */
     fun maxDimFor(count: Int): Int = if (count > 6) 2048 else 4096
 }

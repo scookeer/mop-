@@ -589,7 +589,6 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             "maskPaintWeight" to opt.maskPaintWeight.toString(),
             "threads" to opt.threads.toString(),
             "threadsDecode" to opt.threadsDecode.toString(),
-            "interpCubic" to opt.interpCubic.toString(),
             "chromaNr" to opt.chromaNr.toString(),
             "qualityReject" to opt.qualityReject.toString(),
             "qualityWeight" to opt.qualityWeight.toString(),
@@ -725,7 +724,7 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             maskPaintWeight = (v["maskPaintWeight"]?.toFloatOrNull() ?: 1f).coerceIn(0f, 1f)
             threads = int("threads").coerceIn(0, 16)
             threadsDecode = int("threadsDecode").coerceIn(0, 16)
-            interpCubic = bool("interpCubic")
+            // 旧快照 interpCubic 键忽略 (批8): 无 UI 入口, 不得恢复后覆盖默认核
             chromaNr = int("chromaNr").coerceIn(0, 3)
             qualityReject = bool("qualityReject")
             qualityWeight = bool("qualityWeight")

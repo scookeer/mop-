@@ -71,6 +71,14 @@ object EffectiveChecklist {
         "not_applied" -> "请求未应用"
         "frames_present_not_applied" -> "校准帧在场但未应用"
         "cfa_not_applied_legacy_fallback" -> "CFA 未应用，回退 legacy 路径"
+        "purity_off" -> "纯净降噪已关，σ 截断不执行"
+        "deepsky_glow_skipped" -> "深空档跳过天光减除，强度档未施加"
+        "landscape_level_not_applied" -> "地景线性梯度去除不消费强度档"
+        "gradient_off" -> "去光污染已关"
+        "sky_flatten_off" -> "天空拉平已关"
+        "coarse_only" -> "轻档只做粗网格拉平"
+        "legacy_spec_key" -> "旧键 interp_cubic 指定（主机兼容）"
+        "drizzle_kernel_replaces_warp" -> "drizzle 核替代重采样核"
         else -> reason
     }
 
@@ -394,29 +402,75 @@ object EffectiveChecklist {
         FMT_FITS -> "fits"; else -> "jpg"
     }
 
+    /** 导出计划: 选格式+现有平面 -> 实际写出格式/位深/降级原因/用户文案。
+     *  保存与分享共用同一口径, 降级不得只落 diag、文案必须明示 (批9)。 */
+    data class ExportPlan(
+        val writeFmt: Int, val requested: String, val effective: String,
+        val reason: String, val label: String, val ext: String
+    )
+
+    fun exportPlan(
+        requestedFmt: Int, hasLin16: Boolean, hasLin32: Boolean, hasFloat: Boolean
+    ): ExportPlan {
+        val requested = formatName(requestedFmt)
+        return when (requestedFmt) {
+            FMT_PNG -> ExportPlan(FMT_PNG, requested, "png", "", "PNG（无损）", ".png")
+            FMT_TIFF -> when {
+                hasLin16 -> ExportPlan(FMT_TIFF, requested, "tiff16", "",
+                    "TIFF 16 位（线性）", ".tif")
+                hasFloat -> ExportPlan(FMT_TIFF, requested, "tiff16_float",
+                    "float_planes", "TIFF 16 位（浮点平面，非线性）", ".tif")
+                else -> ExportPlan(FMT_TIFF, requested, "0", "no_linear_planes",
+                    "TIFF（无线性/浮点平面，无法导出）", ".tif")
+            }
+            FMT_PNG16 -> if (hasLin16)
+                ExportPlan(FMT_PNG16, requested, "png16", "", "PNG 16 位（成品）", ".png")
+            else ExportPlan(FMT_PNG16, requested, "png", "missing_lin16",
+                "PNG 8 位（无 lin16，16 位已降级）", ".png")
+            FMT_FITS -> when {
+                hasLin32 -> ExportPlan(FMT_FITS, requested, "fits32", "",
+                    "FITS 32 位浮点（线性）", ".fits")
+                hasLin16 -> ExportPlan(FMT_FITS, requested, "fits16", "missing_lin32",
+                    "FITS 16 位（线性，无 32 位平面）", ".fits")
+                else -> ExportPlan(FMT_PNG, requested, "png", "no_linear_planes",
+                    "PNG 8 位（无线性平面，FITS 已降级）", ".png")
+            }
+            else -> ExportPlan(FMT_JPG, requested, "jpg", "", "JPG", ".jpg")
+        }
+    }
+
     /**
      * 选格式 -> 实际产出清单对账。produced 为实际写出的主文件
-     * 扩展名 (小写无点); 空 = 未产出。
+     * 扩展名 (小写无点); 空 = 未产出。effective 带位深粒度
+     * (tiff16/tiff16_float/png16/fits32/fits16), 不得按 requested
+     * 映射掩盖降级 (批4/批9)。
      */
-    fun packEntry(requestedFmt: Int, producedExt: String, hasLinearPlanes: Boolean): Entry {
-        val requested = formatName(requestedFmt)
-        // PNG16 无 lin16 时 writeByFormat 实际写 PNG 8 位: effective
-        // 必须如实报 png, 不得按 requested 映射回 png16 静默掩盖降级。
-        val effective = when (producedExt.lowercase()) {
-            "tif", "tiff" -> "tiff"; "fits", "fit" -> "fits"
-            "png" -> if (requested == "png16" && hasLinearPlanes) "png16" else "png"
-            "jpg", "jpeg" -> "jpg"; "" -> "0"; else -> producedExt.lowercase()
+    fun packEntry(
+        requestedFmt: Int, producedExt: String, hasLinearPlanes: Boolean,
+        hasLin32: Boolean = false, hasFloat: Boolean = false
+    ): Entry {
+        val plan = exportPlan(requestedFmt, hasLinearPlanes, hasLin32, hasFloat)
+        // 批9: 无降级时 requested 用粒度名 (tiff16/fits32), 与 effective 同口径,
+        // 不因粒度改名误报未生效; 有降级时 requested 保留原格式名对账
+        val requested = if (plan.reason.isEmpty()) plan.effective else formatName(requestedFmt)
+        val produced = producedExt.lowercase()
+        val effective = when {
+            produced.isEmpty() -> "0"
+            produced == plan.ext.removePrefix(".") ||
+                (produced == "tiff" && plan.ext == ".tif") ||
+                (produced == "jpeg" && plan.ext == ".jpg") -> plan.effective
+            produced == "png" -> "png"
+            produced == "tif" || produced == "tiff" -> "tiff"
+            produced == "fits" || produced == "fit" -> "fits"
+            produced == "jpg" || produced == "jpeg" -> "jpg"
+            else -> produced
         }
         val reason = when {
-            effective == requested -> ""
             effective == "0" -> "export_failed"
-            requested == "png16" && effective == "png" && !hasLinearPlanes ->
-                "missing_lin16"
-            !hasLinearPlanes -> "no_linear_planes"
+            effective == plan.effective -> plan.reason
             else -> "export_failed"
         }
-        val detail = if (reason == "missing_lin16")
-            "主文件 .$producedExt（8 位，16 位已降级）" else "主文件 .$producedExt"
+        val detail = "主文件 .$producedExt（${plan.label}）"
         return Entry("pack_format", "打包格式", requested, effective, reason, detail)
     }
 
@@ -469,7 +523,12 @@ object EffectiveChecklist {
             out += DangerItem("yellow", "纯净天空已关", "彩噪/频闪保护减弱（默认开）")
         if (o["meteor"] == false)
             out += DangerItem("yellow", "流星融合已关", "流星/轨迹不保留（默认开）")
-        if ((c["gradient_level"] ?: 1) == 2)
+        // 强档只在档位真施加时警告 (批8): 去光污染关/地景/深空
+        // 档位未施加, 不误报危险。
+        if ((c["gradient_level"] ?: 1) == 2 && o["gradient"] == true &&
+            state.mode != PhotographyMode.LANDSCAPE.workflowId &&
+            !(state.mode == PhotographyMode.SKY.workflowId &&
+                (o["tone_deepsky"] ?: true)))
             out += DangerItem("yellow", "去光污染强档", "可能吃暗弱星云（默认标准档）")
         if ((c["denoise_level"] ?: 0) == 2)
             out += DangerItem("yellow", "降噪强档", "可能抹弱星细节（默认轻档）")

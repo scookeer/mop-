@@ -218,6 +218,7 @@ class MainActivity : ComponentActivity() {
 
     // 蒙版预览状态 (预览分辨率下估计)
     private var maskBaseBitmap: Bitmap? = null      // 预览用底图 (已缩放)
+    private var paintIgnoredNote: String = ""        // 批9: 涂抹方向不一致明示
     private var maskModelFile: File? = null    // 预览分辨率的蒙版模型 (Rust 引擎模型文件)
     @Volatile private var maskBusy = false
     private val maskPaint = MaskPaintStore()
@@ -1022,24 +1023,21 @@ class MainActivity : ComponentActivity() {
                 // 产物: 按所选格式出主文件 (与保存到相册同一 exporter
                 // 路径; FITS 无 16 位平面时同 doSave 降级 PNG)。
                 // 选 PNG16 时主文件即 PNG16, 不再重复塞一份。
-                val fmt = if (resultFormat == FMT_FITS && res.lin16R == null) {
-                    FMT_PNG
+                // 批9: 保存/分享共用导出计划 (降级文案/位深粒度同口径)
+                val plan = EffectiveChecklist.exportPlan(
+                    resultFormat, res.lin16R != null, res.lin32R != null,
+                    res.floatR != null)
+                val fmt = plan.writeFmt
+                val main = File(shareDir, "starfield_$runId${plan.ext}")
+                // 批9: 不复用旧主文件 (同 runId 改格式/旧残留会冒充本趟产出),
+                // 且必须看 writeByFormat 返回值, 失败删半截并明示。
+                if (main.exists()) main.delete()
+                val wroteMain = java.io.FileOutputStream(main).use { os ->
+                    exporter.writeByFormat(os, fmt, resultBitmap, res)
+                }
+                if (!wroteMain || !main.exists() || main.length() == 0L) {
+                    if (main.exists()) main.delete()
                 } else {
-                    resultFormat
-                }
-                val ext = when (fmt) {
-                    FMT_TIFF -> ".tif"
-                    FMT_JPG -> ".jpg"
-                    FMT_FITS -> ".fits"
-                    else -> ".png"
-                }
-                val main = File(shareDir, "starfield_$runId$ext")
-                if (!main.exists()) {
-                    java.io.FileOutputStream(main).use { os ->
-                        exporter.writeByFormat(os, fmt, resultBitmap, res)
-                    }
-                }
-                if (main.exists() && main.length() > 0) {
                     files.add(main)
                     names.add(main.name)
                 }
@@ -1047,7 +1045,7 @@ class MainActivity : ComponentActivity() {
                 val packEntry = EffectiveChecklist.packEntry(
                     resultFormat,
                     if (main.exists() && main.length() > 0) main.extension else "",
-                    res.lin16R != null)
+                    res.lin16R != null, res.lin32R != null, res.floatR != null)
                 DiagDump.appendNote(
                     "pack_format_requested=${packEntry.requested} " +
                         "pack_format_effective=${packEntry.effective} " +
@@ -1057,12 +1055,11 @@ class MainActivity : ComponentActivity() {
                 val argb = res.argbFile
                 if (fmt != FMT_JPG && argb != null && File(argb).exists()) {
                     val view = File(shareDir, "starfield_${runId}_view.jpg")
-                    if (!view.exists()) {
-                        java.io.FileOutputStream(view).use { os ->
-                            exporter.writeToneJpg(os, res)
-                        }
+                    if (view.exists()) view.delete()
+                    val wroteView = java.io.FileOutputStream(view).use { os ->
+                        exporter.writeToneJpg(os, res)
                     }
-                    if (view.exists()) {
+                    if (wroteView && view.exists() && view.length() > 0) {
                         files.add(view)
                         names.add(view.name)
                     }
@@ -1136,8 +1133,12 @@ class MainActivity : ComponentActivity() {
                 // 在分享框弹出前就位, 用户返回界面即可见; 不再用与
                 // 分享框时序冲突的瞬态 Toast 回报成功 (run15 实测未见)。
                 // PNG16 降级明示进常驻状态行, 不只落 diag
-                val packNote = if (packEntry.reason == "missing_lin16")
-                    "（PNG 16 位无 lin16，已降级为 PNG 8 位）" else ""
+                val packNote = when {
+                    packEntry.effective == "0" ->
+                        "（主文件导出失败：${plan.label}，打包内仅文本/预览）"
+                    packEntry.reason.isNotEmpty() -> "（${plan.label}）"
+                    else -> ""
+                }
                 val shareStatus = (if (savedToDownloads)
                     "打包已保存到 Download/" + zip.name + "（" +
                         SimpleDateFormat("HH:mm", Locale.US).format(Date()) + "）"
@@ -1878,6 +1879,7 @@ class MainActivity : ComponentActivity() {
                     if (isTimelapseMode() && selected.size > TimelapseRules.MAX_FRAMES) {
                         append("注意：延时上限 ${TimelapseRules.MAX_FRAMES} 张，当前 ${selected.size} 张，超出将明确报错，请删减。")
                     }
+                    if (isPanoMode()) PanoRules.overLimitNotice(selected.size)?.let { append(it) }
                 }, clearPaint = false)
                 CrashLog.mark("文件夹导入：新增 ${result.added}，共 ${selected.size} 张")
             }
@@ -2097,6 +2099,7 @@ class MainActivity : ComponentActivity() {
                 if (isTimelapseMode() && selected.size > TimelapseRules.MAX_FRAMES) {
                     append("注意：延时上限 ${TimelapseRules.MAX_FRAMES} 张，当前 ${selected.size} 张，超出部分处理时将明确报错，请删减。")
                 }
+                if (isPanoMode()) PanoRules.overLimitNotice(selected.size)?.let { append(it) }
             }, clearPaint = false)
             CrashLog.mark("追加选图返回：新增 ${result.added}，共 ${selected.size} 张")
             return
@@ -2586,12 +2589,17 @@ class MainActivity : ComponentActivity() {
             aiActive = lastSemanticFile != null && lastSemanticW > 0 && lastSemanticH > 0
             val maskFile = File(workDir, "mask-preview.f32")
             CrashLog.mark("蒙版渲染：调用 native maskRender 前 (ai=$aiActive)")
-            NativeEngine.maskRender(
+            val renderKv = NativeEngine.maskRender(
                 workDir, model, argbFile, w, h, offsetPx, maskFile,
                 maskPaint.file, maskPaint.width, maskPaint.height,
                 maskPaint.format, maskPaint.weight,
                 lastSemanticFile, lastSemanticW, lastSemanticH, SEMANTIC_WEIGHT
             )
+            if (renderKv["mask_paint_ignored"] == "1") {
+                paintIgnoredNote = "（涂抹方向与画面不一致，已忽略）"
+            } else {
+                paintIgnoredNote = ""
+            }
             CrashLog.mark("蒙版渲染：maskRender 返回")
             MaskFiles.readFloats(maskFile, w * h)
         } catch (e: Exception) {
@@ -2609,7 +2617,8 @@ class MainActivity : ComponentActivity() {
         }
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(px, 0, w, 0, 0, w, h)
-        val statusTag = if (aiActive) "AI+DP 混合识别已启用" else "DP 山脊识别（AI 未加载）"
+        val statusTag = (if (aiActive) "AI+DP 混合识别已启用" else "DP 山脊识别（AI 未加载）") +
+            paintIgnoredNote
         composeUiState.value = composeUiState.value.copy(
             maskPreviewBitmap = out,
             maskInfoText = statusTag
@@ -2837,6 +2846,9 @@ class MainActivity : ComponentActivity() {
             return
         }
         val params = TimelapseRules.paramsFrom(parameterState)
+        TimelapseRules.clampedChoices(parameterState).takeIf { it.isNotEmpty() }?.let {
+            CrashLog.mark("延时档位钳制明示：" + it.joinToString(" "))
+        }
         val block = TimelapseRules.startBlockReason(selected.size, params)
         if (block != null) {
             Toast.makeText(this, block, Toast.LENGTH_LONG).show()
@@ -2982,8 +2994,8 @@ class MainActivity : ComponentActivity() {
         opt.meteorEnhanceRequested = effective.meteorEnhanceRequested
         opt.drizzleRequestedScale = effective.drizzleRequestedScale
         opt.purity = parameterState.options["purity"] ?: false
-        // interpCubic 不再由界面状态下发 (幽灵参数已清): 保持 Options 默认
-        // false, NativeEngine 不写 interp_cubic 键, 引擎按模式取默认
+        // interp_cubic 不再由界面/快照下发 (批8残留链已清): NativeEngine
+        // 不写旧键, 引擎按模式取默认
         // (v70 策略 A: 深空档 lanczos3、地景/纯天空非深空档 bilinear;
         // 实际核由引擎 summary/diag interp_kernel 明示)。
         opt.chromaNr = if ((parameterState.choices["chroma_nr"] ?: 0) > 0) 2 else 0
@@ -3338,8 +3350,12 @@ class MainActivity : ComponentActivity() {
     private fun doSave() {
         val bmp = resultBitmap
         val res = lastResult
-        // FITS 只在 RAW 线性管线有 16 位平面；否则降级为 PNG 8 位（与 PNG16 的降级一致）
-        val fmt = if (resultFormat == FMT_FITS && res?.lin16R == null) FMT_PNG else resultFormat
+        // 批9: 与分享共用导出计划; FITS 无线性平面降级 PNG 必须在
+        // 保存文案明示, 不得只写「PNG（无损）」静默降级。
+        val plan = EffectiveChecklist.exportPlan(
+            resultFormat, res?.lin16R != null, res?.lin32R != null,
+            res?.floatR != null)
+        val fmt = plan.writeFmt
         // v3.0.7-diag3: 保存前先验产物归属 (REPORT §14: 旧版曾把上一趟
         // lin16 平面写成新 PNG)。校验不过明确报错、不写任何文件, 并把
         // 原因记进诊断记录, 方便随记录一并发回。
@@ -3355,21 +3371,11 @@ class MainActivity : ComponentActivity() {
         }
         // v3.0.3: 大栈线程 (32MB), 保存时 16 位导出也会调原生
         Thread(null, Runnable {
-            val ext = if (fmt == FMT_TIFF) ".tif" else if (fmt == FMT_JPG) ".jpg"
-            else if (fmt == FMT_FITS) ".fits" else ".png"
+            val ext = plan.ext
             val mime = if (fmt == FMT_TIFF) "image/tiff"
             else if (fmt == FMT_JPG) "image/jpeg"
             else if (fmt == FMT_FITS) "image/fits" else "image/png"
-            val fmtName = when {
-                fmt == FMT_PNG -> "PNG（无损）"
-                fmt == FMT_TIFF -> "TIFF 16 位（线性）"
-                fmt == FMT_FITS -> "FITS 32 位浮点（线性）"
-                fmt == FMT_PNG16 ->
-                    // 与 writeByFormat 同口径: 有 lin16 才真是 16 位
-                    if (res != null && res.lin16R != null) "PNG 16 位（成品）"
-                    else "PNG 8 位（无 lin16，16 位已降级）"
-                else -> "JPG"
-            }
+            val fmtName = plan.label
             val name = "starfield_" +
                 SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ext
             var bytes = -1L
@@ -3395,6 +3401,10 @@ class MainActivity : ComponentActivity() {
                         companionName = cn
                     } catch (th2: Throwable) {
                         companionName = null
+                        try {
+                            DiagDump.appendNote("调性成品附带保存失败：" + th2)
+                        } catch (ignored: Throwable) {
+                        }
                     }
                 }
 

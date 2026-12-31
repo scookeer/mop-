@@ -86,6 +86,20 @@ class TrailVideoLogicTest {
     }
 
     @Test
+    fun starTrailZeroFramesExplicitNotFakeEffective() {
+        // growth_frames=0 (非星轨趟缺省) 不得绕过 <10 门假生效
+        val r = NativeEngine.Result()
+        r.growthFrames = 0
+        try {
+            TrailVideoGenerator.generateStarTrailVideo(
+                r, java.io.File("/tmp/never.mp4"), { false }) { _, _ -> }
+            org.junit.Assert.fail("应明示帧数太少")
+        } catch (e: java.io.IOException) {
+            assertTrue(e.message!!.contains("至少需要 10 帧"))
+        }
+    }
+
+    @Test
     fun consecutiveRenderNoStateLeak() {
         // 同一渲染器连跑两次/切换策略: 输出只取决于入参
         val base = IntArray(16) { 0xFF101010.toInt() }

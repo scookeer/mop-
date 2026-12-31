@@ -127,7 +127,7 @@ pub fn parse_spec(text: &str) -> Spec {
             }
         }
         if let Some((k, v)) = line.split_once('=') {
-            if k.starts_with("calib_") || k.starts_with("excl_") || k == "image" || k == "image_raw" {
+            if k.starts_with("calib_") || k.starts_with("excl_") || k == "image" || k == "image_raw" || k == "pano_input" {
                 let e = kv.entry(k.to_string()).or_insert_with(String::new);
                 if !e.is_empty() {
                     e.push('\n');
@@ -725,6 +725,51 @@ fn set_effective_triples(spec: &Spec, result: &mut JobResult) {
                 else { "no_trusted_trails" }
             } else { "" });
     }
+    // 开关残留三件套 (批8): clip/gradient 此前只有 summary
+    // 文本, 无结构化对账; 无效场景 (纯净关/深空/地景/去光
+    // 污染关) 像素同值须 reason 明示, 不假生效。
+    {
+        let req = spec.get_bool("clip_chroma_guard", true);
+        let applied = get(result, "clip_applied").as_deref() == Some("1");
+        result.set("clip_chroma_guard_requested", b(req));
+        result.set("clip_chroma_guard_effective", b(req && applied));
+        result.set("clip_chroma_guard_reason",
+            if req && !applied {
+                if !spec.get_bool("purity", true) { "purity_off" } else { "not_applied" }
+            } else { "" });
+    }
+    {
+        // effective = 实际施加的 glow 强度档; -1 = 档位未施加
+        // (只做粗网格/地景线性梯度/去光污染关), reason 区分。
+        let level = spec.get_i32("gradient_level", 1).clamp(0, 2);
+        let mode = spec.get_i32("mode", 0);
+        let (eff, reason): (i64, &str) =
+            if !spec.get_bool("remove_gradient", true) { (-1, "gradient_off") }
+            else if mode == 0 { (-1, "landscape_level_not_applied") }
+            else if mode == 2 { (-1, "mode_not_applied") }
+            else if !spec.get_bool("sky_flatten", true) { (-1, "sky_flatten_off") }
+            else if spec.get_bool("tone_deepsky", false) && level >= 1
+                && std::env::var("SF_DEEPSKY_GLOW").map(|v| v != "1").unwrap_or(true) {
+                (-1, "deepsky_glow_skipped")
+            } else if level == 0 { (0, "coarse_only") }
+            else { (level as i64, "") };
+        result.set_i64("gradient_level_requested", level as i64);
+        result.set_i64("gradient_level_effective", eff);
+        result.set("gradient_level_reason", reason);
+    }
+    {
+        // interp 核: requested 来源已有, 补 reason 恒写
+        // (drizzle 下核不参与 warp; 旧键来源明示 legacy)。
+        let req = get(result, "interp_kernel_requested").unwrap_or_else(|| "default".into());
+        set_if_absent(result, "interp_kernel_requested", &req);
+        set_if_absent(result, "interp_kernel", "unknown");
+        let reason = if spec.get_f32("drizzle_scale", 0.0) > 1.0 {
+            "drizzle_kernel_replaces_warp"
+        } else if req.starts_with("spec:interp_cubic=") {
+            "legacy_spec_key"
+        } else { "" };
+        result.set("interp_kernel_reason", reason);
+    }
     // 视频数据计数恒写 (无轨迹/无生长数据写 0, 不靠缺键猜)
     set_if_absent(result, "meteor_video_trails", "0");
     set_if_absent(result, "meteor_video_craft_excluded", "0");
@@ -778,6 +823,61 @@ mod effective_triples_tests {
             &[("meteor_enhance_planned","3"),("meteor_enhance_level","2")]);
         assert_eq!(get(&e3,"meteor_enhance_effective"),"2");
         assert_eq!(get(&e3,"meteor_enhance_reason"),"");
+    }
+    #[test]
+    fn batch8_switch_residue_triples() {
+        // clip: 纯净关时请求不生效明示; 纯净开且 clip 已应用生效
+        let r = run("job=stack\nclip_chroma_guard=1\npurity=0\n",
+            &[("clip_applied","0")]);
+        assert_eq!(get(&r,"clip_chroma_guard_requested"),"1");
+        assert_eq!(get(&r,"clip_chroma_guard_effective"),"0");
+        assert_eq!(get(&r,"clip_chroma_guard_reason"),"purity_off");
+        let r = run("job=stack\nclip_chroma_guard=1\npurity=1\n",
+            &[("clip_applied","1")]);
+        assert_eq!(get(&r,"clip_chroma_guard_effective"),"1");
+        assert_eq!(get(&r,"clip_chroma_guard_reason"),"");
+        // gradient: 深空/地景档位未施加, 非深空标准档生效, 轻档粗网格
+        let r = run("job=stack\nmode=1\ntone_deepsky=1\ngradient_level=2\n", &[]);
+        assert_eq!(get(&r,"gradient_level_requested"),"2");
+        assert_eq!(get(&r,"gradient_level_effective"),"-1");
+        assert_eq!(get(&r,"gradient_level_reason"),"deepsky_glow_skipped");
+        let r = run("job=stack\nmode=0\ngradient_level=2\n", &[]);
+        assert_eq!(get(&r,"gradient_level_reason"),"landscape_level_not_applied");
+        let r = run("job=stack\nmode=1\ntone_deepsky=0\ngradient_level=1\n", &[]);
+        assert_eq!(get(&r,"gradient_level_effective"),"1");
+        assert_eq!(get(&r,"gradient_level_reason"),"");
+        let r = run("job=stack\nmode=1\ntone_deepsky=0\ngradient_level=0\n", &[]);
+        assert_eq!(get(&r,"gradient_level_effective"),"0");
+        assert_eq!(get(&r,"gradient_level_reason"),"coarse_only");
+        let r = run("job=stack\nmode=1\nremove_gradient=0\ngradient_level=2\n", &[]);
+        assert_eq!(get(&r,"gradient_level_reason"),"gradient_off");
+        // interp: 旧键来源明示, drizzle 下核不参与
+        let r = run("job=stack\ninterp_cubic=1\n",
+            &[("interp_kernel","cubic"),("interp_kernel_requested","spec:interp_cubic=1")]);
+        assert_eq!(get(&r,"interp_kernel_reason"),"legacy_spec_key");
+        let r = run("job=stack\ndrizzle_scale=2.0\n",
+            &[("interp_kernel","lanczos3"),("interp_kernel_requested","default")]);
+        assert_eq!(get(&r,"interp_kernel_reason"),"drizzle_kernel_replaces_warp");
+    }
+    #[test]
+    fn pano_inputs_preserve_mixed_order() {
+        use super::{pano_inputs, PanoInput};
+        // RAW/JPG 混排: pano_input 逐行即选图顺序, 不打乱相邻关系
+        let spec = parse_spec(
+            "job=pano\npano_input=argb:100,80,/a.argb\npano_input=raw:/b.dng\npano_input=argb:100,80,/c.argb\n");
+        let (inputs, ordered) = pano_inputs(&spec).unwrap();
+        assert!(ordered);
+        assert_eq!(inputs, vec![
+            PanoInput::Argb(100, 80, "/a.argb".into()),
+            PanoInput::Raw("/b.dng".into()),
+            PanoInput::Argb(100, 80, "/c.argb".into()),
+        ]);
+        // 旧口径兼容: image_raw 在 image 之前, ordered=false 明示
+        let legacy = parse_spec("job=pano\nimage=100,80,/a.argb\nimage_raw=/b.dng\n");
+        let (inputs, ordered) = pano_inputs(&legacy).unwrap();
+        assert!(!ordered);
+        assert_eq!(inputs[0], PanoInput::Raw("/b.dng".into()));
+        assert!(pano_inputs(&parse_spec("job=pano\npano_input=bogus\n")).is_err());
     }
     #[test]
     fn triples_all_groups_present_and_failures_named() {
@@ -1402,51 +1502,92 @@ fn job_render_preview(spec: &Spec, result: &mut JobResult) -> Result<(), String>
 }
 
 /// 全景拼接: `image=宽,高,argb路径` (多行), 输出 `<out_prefix>.argb`。
-fn job_pano(spec: &Spec, result: &mut JobResult, prog: &mut linear::Prog) -> Result<(), String> {
-    let out_prefix = spec.get("out_prefix").ok_or("缺 out_prefix")?;
-    let mut images = Vec::new();
-    let mut total = 0usize;
-    // 相机 RAW / DNG 直读渲染接入: image_raw=<路径> (多行), 引擎渲染到
-    // 长边 pano_max_dim (缺省 4096, 与 JPG 路径同封顶) 再拼接。
-    if let Some(raw_lines) = spec.get("image_raw") {
-        let max_dim = spec.get_i32("pano_max_dim", 4096);
-        for line in raw_lines.lines().filter(|l| !l.is_empty()) {
-            if images.len() >= 12 {
-                return Err("全景输入过多: 最多 12 张".into());
+/// 全景单张输入 (保持选图顺序): RAW 直读渲染或已解码 ARGB 平面。
+#[derive(Debug, PartialEq)]
+enum PanoInput {
+    Raw(String),
+    Argb(i32, i32, String),
+}
+
+/// 解析全景输入序: 新口径 pano_input=raw:<路径> / pano_input=argb:<宽>,<高>,<路径>
+/// 逐行即选图顺序 (RAW/JPG 混排不打乱相邻重叠关系); 旧口径
+/// image_raw 全在 image 之前 (兼容旧 spec, 顺序口径明示于 diag)。
+fn pano_inputs(spec: &Spec) -> Result<(Vec<PanoInput>, bool), String> {
+    let mut out = Vec::new();
+    if let Some(lines) = spec.get("pano_input") {
+        for line in lines.lines().filter(|l| !l.is_empty()) {
+            if let Some(path) = line.strip_prefix("raw:") {
+                out.push(PanoInput::Raw(path.to_string()));
+            } else if let Some(rest) = line.strip_prefix("argb:") {
+                let mut it = rest.splitn(3, ',');
+                let w: i32 = it.next().and_then(|v| v.parse().ok()).ok_or("pano_input 行无效")?;
+                let h: i32 = it.next().and_then(|v| v.parse().ok()).ok_or("pano_input 行无效")?;
+                let path = it.next().ok_or("pano_input 行无效")?;
+                out.push(PanoInput::Argb(w, h, path.to_string()));
+            } else {
+                return Err("pano_input 行无效".into());
             }
-            prog(0, 0, &format!("正在渲染第 {} 张 RAW…", images.len() + 1));
-            let img = match render_dng_argb(Path::new(line), max_dim) {
-                Ok(img) => img,
-                Err(dng_err) => {
-                    #[cfg(feature = "camraw")]
-                    {
-                        render_raw_argb(Path::new(line), max_dim)
-                            .map_err(|e| format!("{}; {}", dng_err, e))?
-                    }
-                    #[cfg(not(feature = "camraw"))]
-                    {
-                        return Err(dng_err);
-                    }
-                }
-            };
-            total = total.saturating_add((img.w as usize) * (img.h as usize));
-            if total > 160_000_000 {
-                return Err("全景输入过多: 合计 1.6 亿像素".into());
-            }
-            images.push(img);
         }
+        return Ok((out, true));
+    }
+    for line in spec.get("image_raw").unwrap_or("").lines().filter(|l| !l.is_empty()) {
+        out.push(PanoInput::Raw(line.to_string()));
     }
     for line in spec.get("image").unwrap_or("").lines().filter(|l| !l.is_empty()) {
         let mut it = line.splitn(3, ',');
         let w: i32 = it.next().and_then(|v| v.parse().ok()).ok_or("image 行无效")?;
         let h: i32 = it.next().and_then(|v| v.parse().ok()).ok_or("image 行无效")?;
         let path = it.next().ok_or("image 行无效")?;
-        let n = checked_image_pixels(w, h)?;
-        total = total.saturating_add(n);
-        if total > 160_000_000 || images.len() >= 12 {
+        out.push(PanoInput::Argb(w, h, path.to_string()));
+    }
+    Ok((out, false))
+}
+
+fn job_pano(spec: &Spec, result: &mut JobResult, prog: &mut linear::Prog) -> Result<(), String> {
+    let out_prefix = spec.get("out_prefix").ok_or("缺 out_prefix")?;
+    let (inputs, ordered) = pano_inputs(spec)?;
+    let max_dim = spec.get_i32("pano_max_dim", 4096);
+    let raw_count = inputs.iter().filter(|i| matches!(i, PanoInput::Raw(_))).count();
+    result.set_i64("pano_requested", inputs.len() as i64);
+    result.set_i64("pano_raw_inputs", raw_count as i64);
+    result.set_i64("pano_max_dim", max_dim as i64);
+    result.set("pano_ordered", if ordered { "1" } else { "0" });
+    let mut images = Vec::new();
+    let mut total = 0usize;
+    // 按选图顺序逐张载入: RAW 引擎渲染到长边 pano_max_dim
+    // (缺省 4096, 与 JPG 路径同封顶), ARGB 直读平面。
+    for input in &inputs {
+        if images.len() >= 12 {
             return Err("全景输入过多: 最多 12 张, 合计 1.6 亿像素".into());
         }
-        images.push(pano::Image { w, h, px: read_i32_plane_file(path, n)? });
+        let img = match input {
+            PanoInput::Raw(line) => {
+                prog(0, 0, &format!("正在渲染第 {} 张 RAW…", images.len() + 1));
+                match render_dng_argb(Path::new(line), max_dim) {
+                    Ok(img) => img,
+                    Err(dng_err) => {
+                        #[cfg(feature = "camraw")]
+                        {
+                            render_raw_argb(Path::new(line), max_dim)
+                                .map_err(|e| format!("{}; {}", dng_err, e))?
+                        }
+                        #[cfg(not(feature = "camraw"))]
+                        {
+                            return Err(dng_err);
+                        }
+                    }
+                }
+            }
+            PanoInput::Argb(w, h, path) => {
+                let n = checked_image_pixels(*w, *h)?;
+                pano::Image { w: *w, h: *h, px: read_i32_plane_file(path, n)? }
+            }
+        };
+        total = total.saturating_add((img.w as usize) * (img.h as usize));
+        if total > 160_000_000 {
+            return Err("全景输入过多: 最多 12 张, 合计 1.6 亿像素".into());
+        }
+        images.push(img);
     }
     if images.len() < 2 {
         return Err("全景至少需要 2 张照片".into());
@@ -1456,11 +1597,17 @@ fn job_pano(spec: &Spec, result: &mut JobResult, prog: &mut linear::Prog) -> Res
     let argb = format!("{}.argb", out_prefix);
     let bytes: Vec<u8> = out.px.iter().flat_map(|v| v.to_le_bytes()).collect();
     std::fs::write(&argb, bytes).map_err(|e| format!("写出全景失败: {}", e))?;
+    result.set_i64("pano_effective", images.len() as i64);
+    result.set("pano_reason", "");
     result.set("argb_file", &argb);
     result.set_i64("width", out.w as i64);
     result.set_i64("height", out.h as i64);
     let mut sum = format!("全景拼接: {} 张 → {}×{}{}\n", images.len(), out.w, out.h, if out.cropped { " (已裁掉黑边)" } else { "" });
     sum.push_str(&format!("估计焦距: {:.0} px\n", out.focal_px));
+    sum.push_str(&format!(
+        "pano_requested={} pano_effective={} pano_reason= pano_raw_inputs={} pano_max_dim={} pano_ordered={}\n",
+        inputs.len(), images.len(), raw_count, max_dim, if ordered { 1 } else { 0 }
+    ));
     for (i, k, count, err) in &out.links {
         sum.push_str(&format!("第 {} 张 ↔ 第 {} 张: 匹配 {} 颗星, 误差 {:.1} px\n", i + 1, k + 1, count, err));
     }
@@ -1550,7 +1697,14 @@ fn job_mask_render(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
         let p = skymask::MaskPaint::load_fmt(
             path, spec.get_i32("mask_paint_w", 0), spec.get_i32("mask_paint_h", 0),
             spec.get_i32("mask_paint_format", 1), spec.get_f32("mask_paint_weight", 1.0))?;
-        p.apply(&mut mask, 0, w, h);
+        // 批9: 预览与堆栈同口径——横竖方向不一致 (如竖拍帧套横拍涂抹)
+        // 不得拉伸套用, 明示忽略, 避免预览有效/成片忽略两张皮。
+        if p.fits(w, h) {
+            p.apply(&mut mask, 0, w, h);
+            result.set_i64("mask_paint_ignored", 0);
+        } else {
+            result.set_i64("mask_paint_ignored", 1);
+        }
         result.set_i64("mask_paint_format", p.format as i64);
     }
     let out_path = spec.get("mask_file").ok_or("缺 mask_file")?;
