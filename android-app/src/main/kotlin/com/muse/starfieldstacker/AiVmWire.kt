@@ -74,7 +74,9 @@ object AiVmWire {
 
     /** 回退 diag 明示行 (summary 尾部恒写, 与清单同口径)。 */
     fun fallbackDiagLines(
-        denoiseOn: Boolean, shrinkOn: Boolean, reason: String
+        denoiseOn: Boolean, shrinkOn: Boolean, reason: String,
+        errorStage: String = "", errorClass: String = "",
+        errorMessage: String = ""
     ): String = buildString {
         if (denoiseOn) append(
             "ai_denoise_requested=1\nai_denoise_effective=0\n" +
@@ -82,6 +84,8 @@ object AiVmWire {
         if (shrinkOn) append(
             "star_shrink_requested=1\nstar_shrink_effective=0\n" +
                 "star_shrink_reason=${reason.ifEmpty { "no_model_pack" }}\n")
+        append(AiTwoPassOrchestrator.errorDiagLines(
+            errorStage, errorClass, errorMessage))
     }
 
     /**
@@ -92,11 +96,14 @@ object AiVmWire {
      */
     fun fallbackCorrectionBlock(
         amended: List<EffectiveChecklist.Entry>,
-        denoiseOn: Boolean, shrinkOn: Boolean, reason: String
+        denoiseOn: Boolean, shrinkOn: Boolean, reason: String,
+        errorStage: String = "", errorClass: String = "",
+        errorMessage: String = ""
     ): String = buildString {
         append("ai_fallback_correction=1\n")
         append("supersedes=pass1_checklist\n")
-        append(fallbackDiagLines(denoiseOn, shrinkOn, reason))
+        append(fallbackDiagLines(denoiseOn, shrinkOn, reason,
+            errorStage, errorClass, errorMessage))
         append(EffectiveChecklist.diagLines(amended))
         append("effective_checklist_b64=")
         append(java.util.Base64.getEncoder().encodeToString(
@@ -110,9 +117,12 @@ object AiVmWire {
     fun amendFallbackSummary(
         summary: String,
         amended: List<EffectiveChecklist.Entry>,
-        denoiseOn: Boolean, shrinkOn: Boolean, reason: String
+        denoiseOn: Boolean, shrinkOn: Boolean, reason: String,
+        errorStage: String = "", errorClass: String = "",
+        errorMessage: String = ""
     ): String = "[AI回退修正清单 supersedes 首趟清单]\n" +
-        fallbackCorrectionBlock(amended, denoiseOn, shrinkOn, reason) +
+        fallbackCorrectionBlock(amended, denoiseOn, shrinkOn, reason,
+            errorStage, errorClass, errorMessage) +
         "\n" + summary
 
     /** 成品 LE i32 argb -> RGB 0..1 交错; 尺寸不符抛
@@ -149,7 +159,9 @@ object AiVmWire {
         if (!denoiseOn) {
             return AiTwoPassOrchestrator.ProviderFiles(
                 starless.absolutePath, "", 0f, 0f, false,
-                nox.tiles, (System.nanoTime() - t0) / 1_000_000)
+                nox.tiles, (System.nanoTime() - t0) / 1_000_000,
+                provider = (runtime as? OrtAiRuntime)
+                    ?.lastProvider ?: runtime.name)
         }
         val den = AiChainProvider.denoiseStarless(
             nox.starlessRgb, w, h, runtime)
@@ -159,6 +171,8 @@ object AiVmWire {
             starless.absolutePath, denoised.absolutePath,
             den.stats.sigmaRaw, den.stats.sigma,
             den.stats.sigmaCapHit, nox.tiles + den.tiles,
-            (System.nanoTime() - t0) / 1_000_000)
+            (System.nanoTime() - t0) / 1_000_000,
+            provider = (runtime as? OrtAiRuntime)
+                ?.lastProvider ?: runtime.name)
     }
 }

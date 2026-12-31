@@ -1135,12 +1135,15 @@ class MainActivity : ComponentActivity() {
                 // v3.1.7 小修②: 落盘结果写常驻状态行 (含文件名与时刻),
                 // 在分享框弹出前就位, 用户返回界面即可见; 不再用与
                 // 分享框时序冲突的瞬态 Toast 回报成功 (run15 实测未见)。
-                val shareStatus = if (savedToDownloads)
+                // PNG16 降级明示进常驻状态行, 不只落 diag
+                val packNote = if (packEntry.reason == "missing_lin16")
+                    "（PNG 16 位无 lin16，已降级为 PNG 8 位）" else ""
+                val shareStatus = (if (savedToDownloads)
                     "打包已保存到 Download/" + zip.name + "（" +
                         SimpleDateFormat("HH:mm", Locale.US).format(Date()) + "）"
                 else
                     "打包已生成 " + zip.name +
-                        "（未能落盘 Download/，仅经分享发送）"
+                        "（未能落盘 Download/，仅经分享发送）") + packNote
                 ui.post {
                     currentShareStatus = shareStatus
                     refreshComposeUi()
@@ -3354,8 +3357,9 @@ class MainActivity : ComponentActivity() {
                 fmt == FMT_TIFF -> "TIFF 16 位（线性）"
                 fmt == FMT_FITS -> "FITS 32 位浮点（线性）"
                 fmt == FMT_PNG16 ->
-                    if (res != null && res.linearPipeline) "PNG 16 位（成品）"
-                    else "PNG（无损，16 位已降级）"
+                    // 与 writeByFormat 同口径: 有 lin16 才真是 16 位
+                    if (res != null && res.lin16R != null) "PNG 16 位（成品）"
+                    else "PNG 8 位（无 lin16，16 位已降级）"
                 else -> "JPG"
             }
             val name = "starfield_" +

@@ -124,6 +124,15 @@ class EffectiveChecklistTest {
         assertFalse(EffectiveChecklist.packEntry(FMT_PNG, "png", false).notEffective)
         val degraded = EffectiveChecklist.packEntry(FMT_FITS, "png", false)
         assertTrue(degraded.notEffective); assertEquals("no_linear_planes", degraded.reason)
+        // PNG16 有 lin16 真 16 位; 无 lin16 实际 PNG8, effective 如实降级
+        val png16Ok = EffectiveChecklist.packEntry(FMT_PNG16, "png", true)
+        assertFalse(png16Ok.notEffective); assertEquals("png16", png16Ok.effective)
+        assertEquals("", png16Ok.reason)
+        val png16Down = EffectiveChecklist.packEntry(FMT_PNG16, "png", false)
+        assertTrue(png16Down.notEffective); assertEquals("png16", png16Down.requested)
+        assertEquals("png", png16Down.effective)
+        assertEquals("missing_lin16", png16Down.reason)
+        assertTrue(EffectiveChecklist.reasonLabel("missing_lin16").contains("PNG 8 位"))
         val failed = EffectiveChecklist.packEntry(FMT_TIFF, "", true)
         assertTrue(failed.notEffective); assertEquals("export_failed", failed.reason)
     }

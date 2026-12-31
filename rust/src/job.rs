@@ -509,17 +509,26 @@ fn set_effective_triples(spec: &Spec, result: &mut JobResult) {
     let b = |v: bool| if v { "1" } else { "0" };
     // SPCC reason
     {
-        let req = get(result, "spcc_requested").unwrap_or_else(|| "0".into());
+        // 失败路径 finish_linear 未跑时 result 无 spcc 键:
+        // requested 回读 spec (与 opt 解析同口径), 不写死 0
+        // 静默丢失请求 (批3反例)。
+        let req = get(result, "spcc_requested").unwrap_or_else(||
+            b(spec.get_bool("spcc_requested", false) || spec.get_bool("spcc", false)).into());
         let eff = get(result, "spcc_effective").unwrap_or_else(|| "0".into());
         set_if_absent(result, "spcc_requested", &req);
         set_if_absent(result, "spcc_effective", &eff);
         let reason = if req == "1" && eff != "1" {
             get(result, "spcc_unavailable_reason")
                 .filter(|v| !v.is_empty())
+                .or_else(|| spec.get("spcc_unavailable").map(|v| v.to_string()))
+                .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "not_solved".into())
         } else {
             String::new()
         };
+        if req == "1" && eff != "1" {
+            set_if_absent(result, "spcc_unavailable_reason", &reason);
+        }
         result.set("spcc_reason", &reason);
     }
     // HDR reason
@@ -556,8 +565,10 @@ fn set_effective_triples(spec: &Spec, result: &mut JobResult) {
         result.set("calib_reason", reason);
         set_if_absent(result, "calib_dark_subtracted", "0");
         set_if_absent(result, "calib_bias_subtracted", "0");
-        let flat_n: i64 = get(result, "calib_flat_frames").and_then(|v| v.parse().ok()).unwrap_or(0);
-        set_if_absent(result, "calib_flat_applied", if flat_n > 0 && path != "none" { "1" } else { "0" });
+        // flat_applied 由 set_calib_diag 实写 has_flat; 此处
+        // 仅兜底缺键写 0, 不按帧数/路径推断 (全无效平场
+        // has_flat=false 时推断会误报 applied=1, 批3反例)。
+        set_if_absent(result, "calib_flat_applied", "0");
         set_if_absent(result, "calib_warning_count", "0");
         set_if_absent(result, "calib_warnings_b64", "");
     }
@@ -770,6 +781,25 @@ mod effective_triples_tests {
             &[("calib_effective","rgb-legacy"),("calib_dark_frames","5"),
               ("calib_bias_frames","0"),("calib_flat_frames","0")]);
         assert_eq!(get(&r8,"calib_reason"),"cfa_not_applied_legacy_fallback");
+        // 批3反例1: 失败路径 result 无 spcc 键, requested
+        // 回读 spec 不静默写 0, reason 明示
+        let r9 = run("job=stack\nspcc_requested=1\nmeteor=0\n", &[]);
+        assert_eq!(get(&r9,"spcc_requested"),"1");
+        assert_eq!(get(&r9,"spcc_effective"),"0");
+        assert_eq!(get(&r9,"spcc_reason"),"not_solved");
+        assert_eq!(get(&r9,"spcc_unavailable_reason"),"not_solved");
+        let r10 = run("job=stack\nspcc=1\nspcc_unavailable=missing_hint\nmeteor=0\n", &[]);
+        assert_eq!(get(&r10,"spcc_requested"),"1");
+        assert_eq!(get(&r10,"spcc_reason"),"missing_hint");
+        // 批3反例2: flat_applied 不按帧数/路径推断, 缺实写
+        // 兜底 0 (全无效平场不误报 applied=1)
+        let r11 = run("job=stack\nmeteor=0\n",
+            &[("calib_effective","cfa"),("calib_flat_frames","8")]);
+        assert_eq!(get(&r11,"calib_flat_applied"),"0");
+        let r12 = run("job=stack\nmeteor=0\n",
+            &[("calib_effective","cfa"),("calib_flat_frames","8"),
+              ("calib_flat_applied","1")]);
+        assert_eq!(get(&r12,"calib_flat_applied"),"1");
         // 场景 diag 原始行 (验收贴行证明)
         for (tag, rr, keys) in [
             ("meteor_count", &r, &["meteor_requested","meteor_effective","meteor_output_px","meteor_reason"][..]),
@@ -3351,6 +3381,7 @@ struct CalibDiag {
     flat_corner_center: Option<f64>,
     flat_clamped: Option<i64>,
     flat_smoothed: bool,
+    flat_applied: bool,
     warnings: Vec<String>,
 }
 
@@ -3374,6 +3405,7 @@ impl From<&calib::CfaStats> for CalibDiag {
                 None
             },
             flat_smoothed: st.flat_smoothed,
+            flat_applied: st.has_flat,
             warnings: st.warnings.clone(),
         }
     }
@@ -3442,6 +3474,7 @@ fn set_calib_diag(
             None => result.set("calib_flat_clamped", "na"),
         }
         result.set_i64("calib_flat_smoothed", if st.flat_smoothed { 1 } else { 0 });
+        result.set_i64("calib_flat_applied", if st.flat_applied { 1 } else { 0 });
         result.set_i64("calib_warning_count", st.warnings.len() as i64);
         result.set(
             "calib_warnings_b64",
@@ -3450,6 +3483,7 @@ fn set_calib_diag(
     } else {
         // 无校准帧也恒写 (残留审计): 空串/0 与缺键可区分,
         // 对账不靠键缺失猜无警告。
+        result.set_i64("calib_flat_applied", 0);
         result.set_i64("calib_warning_count", 0);
         result.set("calib_warnings_b64", "");
     }
@@ -3918,6 +3952,7 @@ fn build_calib(
         if fst.valid_frac <= 0.0 {
             return Err("平场信号全无效 (扣偏置后无正信号格): 平场可能全黑或选成了偏置/暗场帧; 请检查平场曝光与帧组, 或去掉平场帧。".into());
         }
+        diag.flat_applied = fst.valid_frac > 0.0;
         diag.flat_corner_center = fst.corner_center;
         if let Some(cc) = fst.corner_center {
             if cc < 0.80 {

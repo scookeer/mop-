@@ -1289,12 +1289,18 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             // req0 口径, 只改内存清单真机 diag 仍报 0。
             outcome.result.summary = AiVmWire.amendFallbackSummary(
                 outcome.result.summary, amended, opt.aiDenoise,
-                opt.starShrinkNox, outcome.reason) + "\n" +
+                opt.starShrinkNox, outcome.reason,
+                outcome.errorStage, outcome.errorClass,
+                outcome.errorMessage) + "\n" +
                 AiVmWire.fallbackDiagLines(opt.aiDenoise,
-                    opt.starShrinkNox, outcome.reason)
+                    opt.starShrinkNox, outcome.reason,
+                    outcome.errorStage, outcome.errorClass,
+                    outcome.errorMessage)
             DiagDump.appendCorrection(
                 AiVmWire.fallbackCorrectionBlock(amended,
-                    opt.aiDenoise, opt.starShrinkNox, outcome.reason))
+                    opt.aiDenoise, opt.starShrinkNox, outcome.reason,
+                    outcome.errorStage, outcome.errorClass,
+                    outcome.errorMessage))
         }
         outcome.result.summary =
             outcome.result.summary + "\n" + outcome.diag

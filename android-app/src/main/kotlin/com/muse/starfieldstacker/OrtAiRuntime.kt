@@ -3,6 +3,7 @@ package com.muse.starfieldstacker
 import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
 import java.io.Closeable
 import java.io.File
@@ -57,11 +58,27 @@ class OrtAiRuntime(
     @Volatile var resident: String = ""
         private set
 
-    private fun sessionOptions(): OrtSession.SessionOptions {
+    /** 实际生效 provider (cpu/xnnpack), diag 用; 回退后更新。 */
+    @Volatile var lastProvider: String =
+        if (useXnnpack) "xnnpack" else "cpu"
+        private set
+    private var xnnpackFallback = false
+
+    private fun <T> stage(name: String, block: () -> T): T = try {
+        block()
+    } catch (t: AiTwoPassOrchestrator.StageException) {
+        throw t
+    } catch (t: Throwable) {
+        throw AiTwoPassOrchestrator.StageException(name, t)
+    }
+
+    private fun sessionOptions(
+        xnnpack: Boolean = useXnnpack || xnnpackFallback
+    ): OrtSession.SessionOptions {
         val opts = OrtSession.SessionOptions()
         opts.setIntraOpNumThreads(1)
         opts.setInterOpNumThreads(1)
-        if (useXnnpack) {
+        if (xnnpack) {
             opts.addXnnpack(
                 mapOf("intra_op_num_threads" to
                     Runtime.getRuntime().availableProcessors().toString()))
@@ -73,7 +90,8 @@ class OrtAiRuntime(
     private fun denoise(): OrtSession {
         denoiseSession?.let { return it }
         noxSession?.close(); noxSession = null
-        val s = sessionOptions().use { env.createSession(denoiseModel, it) }
+        val s = stage("denoise_session_create") {
+            sessionOptions().use { env.createSession(denoiseModel, it) } }
         denoiseSession = s
         resident = "denoise"
         return s
@@ -86,18 +104,22 @@ class OrtAiRuntime(
             ?: throw IllegalStateException("no_model_pack")
         if (!f.isFile) throw IllegalStateException("no_model_pack")
         denoiseSession?.close(); denoiseSession = null
-        val s = sessionOptions().use { env.createSession(f.absolutePath, it) }
+        val s = stage("nox_session_create") {
+            sessionOptions().use { env.createSession(f.absolutePath, it) } }
         noxSession = s
         resident = "nox"
         return s
     }
 
-    override fun runDenoise(inputFp16: ShortArray): ShortArray {
+    override fun runDenoise(inputFp16: ShortArray): ShortArray =
+        withXnnpackFallback { runDenoiseOnce(inputFp16) }
+
+    private fun runDenoiseOnce(inputFp16: ShortArray): ShortArray {
         val plane = AiChainProvider.TILE * AiChainProvider.TILE
         require(inputFp16.size == 4 * plane) { "denoise_input_size" }
         val session = denoise()
         val inputName = session.inputNames.first()
-        OnnxTensor.createTensor(
+        return stage("denoise_run") { OnnxTensor.createTensor(
             env, ShortBuffer.wrap(inputFp16),
             longArrayOf(1, 4, AiChainProvider.TILE.toLong(),
                 AiChainProvider.TILE.toLong()),
@@ -112,17 +134,44 @@ class OrtAiRuntime(
                     "denoise_output_size" }
                 val dst = ShortArray(3 * plane)
                 buf.get(dst)
-                return dst
+                dst
             }
+        } }
+    }
+
+    override fun runNox(input: FloatArray): FloatArray =
+        withXnnpackFallback { runNoxOnce(input) }
+
+    /**
+     * CPU EP 对 fp16 内部图 (nox/denoise 权重与中间张量 fp16,
+     * IO fp32/fp16) 在 ARM 上可能缺 kernel: OrtException 时
+     * 关 session 切 XNNPACK (AAR 内含, Conv/ConvTranspose 明示
+     * FLOAT16) 重试一次; OOM/链接错误不重试以免加重。
+     * 真机未验, provider 入 diag, 数值差以真机对照为准。
+     */
+    @Synchronized
+    private fun <T> withXnnpackFallback(block: () -> T): T {
+        return try {
+            block()
+        } catch (t: AiTwoPassOrchestrator.StageException) {
+            val cause = t.cause
+            if (useXnnpack || xnnpackFallback ||
+                cause !is OrtException) throw t
+            denoiseSession?.close(); denoiseSession = null
+            noxSession?.close(); noxSession = null
+            resident = ""
+            xnnpackFallback = true
+            lastProvider = "xnnpack_fallback"
+            block()
         }
     }
 
-    override fun runNox(input: FloatArray): FloatArray {
+    private fun runNoxOnce(input: FloatArray): FloatArray {
         val plane = AiChainProvider.TILE * AiChainProvider.TILE
         require(input.size == 3 * plane) { "nox_input_size" }
         val session = nox()
         val inputName = session.inputNames.first()
-        OnnxTensor.createTensor(
+        return stage("nox_run") { OnnxTensor.createTensor(
             env, FloatBuffer.wrap(input),
             longArrayOf(1, 3, AiChainProvider.TILE.toLong(),
                 AiChainProvider.TILE.toLong())
@@ -134,9 +183,9 @@ class OrtAiRuntime(
                 require(buf.remaining() == 3 * plane) { "nox_output_size" }
                 val dst = FloatArray(3 * plane)
                 buf.get(dst)
-                return dst
+                dst
             }
-        }
+        } }
     }
 
     @Synchronized

@@ -61,6 +61,29 @@ class AiTwoPassOrchestratorTest {
         assertEquals("second_pass_failed", o.reason)
     }
 
+    @Test fun providerStageErrorDiagKeepsOriginal() {
+        val boom = RuntimeException(
+            "Could not find an implementation for Conv(17) node")
+        val o = AiTwoPassOrchestrator.execute(true, true, ready,
+            pass1 = { "first" },
+            provider = { throw AiTwoPassOrchestrator
+                .StageException("nox_session_create", boom) },
+            pass2 = { "second" })
+        assertEquals("first", o.result)
+        assertEquals("inference_failed", o.reason)
+        assertEquals("nox_session_create", o.errorStage)
+        assertEquals("java.lang.RuntimeException", o.errorClass)
+        assertTrue(o.diag.contains(
+            "ai_error_stage=nox_session_create"))
+        assertTrue(o.diag.contains(
+            "ai_error_message=Could not find an implementation"))
+        assertTrue(o.diag.contains("ai_error_message_b64="))
+        val lines = AiVmWire.fallbackDiagLines(true, true, o.reason,
+            o.errorStage, o.errorClass, o.errorMessage)
+        assertTrue(lines.contains("star_shrink_reason=inference_failed"))
+        assertTrue(lines.contains("ai_error_stage=nox_session_create"))
+    }
+
     @Test fun cancellationRethrows() {
         try {
             AiTwoPassOrchestrator.execute(true, false, ready,

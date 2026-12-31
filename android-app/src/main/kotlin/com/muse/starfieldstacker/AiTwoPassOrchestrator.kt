@@ -20,8 +20,13 @@ object AiTwoPassOrchestrator {
         val sigmaUsed: Float,
         val capHit: Boolean,
         val tiles: Int,
-        val wallMs: Long
+        val wallMs: Long,
+        val provider: String = ""
     )
+
+    /** provider 阶段异常: 保留阶段键与原始 cause, diag 入原文。 */
+    class StageException(val stage: String, cause: Throwable) :
+        RuntimeException(cause.message, cause)
 
     data class Outcome<T>(
         val result: T,
@@ -29,8 +34,24 @@ object AiTwoPassOrchestrator {
         val requested: Boolean,
         val providerEffective: Boolean,
         val reason: String,
-        val diag: String
+        val diag: String,
+        val errorStage: String = "",
+        val errorClass: String = "",
+        val errorMessage: String = ""
     )
+
+    /** 错误原文单行化 (diag 键值行不被换行打断, b64 保原文)。 */
+    fun errorDiagLines(stage: String, cls: String, msg: String): String {
+        if (stage.isEmpty() && cls.isEmpty() && msg.isEmpty()) return ""
+        val oneLine = msg.replace('\n', ' ').replace('\r', ' ')
+            .take(500)
+        val b64 = java.util.Base64.getEncoder().encodeToString(
+            msg.toByteArray(Charsets.UTF_8))
+        return "ai_error_stage=$stage\n" +
+            "ai_error_class=$cls\n" +
+            "ai_error_message=$oneLine\n" +
+            "ai_error_message_b64=$b64\n"
+    }
 
     /** stagePlan 任一开的阶段 reason 非空即不可进二趟。 */
     fun blockedReason(
@@ -61,17 +82,26 @@ object AiTwoPassOrchestrator {
         if (blocked.isNotEmpty()) return Outcome(first, 1,
             true, false, blocked,
             "ai_twopass requested=1 effective=0 " +
-                "reason=$blocked passes=1")
+                "reason=$blocked passes=1\n" +
+                errorDiagLines("stage_plan", "", blocked),
+            errorStage = "stage_plan", errorMessage = blocked)
         val files = try {
             provider(first)
         } catch (t: Throwable) {
             if (isCancelled()) throw t
-            val reason = t.message?.takeIf {
+            val cause = (t as? StageException)?.cause ?: t
+            val stage = (t as? StageException)?.stage ?: "provider"
+            val reason = cause.message?.takeIf {
                 it.matches(Regex("[a-z0-9_]+"))
             } ?: "inference_failed"
+            val cls = cause.javaClass.name
+            val msg = cause.message ?: ""
             return Outcome(first, 1, true, false, reason,
                 "ai_twopass requested=1 effective=0 " +
-                    "reason=$reason passes=1")
+                    "reason=$reason passes=1\n" +
+                    errorDiagLines(stage, cls, msg),
+                errorStage = stage, errorClass = cls,
+                errorMessage = msg)
         }
         if (isCancelled()) throw IllegalStateException("cancelled")
         return try {
@@ -80,15 +110,21 @@ object AiTwoPassOrchestrator {
                 "ai_twopass requested=1 effective=1 reason= " +
                     "passes=2 tiles=${files.tiles} " +
                     "provider_wall_ms=${files.wallMs} " +
-                    "sigma_raw=%.6f sigma_used=%.6f cap_hit=%d"
+                    ("sigma_raw=%.6f sigma_used=%.6f cap_hit=%d " +
+                    "provider=${files.provider}")
                         .format(files.sigmaRaw, files.sigmaUsed,
                             if (files.capHit) 1 else 0))
         } catch (t: Throwable) {
             if (isCancelled()) throw t
+            val cls = t.javaClass.name
+            val msg = t.message ?: ""
             Outcome(first, 1, true, false, "second_pass_failed",
                 "ai_twopass requested=1 effective=0 " +
                     "reason=second_pass_failed passes=1 " +
-                    "tiles=${files.tiles}")
+                    "tiles=${files.tiles}\n" +
+                    errorDiagLines("second_pass", cls, msg),
+                errorStage = "second_pass", errorClass = cls,
+                errorMessage = msg)
         }
     }
 }

@@ -58,6 +58,7 @@ object EffectiveChecklist {
         "insufficient_frames" -> "帧数不足"
         "no_growth_data" -> "无星轨生长数据"
         "no_linear_planes" -> "无 16 位线性平面，降级产出"
+        "missing_lin16" -> "无 16 位线性平面（lin16），已降级为 PNG 8 位"
         "export_failed" -> "导出失败"
         "spec_off" -> "界面已关"
         "no_meteor_output" -> "流星融合零输出"
@@ -365,19 +366,24 @@ object EffectiveChecklist {
      */
     fun packEntry(requestedFmt: Int, producedExt: String, hasLinearPlanes: Boolean): Entry {
         val requested = formatName(requestedFmt)
+        // PNG16 无 lin16 时 writeByFormat 实际写 PNG 8 位: effective
+        // 必须如实报 png, 不得按 requested 映射回 png16 静默掩盖降级。
         val effective = when (producedExt.lowercase()) {
             "tif", "tiff" -> "tiff"; "fits", "fit" -> "fits"
-            "png" -> if (requested == "png16") "png16" else "png"
+            "png" -> if (requested == "png16" && hasLinearPlanes) "png16" else "png"
             "jpg", "jpeg" -> "jpg"; "" -> "0"; else -> producedExt.lowercase()
         }
         val reason = when {
             effective == requested -> ""
             effective == "0" -> "export_failed"
+            requested == "png16" && effective == "png" && !hasLinearPlanes ->
+                "missing_lin16"
             !hasLinearPlanes -> "no_linear_planes"
             else -> "export_failed"
         }
-        return Entry("pack_format", "打包格式", requested, effective, reason,
-            "主文件 .$producedExt")
+        val detail = if (reason == "missing_lin16")
+            "主文件 .$producedExt（8 位，16 位已降级）" else "主文件 .$producedExt"
+        return Entry("pack_format", "打包格式", requested, effective, reason, detail)
     }
 
     /** 视频生成对账行 (diag/summary 共用三件套)。 */
