@@ -5,15 +5,15 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.13** (versionCode 467 / crate 6.17.12)
+Current version: **v72.3.14** (versionCode 468 / crate 6.17.13)
 
 Download (GitHub Release, APK only):
 
-https://github.com/scookeer/mop-/releases/tag/build-196-v72.3.13
+https://github.com/scookeer/mop-/releases/tag/build-197-v72.3.14
 
-> Status, stated plainly: v72.3.13 passed cargo (379+11),
-> Kotlin 0 errors, JUnit 228, the synthetic anchor (md5 141200c0)
-> and a fully green GitHub Actions build (#196). The optional
+> Status, stated plainly: v72.3.14 passed cargo (380+11),
+> Kotlin 0 errors, JUnit 236, the synthetic anchor (md5 141200c0)
+> and a fully green GitHub Actions build (#197). The optional
 > noX pack is imported READY on device (sha256 verified); after
 > this version fixed the whole-frame heap OOM, on-device M42
 > four-frame runs on a Meizu 20 measured AI denoise
@@ -26,7 +26,7 @@ https://github.com/scookeer/mop-/releases/tag/build-196-v72.3.13
 > screening-history arm are all off by default; with them off,
 > output is byte-identical to before. The self-trained denoise
 > model (2.19MB) and ONNX Runtime (arm64, deflate-packed) are
-> bundled (APK about 42.95MB). Shrink/denoise need the optional
+> bundled (APK about 42.96MB). Shrink/denoise need the optional
 > noX pack (about 109MB):
 > https://github.com/scookeer/mop-/releases/download/nox-pack-v1/nox_color_fp16-v1.zip
 > Unzip and import the onnx from a local file in Parameters
@@ -125,6 +125,29 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.14 highlights (storage governance + checklist, defaults unchanged)
+
+- **Storage-cap fixes (batch 5)**: cap purge now covers
+  ai/preview/mask files (previously freed=0, cap never
+  converged); the noX pack and resumable checkpoint use one
+  exclusion set for cold/session purge (no more accidental
+  deletion); session purge coverage matches cold purge
+  (diag/history/mask/pano); usage counts root-level large
+  files. The current result group is kept during cap purge,
+  so Save-to-album is no longer blocked by cleanup; saving
+  with no result now shows explicit feedback.
+- **Checklist explicitness (batch 6)**: comet mode always
+  writes comet requested/effective/reason and a checklist
+  entry; drizzle/meteor-enhance intent cleared by mode is
+  reported with a reason; meteor enhance writes structured
+  diag keys (level/planned/applied px).
+- **Verification**: two patches serial (one batch-6 hunk
+  hand-aligned for a comment-text difference), cargo 380+11,
+  Kotlin 0 errors, JUnit 236, anchor 141200c0 byte-identical
+  on all four arms, Actions #197 green, APK 42,956,866B.
+  All experimental switches off by default; off-state pixels
+  unchanged.
 
 ## v72.3.13 highlights (experimental, off by default)
 
