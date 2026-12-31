@@ -4,22 +4,25 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.11**（versionCode 465 / crate 6.17.10）
+当前版本：**v72.3.12**（versionCode 466 / crate 6.17.11）
 
 下载（GitHub Release，仅 APK）：
 
-https://github.com/scookeer/mop-/releases/tag/build-194-v72.3.11
+https://github.com/scookeer/mop-/releases/tag/build-195-v72.3.12
 
-> 状态如实标注：v72.3.11 已通过 cargo 379+11、Kotlin 0 error、
-> JUnit 226、合成锚点 141200c0 与 GitHub Actions #194 全绿构建；
-> 本版深挖修 AI 开态 diag requested=0 真根因：修正只改内存清单、
-> diag 落盘与 summary 首段冻结首趟 req0；现回退时同步追加 diag
-> 修正块并前置 summary 修正清单，requested=1/reason 明示。
+> 状态如实标注：v72.3.12 已通过 cargo 379+11、Kotlin 0 error、
+> JUnit 227、合成锚点 141200c0 与 GitHub Actions #195 全绿构建。
+> noX 可选包已发布并真机导入就绪（sha256 已校验），但 v72.3.11
+> 真机四臂 AI 仍 effective=0/inference_failed、成图与默认逐字节
+> 相同——AI 真生效未证。本版把推理错误原文+阶段写入 diag，
+> 并在 OrtException 时自动回退 XNNPACK 重试一次，待真机证伪。
 > AI 缩星/降噪与筛片历史臂默认全关，关时成片与既往版本逐字节一致。
-> 本版内置自训降噪模型（2.19MB）与 ONNX Runtime（arm64），APK 增至
-> 约 69.3MB；缩星需另行导入 noX 可选包（约 109MB，本地文件导入、
-> 不联网下载），未装包时开 AI 明示 effective=0/no_model_pack。
-> 真机 AI 开/关对照与筛片真实标定未验，欢迎反馈真机问题（见文末模板）。
+> 内置自训降噪模型（2.19MB）与 ONNX Runtime（arm64），APK 约
+> 69.3MB；缩星/降噪需另行导入 noX 可选包（约 109MB）：
+> https://github.com/scookeer/mop-/releases/download/nox-pack-v1/nox_color_fp16-v1.zip
+> 解压后在参数页选 onnx 本地导入（应用不联网下载）；未装包时
+> 开 AI 明示 effective=0/no_model_pack。筛片真实标定未验，
+> 欢迎反馈真机问题（见文末模板）。
 
 ## 为什么做这个
 
@@ -84,6 +87,24 @@ https://github.com/scookeer/mop-/releases/tag/build-194-v72.3.11
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.12 更新要点（实验档，默认关）
+
+- **nox 推理失败明示+回退**：包导入 READY 后真机四臂仍
+  inference_failed 且错误被吞。本版 diag 恒写 ai_error_stage/
+  class/message（+b64 原文）与实际 provider；OrtException 且
+  未用 XNNPACK 时关 session 切 XNNPACK 重试一次
+  （provider=xnnpack_fallback），OOM/链接错误不重试。
+  主机同口径 session+单 tile eff1（IO fp32/内部 fp16）；
+  真机是否 eff1 待复验，不预判。
+- **SPCC/平场明示**：SPCC 解算失败 requested=1/
+  reason=not_solved（此前静默写 0）；flat_applied 实写
+  不再推断。
+- **PNG16 降级明示**：无 lin16 降 PNG8 时清单改
+  effective=png/reason=missing_lin16 并文案明示。
+- **验证**：三 patch 串行零 reject、cargo 379+11、Kotlin
+  0 error、JUnit 227、锚点 141200c0 逐字节不变、Actions
+  #195 全绿，APK 69,270,806B。默认全关。
 
 ## v72.3.11 更新要点（实验档，默认关）
 
