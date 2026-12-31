@@ -5,18 +5,20 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.6** (versionCode 460 / crate 6.17.5)
+Current version: **v72.3.7** (versionCode 461 / crate 6.17.6)
 
 Download (GitHub Release, APK + source zip):
 
-https://github.com/scookeer/mop-/releases/tag/build-189-v72.3.6
+https://github.com/scookeer/mop-/releases/tag/build-190-v72.3.7
 
-> Status, stated plainly: v72.3.6 passed Kotlin 0 errors, JUnit 174
-> and a fully green GitHub Actions build (#189); the engine is unchanged.
-> This release's three items (feedback local save, diagnostic dialog /
-> storage-cap fix, scene presets) are **still being verified on device**.
-> Screening history coefficients and AI shrink/denoise are not in this
-> release. Device reports are welcome (template at the end).
+> Status, stated plainly: v72.3.7 passed cargo job tests (23), Kotlin
+> 0 errors, JUnit 174, the synthetic anchor (md5 141200c0) and a fully
+> green GitHub Actions build (#190). Its two items (calibration diag
+> keys + flat-applied flag, comet copy fix) change no pixels and no
+> defaults; the real calibration chain and full comet chain still await
+> device / real-material verification. Screening history coefficients
+> and AI shrink/denoise are not in this release. Device reports are
+> welcome (template at the end).
 
 ## Why
 
@@ -109,6 +111,18 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.7 highlights
+
+- **Calibration diag completed**: dark/bias subtracted keys are always
+  written (0 when no calibration frames), and a new flat_applied flag
+  shows whether flat correction took effect; nothing fails silently.
+- **Comet copy fix**: removed references to a manual marking entry that
+  does not exist; auto-location failure now says to retry with another set.
+- **Verified**: cargo job 23 passed, Kotlin 0 errors, JUnit 174 passed,
+  synthetic anchor md5 141200c0 unchanged, GitHub Actions #190 green.
+  No default or pixel changes; real calibration/comet chains await
+  real-material verification.
 
 ## v72.3.6 highlights
 
