@@ -4,17 +4,17 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.7**（versionCode 461 / crate 6.17.6）
+当前版本：**v72.3.8**（versionCode 462 / crate 6.17.7）
 
 下载（GitHub Release，仅 APK）：
 
-https://github.com/scookeer/mop-/releases/tag/build-190-v72.3.7
+https://github.com/scookeer/mop-/releases/tag/build-191-v72.3.8
 
-> 状态如实标注：v72.3.7 已通过 cargo job 23、Kotlin 0 error、
-> JUnit 174、合成锚点 141200c0 与 GitHub Actions #190 全绿构建；
-> 本版两项（校准 diag 三键+平场标记、彗星文案修正）不改成片像素、
-> 不改默认，真实校准整链与彗星完整链仍待真机/真实素材验证，
-> 筛片历史系数与 AI 缩星/降噪未入本版，欢迎反馈真机问题（见文末模板）。
+> 状态如实标注：v72.3.8 已通过 cargo 375、Kotlin 0 error、
+> JUnit 197、合成锚点 141200c0 与 GitHub Actions #191 全绿构建；
+> 本版入 AI 缩星/降噪链代码与 diag 口径（默认关、不带模型资产与
+> 运行时，开则明示未生效），关于页版本号随版本名；AI 真机生效
+> 待运行时/资产批次，欢迎反馈真机问题（见文末模板）。
 
 ## 为什么做这个
 
@@ -79,6 +79,15 @@ https://github.com/scookeer/mop-/releases/tag/build-190-v72.3.7
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.8 更新要点
+
+- **AI 链代码入版（默认关）**：缩星/AI 降噪开关、门控与
+  ai_chain diag 五键口径落地；不带模型资产与运行时，
+  开启时明示未生效，不改默认、不改成片像素（锚佐证）。
+- **关于页版本修正**：正文首行随 versionName，不再写死旧版。
+- **验证**：cargo 375 过、Kotlin 0 error、JUnit 197 过、
+  合成锚点 md5 141200c0 不变、GitHub Actions #191 全绿。
 
 ## v72.3.7 更新要点
 
