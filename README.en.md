@@ -5,15 +5,15 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.14** (versionCode 468 / crate 6.17.13)
+Current version: **v72.3.15** (versionCode 469 / crate 6.17.14)
 
 Download (GitHub Release, APK only):
 
-https://github.com/scookeer/mop-/releases/tag/build-197-v72.3.14
+https://github.com/scookeer/mop-/releases/tag/build-198-v72.3.15
 
-> Status, stated plainly: v72.3.14 passed cargo (380+11),
-> Kotlin 0 errors, JUnit 236, the synthetic anchor (md5 141200c0)
-> and a fully green GitHub Actions build (#197). The optional
+> Status, stated plainly: v72.3.15 passed cargo (383+11),
+> Kotlin 0 errors, JUnit 239, the synthetic anchor (md5 141200c0)
+> and a fully green GitHub Actions build (#198). The optional
 > noX pack is imported READY on device (sha256 verified); after
 > this version fixed the whole-frame heap OOM, on-device M42
 > four-frame runs on a Meizu 20 measured AI denoise
@@ -125,6 +125,31 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.15 highlights (batches 7+8+9 explicitness, defaults unchanged)
+
+- **Pano/timelapse/trail/picking (batch 7)**: pano RAW/JPG
+  mixed ordering fixed, clamped timelapse selection stated,
+  trail 0-frame explicit error, pano over-limit import
+  stated, pano save failure stated.
+- **Parameter switches (batch 8)**: clip_chroma_guard /
+  gradient_level now write requested/effective/reason
+  triples with disabled-state reasons; interp_cubic
+  residue removed, legacy key stated, never overrides
+  lanczos3.
+- **Export/share (batch 9)**: single exportPlan;
+  FITS/PNG16/TIFF downgrades stated in label and diag
+  (effective granularity tiff16/fits16/fits32/
+  tiff16_float); share files always rewritten (no stale
+  file impersonation), failures stated; portrait mask
+  direction mismatch stated in preview
+  (mask_paint_ignored always written); API<29 FITS to
+  Downloads.
+- **Verification**: three patches serial, zero rejects
+  (offsets only), cargo 383+11, Kotlin 0 errors,
+  JUnit 239, anchor 141200c0 byte-identical, Actions
+  #198 green, APK 42,965,498B. Defaults off, closed
+  pixels unchanged.
 
 ## v72.3.14 highlights (storage governance + checklist, defaults unchanged)
 
