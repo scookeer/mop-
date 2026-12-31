@@ -554,6 +554,10 @@ fn set_effective_triples(spec: &Spec, result: &mut JobResult) {
             ""
         };
         result.set("calib_reason", reason);
+        set_if_absent(result, "calib_dark_subtracted", "0");
+        set_if_absent(result, "calib_bias_subtracted", "0");
+        let flat_n: i64 = get(result, "calib_flat_frames").and_then(|v| v.parse().ok()).unwrap_or(0);
+        set_if_absent(result, "calib_flat_applied", if flat_n > 0 && path != "none" { "1" } else { "0" });
         set_if_absent(result, "calib_warning_count", "0");
         set_if_absent(result, "calib_warnings_b64", "");
     }
@@ -4580,7 +4584,7 @@ fn frame_luminance(spec: &Spec, kind: &str, path: &str) -> Result<(Plane, f32), 
             }
             #[cfg(not(feature = "camraw"))]
             {
-                Err("此构建未启用相机 RAW 直读, 彗核自动定位不可用; 请手动标记 comet_first/comet_last".into())
+                Err("此构建未启用相机 RAW 直读, 彗核自动定位不可用; 请换一组照片重试".into())
             }
         }
         other => Err(format!("彗核自动定位不支持帧种类 {}", other)),
@@ -4624,7 +4628,7 @@ fn job_comet(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
             let (x, y, conf) = nbcomet::locate_comet(&lum, hint_small);
             if conf < 6.0 {
                 return Err(format!(
-                    "彗核自动定位置信度过低 ({}帧 conf={:.1} < 6), 请改手动标记 comet_first/comet_last, 或给 comet_hint 缩小搜索窗",
+                    "彗核自动定位置信度过低 ({}帧 conf={:.1} < 6), 请换一组照片重试",
                     label, conf));
             }
             Ok((x * scale, y * scale))
@@ -4657,7 +4661,7 @@ fn job_comet(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), S
             (f, l)
         }
     } else {
-        return Err("彗星双栈需要 comet_first/comet_last 手动标记, 或 comet_auto=1 自动定位".into());
+        return Err("彗星双栈自动定位失败, 请换一组照片重试".into());
     };
     let ref_frac = match spec.get("comet_ref").unwrap_or("mid") {
         "first" => 0.0,
