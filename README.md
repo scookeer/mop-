@@ -4,21 +4,23 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.12**（versionCode 466 / crate 6.17.11）
+当前版本：**v72.3.13**（versionCode 467 / crate 6.17.12）
 
 下载（GitHub Release，仅 APK）：
 
-https://github.com/scookeer/mop-/releases/tag/build-195-v72.3.12
+https://github.com/scookeer/mop-/releases/tag/build-196-v72.3.13
 
-> 状态如实标注：v72.3.12 已通过 cargo 379+11、Kotlin 0 error、
-> JUnit 227、合成锚点 141200c0 与 GitHub Actions #195 全绿构建。
-> noX 可选包已发布并真机导入就绪（sha256 已校验），但 v72.3.11
-> 真机四臂 AI 仍 effective=0/inference_failed、成图与默认逐字节
-> 相同——AI 真生效未证。本版把推理错误原文+阶段写入 diag，
-> 并在 OrtException 时自动回退 XNNPACK 重试一次，待真机证伪。
-> AI 缩星/降噪与筛片历史臂默认全关，关时成片与既往版本逐字节一致。
-> 内置自训降噪模型（2.19MB）与 ONNX Runtime（arm64），APK 约
-> 69.3MB；缩星/降噪需另行导入 noX 可选包（约 109MB）：
+> 状态如实标注：v72.3.13 已通过 cargo 379+11、Kotlin 0 error、
+> JUnit 228、合成锚点 141200c0 与 GitHub Actions #196 全绿构建。
+> noX 可选包真机导入就绪（sha256 已校验）；本版修复整帧堆分配
+> OOM 后，魅族 20 真机 M42 四帧实测 AI 降噪 effective=1
+> （changed 18.645%）、缩星 effective=1（changed 0.125%）、
+> 双开两者均 effective=1——AI 真生效首次真机成立（实验档，
+> 默认全关；开态整趟约 10 分钟量级，成图观感收益待更多场景
+> 对照）。AI 缩星/降噪与筛片历史臂默认全关，关时成片与既往
+> 版本逐字节一致。内置自训降噪模型（2.19MB）与 ONNX Runtime
+> （arm64，deflate 入包），APK 约 42.95MB；缩星/降噪需另行
+> 导入 noX 可选包（约 109MB）：
 > https://github.com/scookeer/mop-/releases/download/nox-pack-v1/nox_color_fp16-v1.zip
 > 解压后在参数页选 onnx 本地导入（应用不联网下载）；未装包时
 > 开 AI 明示 effective=0/no_model_pack。筛片真实标定未验，
@@ -87,6 +89,24 @@ https://github.com/scookeer/mop-/releases/tag/build-195-v72.3.12
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.13 更新要点（实验档，默认关）
+
+- **AI 真生效（真机首证）**：v72.3.12 四臂同一 OOM 原文
+  （整帧 float 一次申请 290,742,352B、512MiB 堆距 OOM
+  225MB）。本版 AI 输入改流式：argb mmap 堆外、nox
+  tile512/step256 直写、denoise 直方图统计+行带累积，
+  整帧 Java 堆分配归零；provider OOM 时回首趟并明示
+  reason=out_of_memory。魅族 20 M42 四帧：降噪
+  effective=1 changed 18.645%、缩星 effective=1
+  changed 0.125%、双开均 effective=1。代价：开态整趟
+  约 10 分钟量级（首趟+AI+二趟），默认关。
+- **APK 体积**：.so 改 deflate 入包（useLegacyPackaging），
+  APK 69,270,806→42,951,086B（省 26.3MB）；安装时解压、
+  磁盘双占。
+- **验证**：两 patch 串行零 reject、cargo 379+11、Kotlin
+  0 error、JUnit 228、锚点 141200c0 逐字节不变、Actions
+  #196 全绿。默认全关。
 
 ## v72.3.12 更新要点（实验档，默认关）
 
