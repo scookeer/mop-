@@ -5,15 +5,20 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.9** (versionCode 463 / crate 6.17.8)
+Current version: **v72.3.10** (versionCode 464 / crate 6.17.9)
 
 Download (GitHub Release, APK only):
 
-https://github.com/scookeer/mop-/releases/tag/build-192-v72.3.9
+https://github.com/scookeer/mop-/releases/tag/build-193-v72.3.10
 
-> Status, stated plainly: v72.3.9 (experimental) passed cargo
-> (379+11), Kotlin 0 errors, JUnit 218, the synthetic anchor
-> (md5 141200c0) and a fully green GitHub Actions build (#192).
+> Status, stated plainly: v72.3.10 passed cargo (379+11),
+> Kotlin 0 errors, JUnit 225, the synthetic anchor (md5 141200c0)
+> and a fully green GitHub Actions build (#193). It fixes the
+> on-device finding that enabling AI reported requested=0 with an
+> empty reason (fallback checklist inherited pass-1 zeros, and
+> task-snapshot restore dropped the AI switches); enabled state
+> now reports requested=1 with an explicit reason, and deepsky
+> tone zeroed by mode reports reason=mode_not_deepsky.
 > AI shrink/denoise and the screening-history arm are all off by
 > default; with them off, output is byte-identical to before.
 > The self-trained denoise model (2.19MB) and ONNX Runtime (arm64)
@@ -115,6 +120,24 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.10 highlights (experimental, off by default)
+
+- **AI enabled-state diag fix**: on-device v72.3.9 five-arm runs
+  showed requested=0/empty reason with AI on — the two-pass
+  fallback checklist inherited pass-1 (AI off) zeros, and task
+  snapshots did not restore the AI switches. Fallback now rewrites
+  the checklist to requested=1/effective=0/reason (e.g.
+  no_model_pack); snapshots save/restore AI and bg-extract.
+- **Deepsky tone stated**: zeroed outside sky/deepsky modes now
+  always writes tone_deepsky requested/reason=mode_not_deepsky.
+- **Copy aligned**: AI denoise description/warning now state the
+  experimental two-pass behaviour and fallback explicitly.
+- **Verified**: cargo 379+11, Kotlin 0 errors, JUnit 225, anchor
+  md5 141200c0 unchanged, host enabled-state arms requested=1
+  (no-pack reasons stated), GitHub Actions #193 green, APK
+  69,270,810B. Defaults unchanged (all off); on-device AI
+  effectiveness, noX import and output look not yet verified.
 
 ## v72.3.9 highlights (experimental, off by default)
 
