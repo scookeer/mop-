@@ -4,14 +4,17 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.9**（versionCode 463 / crate 6.17.8）
+当前版本：**v72.3.10**（versionCode 464 / crate 6.17.9）
 
 下载（GitHub Release，仅 APK）：
 
-https://github.com/scookeer/mop-/releases/tag/build-192-v72.3.9
+https://github.com/scookeer/mop-/releases/tag/build-193-v72.3.10
 
-> 状态如实标注：v72.3.9 实验档已通过 cargo 379+11、Kotlin 0 error、
-> JUnit 218、合成锚点 141200c0 与 GitHub Actions #192 全绿构建；
+> 状态如实标注：v72.3.10 已通过 cargo 379+11、Kotlin 0 error、
+> JUnit 225、合成锚点 141200c0 与 GitHub Actions #193 全绿构建；
+> 本版修真机五臂发现的 AI 开关开态 diag requested=0 静默问题
+> （回退清单随首趟清零+快照恢复清 AI），开态 requested=1 与
+> 原因明示，深空档调性被模式清零亦明示 reason=mode_not_deepsky。
 > AI 缩星/降噪与筛片历史臂默认全关，关时成片与既往版本逐字节一致。
 > 本版内置自训降噪模型（2.19MB）与 ONNX Runtime（arm64），APK 增至
 > 约 69.3MB；缩星需另行导入 noX 可选包（约 109MB，本地文件导入、
@@ -81,6 +84,23 @@ https://github.com/scookeer/mop-/releases/tag/build-192-v72.3.9
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.10 更新要点（实验档，默认关）
+
+- **AI 开态 diag 修正**：真机 v72.3.9 五臂发现 AI 开关打开后
+  摘要 requested=0、reason 空——根因是二趟编排回退首趟结果时
+  清单随首趟（AI 双关）清零，且任务快照恢复不含 AI 开关。
+  本版回退时按用户开关改写清单 requested=1/effective=0/
+  reason（如 no_model_pack），快照存/恢复 AI 与背景梯度开关。
+- **深空档调性明示**：非纯天空/深空模式清零时 diag 恒写
+  tone_deepsky requested/reason=mode_not_deepsky，不再静默。
+- **文案对齐**：AI 降噪说明/警告改实验态口径（二趟编排、
+  失败降级回首趟、摘要核 requested/effective）。
+- **验证**：cargo 379+11 过、Kotlin 0 error、JUnit 225 过、
+  合成锚点 md5 141200c0 不变、主机开态三臂 requested=1
+  （无包 reason=no_model/no_starless 明示）、GitHub Actions
+  #193 全绿，APK 69,270,810B。默认全关不变；真机复跑 AI
+  真生效、nox 导入与成片观感未验。
 
 ## v72.3.9 更新要点（实验档，默认关）
 
