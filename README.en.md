@@ -5,20 +5,19 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.10** (versionCode 464 / crate 6.17.9)
+Current version: **v72.3.11** (versionCode 465 / crate 6.17.10)
 
 Download (GitHub Release, APK only):
 
-https://github.com/scookeer/mop-/releases/tag/build-193-v72.3.10
+https://github.com/scookeer/mop-/releases/tag/build-194-v72.3.11
 
-> Status, stated plainly: v72.3.10 passed cargo (379+11),
-> Kotlin 0 errors, JUnit 225, the synthetic anchor (md5 141200c0)
-> and a fully green GitHub Actions build (#193). It fixes the
-> on-device finding that enabling AI reported requested=0 with an
-> empty reason (fallback checklist inherited pass-1 zeros, and
-> task-snapshot restore dropped the AI switches); enabled state
-> now reports requested=1 with an explicit reason, and deepsky
-> tone zeroed by mode reports reason=mode_not_deepsky.
+> Status, stated plainly: v72.3.11 passed cargo (379+11),
+> Kotlin 0 errors, JUnit 226, the synthetic anchor (md5 141200c0)
+> and a fully green GitHub Actions build (#194). It deep-fixes
+> enabled AI still reporting requested=0 on device: the amend
+> only changed the in-memory checklist while the written diag
+> and summary head froze pass-1 zeros; fallback now appends a
+> diag correction block and prepends a corrected summary list.
 > AI shrink/denoise and the screening-history arm are all off by
 > default; with them off, output is byte-identical to before.
 > The self-trained denoise model (2.19MB) and ONNX Runtime (arm64)
@@ -120,6 +119,17 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.11 highlights (experimental, off by default)
+
+- **AI diag correction block**: on-device v72.3.10 eight-arm
+  retest still showed requested=0 because the amend ran after
+  diag was written. Fallback now syncs DiagDump correction
+  (superseding the pass-1 checklist) and the summary head.
+- **Verification**: cargo 379+11, Kotlin 0 errors, JUnit 226,
+  anchor 141200c0 unchanged, host enabled arms requested=1,
+  Actions #194 green, APK 69,270,810B. Off by default;
+  on-device retest pending.
 
 ## v72.3.10 highlights (experimental, off by default)
 
