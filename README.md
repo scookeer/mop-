@@ -4,14 +4,14 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.16**（versionCode 470 / crate 6.17.15）
+当前版本：**v72.3.17**（versionCode 471 / crate 6.17.16）
 
 下载（GitHub Release，仅 APK）：
 
-https://github.com/scookeer/mop-/releases/tag/build-199-v72.3.16
+https://github.com/scookeer/mop-/releases/tag/build-200-v72.3.17
 
-> 状态如实标注：v72.3.16 已通过 cargo 385+11、Kotlin 0 error、
-> JUnit 243、合成锚点 141200c0 与 GitHub Actions #199 全绿构建。
+> 状态如实标注：v72.3.17 已通过 cargo 385+11、Kotlin 0 error、
+> JUnit 250、合成锚点 141200c0 与 GitHub Actions #200 全绿构建。
 > noX 可选包真机导入就绪（sha256 已校验）；本版修复整帧堆分配
 > OOM 后，魅族 20 真机 M42 四帧实测 AI 降噪 effective=1
 > （changed 18.645%）、缩星 effective=1（changed 0.125%）、
@@ -89,6 +89,19 @@ https://github.com/scookeer/mop-/releases/tag/build-199-v72.3.16
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.17 更新要点（功能批12+13 明示化，默认不变）
+
+- **关于/反馈/分享/预览/存储（批12）**：关于页链接单一
+  来源、失效明示；反馈预填如实、分享 prune 明示删除
+  明细；延时预览无帧占位明示不冒充；关于页新增
+  存储统计段。
+- **失败明示（批13）**：SPCC/HDR 早期失败 reason 不再
+  误报（not_run 明示）、calib_requested 口径统一、
+  恒写键补齐、清单 detect 不再硬编码覆盖。
+- **验证**：cargo 385+11、Kotlin 0 error、JUnit 250、
+  锚点 141200c0 四臂逐字节不变、Actions #200 全绿，
+  APK 42,984,418B。默认全关、关态像素不变。
 
 ## v72.3.16 更新要点（功能批10+11 明示化，默认不变）
 
