@@ -5,11 +5,11 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.17** (versionCode 471 / crate 6.17.16)
+Current version: **v72.3.18** (versionCode 472 / crate 6.17.17)
 
 Download (GitHub Release, APK only):
 
-https://github.com/scookeer/mop-/releases/tag/build-200-v72.3.17
+https://github.com/scookeer/mop-/releases/tag/build-201-v72.3.18
 
 > Status, stated plainly: v72.3.15 passed cargo (383+11),
 > Kotlin 0 errors, JUnit 239, the synthetic anchor (md5 141200c0)
@@ -125,6 +125,27 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.18 highlights (M42 bright-box fix)
+
+- Root cause: the Milky-Way wide-band background layer
+  spread the bright nebula core through box blur into a
+  square-footprint pedestal (about x2712-3408/y1560-2304);
+  not display stretch, valid coverage, alignment or tone
+  tiling.
+- Fix: ds_bright wide_cap default 2.0 -> 1.2. Host
+  12-frame four-edge steps 8.35/11.37/11.55/5.93 ->
+  5.51/10.85/8.07/2.86 DN (all edges at or below the
+  Siril same-coordinate reference); gradient peaks down
+  another 5-13%, edge width unchanged.
+- Side effects, stated plainly: whole-image wide-band
+  recalibration, not a local patch (far non-box region
+  changed 45.9%, mean_abs 1.10 DN); prom40 retention
+  89.7-95.3%, lap -8.8%; synthetic anchor (yanglei measure)
+  141200c0 unchanged on four arms. NGC/M45 host
+  regression not measured.
+- Verified: cargo 385+11, Kotlin 0 errors, JUnit 250,
+  Actions #201 green, APK 42,984,518 B.
 
 ## v72.3.17 highlights (batches 12+13 explicitness, defaults unchanged)
 
