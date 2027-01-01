@@ -4,14 +4,17 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.17**（versionCode 471 / crate 6.17.16）
+当前版本：**v72.3.18**（versionCode 472 / crate 6.17.17）
 
 下载（GitHub Release，仅 APK）：
 
-https://github.com/scookeer/mop-/releases/tag/build-200-v72.3.17
+https://github.com/scookeer/mop-/releases/tag/build-201-v72.3.18
 
-> 状态如实标注：v72.3.17 已通过 cargo 385+11、Kotlin 0 error、
-> JUnit 250、合成锚点 141200c0 与 GitHub Actions #200 全绿构建。
+> 状态如实标注：v72.3.18 已通过 cargo 385+11、Kotlin 0 error、
+> JUnit 250、合成锚点 141200c0 与 GitHub Actions #201 全绿构建。
+> 本版修复 M42 亮核心周围方形亮台座（MW 宽带基底方形足迹，
+> ds_bright wide_cap 2.0→1.2；主机 12 帧四边台阶均值
+> 20.77→9.30→6.82DN，非框远区同量级重标定已披露）。
 > noX 可选包真机导入就绪（sha256 已校验）；本版修复整帧堆分配
 > OOM 后，魅族 20 真机 M42 四帧实测 AI 降噪 effective=1
 > （changed 18.645%）、缩星 effective=1（changed 0.125%）、
@@ -89,6 +92,23 @@ https://github.com/scookeer/mop-/releases/tag/build-200-v72.3.17
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.18 更新要点（M42 方框修复）
+
+- **根因**：银河增强宽带背景层把亮星云核心经盒模糊
+  摊成方形足迹台座（边界约 x2712–3408/y1560–2304），
+  非显示拉伸/valid 覆盖/对齐/tone 分块。
+- **修复**：ds_bright 路径 wide_cap 默认 2.0→1.2。
+  主机 12 帧四边台阶 8.35/11.37/11.55/5.93 →
+  5.51/10.85/8.07/2.86DN（四边 ≤ Siril 同坐标参照），
+  梯度峰再降 5–13%、边宽不收窄；核心不降反升。
+- **副作用如实**：全图宽带重标定非局部修框，非框
+  远区 changed 45.9%/mean_abs 1.10DN；prom40 保留
+  89.7–95.3%、lap −8.8%；合成锚（yanglei 口径）
+  685d79ad→283fc2a4（maxabs 1DN），CI 锚 141200c0
+  四臂不变。NGC/M45 主机回归未测。
+- **验证**：cargo 385+11、Kotlin 0 error、JUnit 250、
+  Actions #201 全绿，APK 42,984,518B。
 
 ## v72.3.17 更新要点（功能批12+13 明示化，默认不变）
 
