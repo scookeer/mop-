@@ -5,11 +5,11 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.15** (versionCode 469 / crate 6.17.14)
+Current version: **v72.3.16** (versionCode 470 / crate 6.17.15)
 
 Download (GitHub Release, APK only):
 
-https://github.com/scookeer/mop-/releases/tag/build-198-v72.3.15
+https://github.com/scookeer/mop-/releases/tag/build-199-v72.3.16
 
 > Status, stated plainly: v72.3.15 passed cargo (383+11),
 > Kotlin 0 errors, JUnit 239, the synthetic anchor (md5 141200c0)
@@ -125,6 +125,24 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.16 highlights (batches 10+11 explicitness, defaults unchanged)
+
+- **Feedback/selection/history (batch 10)**: same-second
+  feedback saves no longer overwrite; oversized result
+  image dropped with explicit note; mixed-size diag always
+  writes frame counts/size groups/canvas; pure-JPG space
+  precheck before start; screen-history triple always
+  written, invalid baseline explicit (out-of-range never
+  faked as effective).
+- **Six-mode entry (batch 11)**: empty/single-frame/comet
+  under 3/pano over-limit/unknown mode all explicit via
+  start triple (requested/effective/reason) with UI
+  pre-block; mode switch clears run-state residue.
+- **Verified**: cargo 385+11, Kotlin 0 errors, JUnit 243,
+  anchor 141200c0 byte-identical on four arms, Actions
+  #199 green, APK 42,977,598B. Defaults off, closed-state
+  pixels unchanged.
 
 ## v72.3.15 highlights (batches 7+8+9 explicitness, defaults unchanged)
 
