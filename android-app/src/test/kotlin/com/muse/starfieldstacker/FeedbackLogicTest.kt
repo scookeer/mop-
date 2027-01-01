@@ -94,4 +94,19 @@ class FeedbackLogicTest {
         assertTrue(b.contains("闪退")); assertTrue(b.contains("版本行"))
         assertTrue(b.contains("附件为反馈包 zip"))
     }
+
+    @Test fun emailBodyImageStateTruthfulAndAttachmentNamed() {
+        val withImg = FeedbackLogic.emailBody("x", "v", "feedback_1.zip",
+            imageIncluded = true, imageDropped = false)
+        assertTrue(withImg.contains("含成图缩略图"))
+        assertTrue(!withImg.contains("默认不含成图"))
+        assertTrue(withImg.contains("feedback_1.zip"))
+        assertTrue(withImg.contains("未见附件"))
+        val dropped = FeedbackLogic.emailBody("x", "v", "feedback_1.zip",
+            imageIncluded = false, imageDropped = true)
+        assertTrue(dropped.contains("已丢弃"))
+        val none = FeedbackLogic.emailBody("x", "v", "feedback_1.zip",
+            imageIncluded = false, imageDropped = false)
+        assertTrue(none.contains("不含成图"))
+    }
 }

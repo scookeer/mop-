@@ -54,7 +54,8 @@ object FeedbackClient {
             if (includeImage) resultJpeg(bitmap) else null)
 
     /** 分享包结果: imageDropped=true 时调用方须明示成图已因超限丢弃。 */
-    data class SharedPackage(val file: File, val imageDropped: Boolean)
+    data class SharedPackage(val file: File, val imageDropped: Boolean,
+                             val imageIncluded: Boolean = false)
 
     fun buildAndSaveForShare(ctx: Context, description: String, summary: String,
                               includeImage: Boolean, bitmap: Bitmap?): SharedPackage {
@@ -65,7 +66,7 @@ object FeedbackClient {
         val existing = dir.list()?.toSet() ?: emptySet()
         val name = FeedbackLogic.uniqueLocalSaveFileName("feedback_$stamp.zip", existing)
         val file = File(dir, name).apply { writeBytes(pkg.bytes) }
-        return SharedPackage(file, pkg.imageDropped)
+        return SharedPackage(file, pkg.imageDropped, pkg.imageIncluded)
     }
 
     /** 本地保存结果：displayPath 为用户可见完整路径，bytes 为包大小。 */
@@ -157,6 +158,8 @@ object FeedbackClient {
     fun emailSubject(description: String): String =
         FeedbackLogic.emailSubject(BuildConfig.VERSION_NAME, description)
 
-    fun emailBody(description: String): String =
-        FeedbackLogic.emailBody(description, DiagDump.currentVersionLines(null))
+    fun emailBody(description: String, attachmentName: String = "",
+                  imageIncluded: Boolean = false, imageDropped: Boolean = false): String =
+        FeedbackLogic.emailBody(description, DiagDump.currentVersionLines(null),
+            attachmentName, imageIncluded, imageDropped)
 }

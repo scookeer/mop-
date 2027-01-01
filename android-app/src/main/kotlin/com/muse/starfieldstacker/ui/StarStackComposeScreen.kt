@@ -193,6 +193,7 @@ data class StarStackComposeUiState(
     val tlStatus: String = "",
     val tlSummary: String = "",
     val tlPreview: Bitmap? = null,
+    val tlPreviewNote: String = "",
     val tlCanSave: Boolean = false,
     val tlSaving: Boolean = false,
     val tlStageVisited: Set<Int> = emptySet(),
@@ -1680,6 +1681,10 @@ private fun TimelapseResultContent(
                     .clip(RoundedCornerShape(16.dp)).background(Color.Black)
             )
             Text("成片文件不可用，仅显示参考帧；请重新合成。",
+                style = MaterialTheme.typography.bodySmall, color = StarPalette.Amber)
+        }
+        if (state.tlPreviewNote.isNotBlank()) {
+            Text(state.tlPreviewNote,
                 style = MaterialTheme.typography.bodySmall, color = StarPalette.Amber)
         }
         if (state.tlResultSize.isNotBlank()) {

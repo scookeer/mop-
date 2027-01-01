@@ -334,4 +334,13 @@ class TimelapseLogicTest {
         assertTrue(!TimelapseRules.priorCacheHit(
             TimelapseRules.priorKey("uri", 1000L, 123000L, 720, 960), base, true))
     }
+
+    @org.junit.Test fun previewDimsCapped() {
+        org.junit.Assert.assertEquals(720 to 480,
+            TimelapsePreview.dims(6000, 4000))
+        org.junit.Assert.assertEquals(640 to 480,
+            TimelapsePreview.dims(640, 480))
+        org.junit.Assert.assertEquals(1 to 720,
+            TimelapsePreview.dims(1, 10000))
+    }
 }

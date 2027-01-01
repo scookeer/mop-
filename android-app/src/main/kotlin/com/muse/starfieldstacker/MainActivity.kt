@@ -954,7 +954,7 @@ class MainActivity : ComponentActivity() {
                             if (shared.imageDropped) Toast.makeText(this,
                                 "成图缩略图因反馈包超上限已丢弃，其余内容完整",
                                 Toast.LENGTH_LONG).show()
-                            sendFeedbackEmail(shared.file, descText)
+                            sendFeedbackEmail(shared.file, descText, shared.imageIncluded, shared.imageDropped)
                         }
                     } catch (t: Throwable) {
                         runOnUiThread { Toast.makeText(this,
@@ -973,13 +973,14 @@ class MainActivity : ComponentActivity() {
      * chooser 直接结束且无 toast)。改 SENDTO 直达邮件应用; 失败降级
      * 系统分享并 toast 明示, 全程不静默。
      */
-    private fun sendFeedbackEmail(file: File, description: String) {
+    private fun sendFeedbackEmail(file: File, description: String,
+        imageIncluded: Boolean = false, imageDropped: Boolean = false) {
         val uri = DiagFileProvider.uriFor(file.name)
         try {
             val mail = Intent(Intent.ACTION_SENDTO,
                 Uri.parse("mailto:" + FeedbackLogic.FEEDBACK_EMAIL)).apply {
                 putExtra(Intent.EXTRA_SUBJECT, FeedbackClient.emailSubject(description))
-                putExtra(Intent.EXTRA_TEXT, FeedbackClient.emailBody(description))
+                putExtra(Intent.EXTRA_TEXT, FeedbackClient.emailBody(description, file.name, imageIncluded, imageDropped))
                 putExtra(Intent.EXTRA_STREAM, uri)
                 clipData = ClipData.newRawUri("反馈包", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -996,7 +997,7 @@ class MainActivity : ComponentActivity() {
             val share = Intent(Intent.ACTION_SEND).apply {
                 type = "application/zip"
                 putExtra(Intent.EXTRA_SUBJECT, FeedbackClient.emailSubject(description))
-                putExtra(Intent.EXTRA_TEXT, FeedbackClient.emailBody(description))
+                putExtra(Intent.EXTRA_TEXT, FeedbackClient.emailBody(description, file.name, imageIncluded, imageDropped))
                 putExtra(Intent.EXTRA_STREAM, uri)
                 clipData = ClipData.newRawUri("反馈包", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -1114,8 +1115,12 @@ class MainActivity : ComponentActivity() {
                 val zip = File(zipDir, "share_$runId.zip")
 
                 SelfCheck.zipStored(files, names, zip)
-                // v72.3.1: 会话内即时有界 (旧版只冷启动清, 连跑 share 累积)
-                StorageGovernance.pruneShareArtifacts(cacheDir, runId)
+                // v72.3.1: 会话内即时有界 (旧版只冷启动清, 连跑 share 累积);
+                // 批12: 删了什么落日志 + 状态行明示, 不静默删旧打包/成片
+                val prune = StorageGovernance.pruneShareArtifactsReport(cacheDir, runId)
+                if (prune.deletedNames.isNotEmpty())
+                    CrashLog.mark("打包清理旧分享产物 freed=" + prune.freedBytes +
+                        "B " + prune.deletedNames)
                 // MediaStore 落盘尝试 (Download/); 失败不阻塞分享
                 var mediaUri: Uri? = null
                 try {
@@ -1165,12 +1170,13 @@ class MainActivity : ComponentActivity() {
                     packEntry.reason.isNotEmpty() -> "（${plan.label}）"
                     else -> ""
                 }
+                val pruneNote = prune.note().let { if (it.isEmpty()) "" else "（$it）" }
                 val shareStatus = (if (savedToDownloads)
                     "打包已保存到 Download/" + zip.name + "（" +
                         SimpleDateFormat("HH:mm", Locale.US).format(Date()) + "）"
                 else
                     "打包已生成 " + zip.name +
-                        "（未能落盘 Download/，仅经分享发送）") + packNote
+                        "（未能落盘 Download/，仅经分享发送）") + packNote + pruneNote
                 ui.post {
                     currentShareStatus = shareStatus
                     refreshComposeUi()
@@ -1450,41 +1456,59 @@ class MainActivity : ComponentActivity() {
 
     private fun showAbout() {
         val tv = TextView(this)
-        // 关于文案中的网址（源码与发布页、OpenSkyStacker 仓库）显式绑定
-        // ClickableSpan 精确 URL，点击经系统浏览器打开（Intent ACTION_VIEW）。
-        // 不用 Linkify 自动识别：真机实测其生成的 span URL 被编码/截断
-        // （地址栏 github.com/scookeer%…，GitHub 返回 404），且会把
-        // CHANGELOG.md 误识别成链接。显式绑定只认下面两个精确网址。
-        val spanned = SpannableStringBuilder(ABOUT_TEXT)
-        for (url in listOf(
-            "https://github.com/scookeer/mop-",
-            "https://github.com/BenJuan26/OpenSkyStacker",
-        )) {
-            val start = ABOUT_TEXT.indexOf(url)
-            if (start < 0) continue
-            spanned.setSpan(
-                object : ClickableSpan() {
-                    override fun onClick(widget: View) {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    }
-                },
-                start,
-                start + url.length,
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-            )
+        // 关于文案中的网址显式绑定 ClickableSpan 精确 URL (不用 Linkify:
+        // 真机实测其 span URL 被编码/截断 404, 且误识别 CHANGELOG.md)。
+        // 批12: 链接清单单一来源 ABOUT_LINKS; 正文找不到的链接落日志
+        // 明示而非静默失效; 无浏览器时点击 Toast 明示不崩; 末尾附
+        // 存储占用明示 (旧版 usage 只进 diag, 界面无展示)。
+        fun buildSpanned(storageSection: String): SpannableStringBuilder {
+            val text = ABOUT_TEXT + "\n\n—— 存储占用 ——\n" + storageSection
+            val spanned = SpannableStringBuilder(text)
+            val linkRanges = aboutLinkRanges(text)
+            if (linkRanges.missing.isNotEmpty())
+                CrashLog.mark("关于页链接未在正文找到: " + linkRanges.missing)
+            for ((url, range) in linkRanges.ranges) {
+                spanned.setSpan(
+                    object : ClickableSpan() {
+                        override fun onClick(widget: View) {
+                            try {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            } catch (t: Throwable) {
+                                CrashLog.mark("关于页链接打开失败 $url: $t")
+                                Toast.makeText(this@MainActivity,
+                                    "没有可用的浏览器打开链接，可复制地址手动打开：$url",
+                                    Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
+                    range.first,
+                    range.last + 1,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+            return spanned
         }
-        tv.text = spanned
+        tv.text = buildSpanned("统计中…")
         tv.movementMethod = LinkMovementMethod.getInstance()
         tv.setTextSize(13f)
         tv.setPadding(dp(20), dp(12), dp(20), dp(12))
         val sv = android.widget.ScrollView(this)
-
         sv.addView(tv)
         AlertDialog.Builder(this)
             .setTitle("关于")
             .setView(sv)
             .setPositiveButton("关闭", null)
             .show()
+        val cd = cacheDir; val fd = filesDir
+        Thread {
+            val section = try {
+                StorageGovernance.displayLines(
+                    StorageGovernance.usage(cd, fd)).joinToString("\n")
+            } catch (t: Throwable) {
+                "占用统计失败：${t.message ?: t.javaClass.simpleName}"
+            }
+            ui.post { tv.text = buildSpanned(section) }
+        }.start()
     }
 
     /** 把现有业务参数与任务状态投影到 Compose；NativeEngine 参数仍沿用原映射。 */
@@ -1607,6 +1631,8 @@ class MainActivity : ComponentActivity() {
             tlStatus = if (::tlVm.isInitialized) tlVm.state.value?.status ?: "" else "",
             tlSummary = if (::tlVm.isInitialized) tlVm.state.value?.summary ?: "" else "",
             tlPreview = if (::tlVm.isInitialized) tlVm.state.value?.preview else null,
+            tlPreviewNote = if (::tlVm.isInitialized)
+                tlVm.state.value?.previewNote ?: "" else "",
             tlCanSave = if (::tlVm.isInitialized) tlVm.state.value?.canSave == true else false,
             tlSaving = if (::tlVm.isInitialized) tlVm.state.value?.saving == true else false,
             tlStageVisited = if (::tlVm.isInitialized)
@@ -1696,7 +1722,12 @@ class MainActivity : ComponentActivity() {
         share.putExtra(Intent.EXTRA_STREAM, uri)
         share.clipData = ClipData.newRawUri("延时视频", uri)
         share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        startActivity(Intent.createChooser(share, "分享延时视频"))
+        try {
+            startActivity(Intent.createChooser(share, "分享延时视频"))
+        } catch (t: Throwable) {
+            Toast.makeText(this, "分享打开失败：${t.message}。可先保存到相册再分享",
+                Toast.LENGTH_LONG).show()
+        }
     }
 
     /** 用系统播放器打开延时成片 (结果页 VideoView 预览的兜底)。 */

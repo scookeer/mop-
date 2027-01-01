@@ -281,26 +281,77 @@ object StorageGovernance {
      * (keepRunId 指定本趟), 延时 mp4 只留最新1个 (与打包目录分开计,
      * 旧 drop(1) 混排可能误删当前成片), selfcheck share zip 只留1个。
      */
-    fun pruneShareArtifacts(cacheDir: File, keepRunId: String?): Long {
+    fun pruneShareArtifacts(cacheDir: File, keepRunId: String?): Long =
+        pruneShareArtifactsReport(cacheDir, keepRunId).freedBytes
+
+    /** prune 结果 (批12): 删了什么须可明示, 旧版只回 freed 且调用方
+     *  全忽略, 旧成片/旧打包被静默删用户无从知晓。 */
+    data class PruneReport(val freedBytes: Long, val deletedNames: List<String>) {
+        fun note(): String = if (deletedNames.isEmpty()) "" else
+            "旧分享产物已清理（只留最新）：${deletedNames.joinToString("、")}"
+    }
+
+    fun pruneShareArtifactsReport(cacheDir: File, keepRunId: String?): PruneReport {
         var freed = 0L
+        val deleted = mutableListOf<String>()
         try {
             val share = File(cacheDir, "share")
             val runDirs = share.listFiles()?.filter { it.isDirectory }
                 ?.sortedByDescending { it.lastModified() } ?: emptyList()
             val keepDir = runDirs.firstOrNull { it.name == keepRunId } ?: runDirs.firstOrNull()
-            runDirs.filter { it != keepDir }.forEach { freed += deleteTree(it) }
+            runDirs.filter { it != keepDir }.forEach {
+                val before = freed; freed += deleteTree(it)
+                if (!it.exists()) deleted += it.name else if (freed > before) deleted += it.name + "(部分)"
+            }
             val videos = share.listFiles()?.filter {
                 it.isFile && it.name.endsWith(".mp4") &&
                     (it.name.startsWith("timelapse_") || it.name.startsWith("timelapse-"))
             }?.sortedByDescending { it.lastModified() } ?: emptyList()
-            videos.drop(1).forEach { val l = it.length(); if (it.delete()) freed += l }
+            // keepRunId 指定本趟时按名保留本趟成片, 不靠 mtime 猜最新
+            val keepVideo = videos.firstOrNull {
+                keepRunId != null && it.name == "timelapse_" +
+                    keepRunId.removePrefix("timelapse-") + ".mp4"
+            } ?: videos.firstOrNull()
+            videos.filter { it != keepVideo }.forEach {
+                val l = it.length(); if (it.delete()) { freed += l; deleted += it.name }
+            }
+            // 只清本应用 share_*.zip (批12: 旧版 selfcheck 下任意 .zip
+            // 都进 drop(1), 非分享包文件会被误删)
             val zips = File(cacheDir, "selfcheck").listFiles()
-                ?.filter { it.isFile && it.name.endsWith(".zip") }
+                ?.filter { it.isFile && it.name.startsWith("share_") && it.name.endsWith(".zip") }
                 ?.sortedByDescending { it.lastModified() } ?: emptyList()
-            zips.drop(1).forEach { val l = it.length(); if (it.delete()) freed += l }
+            zips.drop(1).forEach {
+                val l = it.length(); if (it.delete()) { freed += l; deleted += it.name }
+            }
         } catch (_: Throwable) {
         }
-        return freed
+        return PruneReport(freed, deleted)
+    }
+
+    /** 人读字节数 (存储明示用)。 */
+    fun humanBytes(bytes: Long): String = when {
+        bytes < 1024 -> "${bytes}B"
+        bytes < 1024 * 1024 -> String.format(java.util.Locale.US, "%.1fKB", bytes / 1024.0)
+        bytes < 1024L * 1024 * 1024 ->
+            String.format(java.util.Locale.US, "%.1fMB", bytes / 1048576.0)
+        else -> String.format(java.util.Locale.US, "%.2fGB", bytes / 1073741824.0)
+    }
+
+    /**
+     * 存储明示行 (批12: 旧版 usage 只进 diag/CrashLog, 界面无任何
+     * 展示, 冷启动/会话清理删了什么用户无从知晓)。只列非零类 +
+     * 总量 + 清理口径; 成片永不自动删明示。
+     */
+    fun displayLines(categories: List<Category>): List<String> {
+        val lines = mutableListOf<String>()
+        lines += "应用占用合计 ${humanBytes(categories.sumOf { it.bytes })}" +
+            "（中间产物上限 ${humanBytes(INTERMEDIATE_CAP_BYTES)}，超限自动清理）"
+        categories.filter { it.bytes > 0 }.sortedByDescending { it.bytes }.forEach {
+            lines += "· ${it.name} ${humanBytes(it.bytes)}（${it.files} 个文件）"
+        }
+        lines += "分享打包/延时成片/自检包各只留最新 1 个；检查点只留最近 1 个（7 天内可续算）；" +
+            "相册/Download 中的成片永不自动删除。"
+        return lines
     }
 
     /**

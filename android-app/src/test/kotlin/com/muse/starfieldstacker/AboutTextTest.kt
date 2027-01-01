@@ -24,4 +24,19 @@ class AboutTextTest {
         assertTrue(text.contains("源码与发布页: https://github.com/scookeer/mop-"))
         assertTrue(text.contains("MIT License"))
     }
+
+    @Test fun aboutLinksAllFoundInBody() {
+        val r = aboutLinkRanges(aboutText("6.17.7-starstack-v72.3.8"))
+        assertTrue(r.missing.isEmpty())
+        assertTrue(r.ranges.size == ABOUT_LINKS.size)
+        val text = aboutText("6.17.7-starstack-v72.3.8")
+        for ((url, range) in r.ranges)
+            assertTrue(text.substring(range) == url)
+    }
+
+    @Test fun aboutLinkMissingReportedNotSilent() {
+        val r = aboutLinkRanges("正文无链接")
+        assertTrue(r.ranges.isEmpty())
+        assertTrue(r.missing == ABOUT_LINKS)
+    }
 }

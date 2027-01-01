@@ -15,6 +15,28 @@ internal fun aboutText(versionName: String): String = aboutTitle(versionName) + 
 internal val ABOUT_TEXT: String
     get() = aboutText(BuildConfig.VERSION_NAME)
 
+/** 关于页可点击链接单一来源 (批12: 旧版 MainActivity 另抄一份,
+ *  文案改动时 indexOf<0 静默 continue, 链接悄悄失效无明示)。 */
+internal val ABOUT_LINKS: List<String> = listOf(
+    "https://github.com/scookeer/mop-",
+    "https://github.com/BenJuan26/OpenSkyStacker",
+)
+
+/** 链接在正文中的区间; missing 为正文里找不到的链接 (调用方须明示/落日志)。 */
+internal data class AboutLinkRanges(
+    val ranges: List<Pair<String, IntRange>>, val missing: List<String>)
+
+internal fun aboutLinkRanges(text: String, links: List<String> = ABOUT_LINKS): AboutLinkRanges {
+    val ranges = mutableListOf<Pair<String, IntRange>>()
+    val missing = mutableListOf<String>()
+    for (url in links) {
+        val start = text.indexOf(url)
+        if (start < 0) missing += url
+        else ranges += url to (start until start + url.length)
+    }
+    return AboutLinkRanges(ranges, missing)
+}
+
 private val ABOUT_BODY: String =
         "源码与发布页: https://github.com/scookeer/mop-\n\n" +
         "手机端星空 RAW 堆栈：同机位星野照片按星点自动对齐后多帧平均降噪，" +

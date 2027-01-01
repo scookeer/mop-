@@ -334,4 +334,51 @@ class StorageGovernanceTest {
         assertFalse(File(cache, "starfield-v3/frame0.src").exists())
         root.deleteRecursively()
     }
+
+    @Test fun pruneReportNamesDeletedAndKeepsNonShareZip() {
+        val root = Files.createTempDirectory("prune-report").toFile()
+        val cache = File(root, "cache")
+        val now = 1_700_000_000_000L
+        write(File(cache, "share/run1/a.bin"), 100, now)
+        write(File(cache, "share/run2/a.bin"), 100, now + 1000)
+        write(File(cache, "share/timelapse_1.mp4"), 100, now)
+        write(File(cache, "share/timelapse_2.mp4"), 100, now + 1000)
+        write(File(cache, "selfcheck/share_run1.zip"), 100, now)
+        write(File(cache, "selfcheck/share_run2.zip"), 100, now + 1000)
+        write(File(cache, "selfcheck/other.zip"), 100, now - 1000)
+        val r = StorageGovernance.pruneShareArtifactsReport(cache, "run2")
+        assertTrue(File(cache, "share/run2").exists())
+        assertFalse(File(cache, "share/run1").exists())
+        assertTrue(File(cache, "share/timelapse_2.mp4").exists())
+        assertFalse(File(cache, "share/timelapse_1.mp4").exists())
+        // 非 share_ 前缀 zip 不得被 prune 误删 (批12)
+        assertTrue(File(cache, "selfcheck/other.zip").exists())
+        assertTrue(r.deletedNames.containsAll(
+            listOf("run1", "timelapse_1.mp4", "share_run1.zip")))
+        assertTrue(r.note().contains("run1"))
+        assertTrue(r.freedBytes >= 300)
+    }
+
+    @Test fun pruneKeepsNamedTimelapseOverNewerMtime() {
+        val root = Files.createTempDirectory("prune-keep").toFile()
+        val cache = File(root, "cache")
+        val now = 1_700_000_000_000L
+        write(File(cache, "share/timelapse_100.mp4"), 100, now)
+        write(File(cache, "share/timelapse_200.mp4"), 100, now + 999_000)
+        StorageGovernance.pruneShareArtifactsReport(cache, "timelapse-100")
+        assertTrue(File(cache, "share/timelapse_100.mp4").exists())
+        assertFalse(File(cache, "share/timelapse_200.mp4").exists())
+    }
+
+    @Test fun displayLinesShowTotalAndRetention() {
+        val lines = StorageGovernance.displayLines(listOf(
+            StorageGovernance.Category("share", 2L * 1024 * 1024, 3),
+            StorageGovernance.Category("diag", 0, 0)))
+        val text = lines.joinToString("\n")
+        assertTrue(text.contains("2.0MB"))
+        assertTrue(text.contains("share"))
+        assertTrue(!text.contains("diag"))
+        assertTrue(text.contains("永不自动删除"))
+        assertEquals("512B", StorageGovernance.humanBytes(512))
+    }
 }

@@ -976,3 +976,13 @@ object TimelapseDiag {
         return sb.toString()
     }
 }
+
+/** 延时预览尺寸 (批12): 参考帧解码失败时旧版按全画布建空白图,
+ *  大画布可 OOM 把已编码成片整趟判失败; 预览恒封顶长边。 */
+object TimelapsePreview {
+    fun dims(canvasW: Int, canvasH: Int, maxDim: Int = 720): Pair<Int, Int> {
+        val w = canvasW.coerceAtLeast(1); val h = canvasH.coerceAtLeast(1)
+        val scale = minOf(1.0, maxDim.toDouble() / maxOf(w, h))
+        return maxOf(1, (w * scale).toInt()) to maxOf(1, (h * scale).toInt())
+    }
+}

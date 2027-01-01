@@ -58,6 +58,7 @@ object EffectiveChecklist {
         "bad_hint" -> "彗核手动坐标格式无效"
         "engine_default_always_on" -> "引擎默认恒开（界面关不掉，已明示）"
         "engine_version_mismatch" -> "引擎结果缺三件套键，版本不匹配"
+        "not_run" -> "任务未跑到此步（早期失败）"
         "no_trails" -> "无可用流星轨迹"
         "insufficient_frames" -> "帧数不足"
         "no_growth_data" -> "无星轨生长数据"
@@ -156,7 +157,11 @@ object EffectiveChecklist {
             else out += Entry(
                 "detect", "星点检测", requested,
                 result["detect_effective"] ?: if (path == "unknown") "0" else "1",
-                if (path == "unknown") "engine_version_mismatch" else "",
+                // 批13: 透传引擎 detect_reason (失败 not_run),
+                // 不硬编码误报版本不匹配
+                if (path == "unknown")
+                    (result["detect_reason"] ?: "").ifEmpty { "engine_version_mismatch" }
+                else "",
                 "路径 $path · 星数 ${result["detect_stars_min"] ?: "?"}..${result["detect_stars_max"] ?: "?"}"
             )
         }

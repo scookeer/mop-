@@ -147,10 +147,28 @@ object FeedbackLogic {
     }
 
     /** 正文：一句话 + 版本行 + 附件说明；不含 diag 正文（在 zip 内）。 */
-    fun emailBody(description: String, versionLines: String): String = buildString {
+    fun emailBody(description: String, versionLines: String): String =
+        emailBody(description, versionLines, "", imageIncluded = false, imageDropped = false)
+
+    /**
+     * 正文 (批12): 成图状态如实预填——旧版恒写「默认不含成图」,
+     * 用户勾选附带且已入包时与实际不符; SENDTO 附件可能被邮件
+     * 应用静默丢弃 (无异常可捕获), 正文写明附件文件名供核对,
+     * 未见附件时明示改用分享/本地保存, 不假装已发送。
+     */
+    fun emailBody(description: String, versionLines: String, attachmentName: String,
+                  imageIncluded: Boolean, imageDropped: Boolean): String = buildString {
         appendLine(description.trim().take(MAX_DESCRIPTION_CHARS).ifBlank { "（未填写描述）" })
         appendLine()
         appendLine(versionLines.trim())
-        appendLine("附件为反馈包 zip（diag/summary/崩溃日志尾部/设备信息，默认不含成图）。")
+        val imageNote = when {
+            imageIncluded -> "含成图缩略图"
+            imageDropped -> "成图缩略图因反馈包超上限已丢弃"
+            else -> "不含成图"
+        }
+        val nameNote = if (attachmentName.isNotBlank()) "「$attachmentName」" else ""
+        appendLine("附件为反馈包 zip$nameNote（diag/summary/崩溃日志尾部/设备信息，$imageNote）。")
+        if (attachmentName.isNotBlank()) appendLine(
+            "若邮件中未见附件 $attachmentName，请勿直接发送，改用应用内「分享反馈包」或「本地保存反馈包」。")
     }
 }

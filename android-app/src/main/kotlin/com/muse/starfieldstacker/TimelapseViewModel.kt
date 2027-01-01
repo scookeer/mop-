@@ -54,7 +54,9 @@ data class TimelapseUiState(
     /** 0..1 总进度 (两遍逐帧处理加权), 界面明示为帧计数口径。 */
     val progressFraction: Float = 0f,
     /** 成片文件名 (cache/share 下, DiagFileProvider 分享/播放)。 */
-    val videoFileName: String = ""
+    val videoFileName: String = "",
+    /** 预览降级明示 (参考帧不可用等); 空=正常。 */
+    val previewNote: String = ""
 )
 
 /**
@@ -171,8 +173,13 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
                     paintFile, paintW, paintH, paintFormat, paintWeight, runId
                 )
                 outFile = outcome.file
-                // v72.3.1: 延时成片只留最新 1 个 (会话内即时有界)
-                StorageGovernance.pruneShareArtifacts(app.cacheDir, null)
+                // v72.3.1: 延时成片只留最新 1 个 (会话内即时有界);
+                // 批12: 按本趟 runId 保留 + 删了什么落日志明示
+                val prune = StorageGovernance.pruneShareArtifactsReport(
+                    app.cacheDir, runId)
+                if (prune.deletedNames.isNotEmpty())
+                    CrashLog.mark("延时完成清理旧分享产物 freed=" +
+                        prune.freedBytes + "B " + prune.deletedNames)
                 val elapsed = (System.currentTimeMillis() - startedMs) / 1000.0
                 val summary = DiagDump.withVersionHeader(
                     outcome.summary(elapsed), null
@@ -195,6 +202,7 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
                                 resultHeight = outcome.canvasH,
                                 progressFraction = 1f,
                                 videoFileName = outcome.file.name,
+                                previewNote = outcome.previewNote,
                                 logLines = (s.logLines + "延时合成完成").takeLast(80)
                             )
                         )
@@ -297,6 +305,7 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
         val preview: Bitmap,
         val canvasW: Int,
         val canvasH: Int,
+        val previewNote: String = "",
         val summary: (Double) -> String
     )
 
@@ -693,11 +702,17 @@ class TimelapseViewModel(app: Application) : AndroidViewModel(app) {
                 scaled
             } else previewSource
         } else {
-            Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
+            // 批12: 参考帧不可用不静默黑图冒充预览, 尺寸封顶防 OOM
+            // 把已编码成片整趟判失败; 明示经 previewNote 到界面。
+            val (pw, ph) = TimelapsePreview.dims(canvasW, canvasH)
+            Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
         }
+        val previewNote = if (previewSource == null)
+            "参考帧预览不可用（解码失败），上方为占位图；成片文件本身已生成，可点按播放或保存后查看。"
+        else ""
 
         val fileBytes = outFile.length()
-        return Outcome(outFile, preview, canvasW, canvasH) { elapsed ->
+        return Outcome(outFile, preview, canvasW, canvasH, previewNote) { elapsed ->
             TimelapseDiag.summary(
                 params = params,
                 selectedCount = uris.size,

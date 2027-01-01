@@ -590,13 +590,14 @@ fn set_effective_triples(spec: &Spec, result: &mut JobResult, job_ok: bool) {
                 .filter(|v| !v.is_empty())
                 .or_else(|| spec.get("spcc_unavailable").map(|v| v.to_string()))
                 .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "not_solved".into())
+                // 批13: 任务早期失败未跑到 SPCC 时明示 not_run,
+                // 不误报 not_solved (解算根本没发生)
+                .unwrap_or_else(|| if job_ok { "not_solved".into() } else { "not_run".into() })
         } else {
             String::new()
         };
-        if req == "1" && eff != "1" {
-            set_if_absent(result, "spcc_unavailable_reason", &reason);
-        }
+        // unavailable_reason 恒写 (关/成功写空), 缺席不再表未请求
+        set_if_absent(result, "spcc_unavailable_reason", &reason);
         result.set("spcc_reason", &reason);
     }
     // HDR reason
@@ -605,21 +606,43 @@ fn set_effective_triples(spec: &Spec, result: &mut JobResult, job_ok: bool) {
         let eff = get(result, "hdr_effective").unwrap_or_else(|| "0".into());
         set_if_absent(result, "hdr_requested", &req);
         set_if_absent(result, "hdr_effective", &eff);
-        result.set("hdr_reason", if req == "1" && eff != "1" { "no_bracket" } else { "" });
+        // 批13: 任务早期失败未跑到 HDR 分组时明示 not_run,
+        // 不硬编码误报 no_bracket (包围与否根本未判定)
+        result.set("hdr_reason", if req == "1" && eff != "1" {
+            if job_ok { "no_bracket" } else { "not_run" }
+        } else { "" });
+        set_if_absent(result, "hdr_groups_b64", "");
     }
     // 校准 reason (requested/effective 已恒写路径口径)
     {
+        // 批13: 失败路径 set_calib_diag 未跑时帧计数键缺席,
+        // 按 spec 校准帧清单回填恒写, 不靠缺席猜 0 (选了帧
+        // 却早期失败时旧口径误报 no_frames)
+        let spec_counts = [
+            calib_list(spec, "calib_dark").len() as i64,
+            calib_list(spec, "calib_bias").len() as i64,
+            calib_list(spec, "calib_flat").len() as i64,
+        ];
+        for (k, c) in ["calib_dark_frames", "calib_bias_frames", "calib_flat_frames"]
+            .iter().zip(spec_counts.iter()) {
+            set_if_absent(result, k, &c.to_string());
+        }
         let counts: i64 = ["calib_dark_frames", "calib_bias_frames", "calib_flat_frames"]
             .iter()
             .map(|k| get(result, k).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0))
             .sum();
         let ui_req = spec.get_bool("calib_cfa_requested", spec.get_bool("calib_cfa", false));
         let path = get(result, "calib_effective").unwrap_or_else(|| "none".into());
-        set_if_absent(result, "calib_requested", if ui_req { "cfa" } else { "legacy" });
+        // requested 兜底与成功路径同口径 (calib_cfa 显式值),
+        // 不用界面意图键: 成功 legacy/失败 cfa 两口径曾不一致
+        set_if_absent(result, "calib_requested", calib_requested_reason(spec).0);
         set_if_absent(result, "calib_effective", &path);
         // 校准帧在场但未生效时原因不得为空: 具体枚举区分
         // 无帧 / 有帧未应用 / CFA 请求落 legacy 回退。
-        let reason = if path == "none" && counts > 0 {
+        let reason = if path == "none" && counts > 0 && !job_ok {
+            // 选了校准帧但任务早期失败未跑到校准: 明示 not_run
+            "not_run"
+        } else if path == "none" && counts > 0 {
             "frames_present_not_applied"
         } else if ui_req && path == "rgb-legacy" {
             "cfa_not_applied_legacy_fallback"
@@ -1056,6 +1079,25 @@ mod effective_triples_tests {
             &[("calib_effective","cfa"),("calib_flat_frames","8"),
               ("calib_flat_applied","1")]);
         assert_eq!(get(&r12,"calib_flat_applied"),"1");
+        // 批13: 早期失败 (job_ok=false) 三件套 reason=not_run,
+        // 不误报 no_bracket/not_solved; 校准帧计数按 spec 回填,
+        // requested 与成功路径同口径 legacy
+        let spec13 = parse_spec("job=stack\nspcc_requested=1\nhdr=1\ncalib_cfa=0\ncalib_cfa_requested=1\ncalib_dark=/x/d1.dng\nmeteor=0\n");
+        let mut r13 = JobResult::new();
+        set_effective_triples(&spec13, &mut r13, false);
+        assert_eq!(get(&r13,"spcc_reason"),"not_run");
+        assert_eq!(get(&r13,"hdr_reason"),"not_run");
+        assert_eq!(get(&r13,"hdr_groups_b64"),"");
+        assert_eq!(get(&r13,"calib_reason"),"not_run");
+        assert_eq!(get(&r13,"calib_dark_frames"),"1");
+        assert_eq!(get(&r13,"calib_requested"),"legacy");
+        // 早期失败但 SPCC 原因启动前已知 (missing_hint) 保留具体码
+        let spec14 = parse_spec("job=stack\nspcc_requested=1\nspcc_unavailable=missing_hint\nmeteor=0\n");
+        let mut r14 = JobResult::new();
+        set_effective_triples(&spec14, &mut r14, false);
+        assert_eq!(get(&r14,"spcc_reason"),"missing_hint");
+        // 关臂 unavailable_reason 恒写空
+        assert_eq!(get(&r3,"spcc_unavailable_reason"),"");
         // 场景 diag 原始行 (验收贴行证明)
         for (tag, rr, keys) in [
             ("meteor_count", &r, &["meteor_requested","meteor_effective","meteor_output_px","meteor_reason"][..]),
