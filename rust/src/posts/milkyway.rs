@@ -653,8 +653,8 @@ pub fn enhance_milky_way_s(
                 // (>>cap) 不再经 r108/r324 盒模糊摊成方形台座;
                 // s1/s2/base 本地项不动, 核心纹理保留。
                 // SF_MW_WIDE_CAP<=0 回旧口径。
-                // 亮天空深空组强钳 (2x bg), 其余温和钳 (4x, 锚点逐字节不变)。
-                let wide_cap = pp.mw.wide_cap.unwrap_or(if ds_bright() { 2.0 } else if ds_tex() { 4.0 } else { 0.0 });
+                // 亮天空深空组强钳 (1.2x bg, M42 方框残余台阶量测), 其余温和钳 (4x, 锚点逐字节不变)。
+                let wide_cap = pp.mw.wide_cap.unwrap_or(if ds_bright() { 1.2 } else if ds_tex() { 4.0 } else { 0.0 });
                 let base_wide: Vec<f32> = if wide_cap > 0.0 {
                     let cap = (bg_lum.max(1e-5) * wide_cap as f64) as f32;
                     base.iter().map(|&v| v.min(cap)).collect()
