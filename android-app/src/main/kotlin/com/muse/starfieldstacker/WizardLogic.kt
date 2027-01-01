@@ -176,6 +176,44 @@ object PhotoFormatFilter {
     }
 }
 
+/**
+ * 大批量选图空间估算 (纯逻辑): 纯 JPG/PNG 组每帧解码为 packed ARGB
+ * 落缓存 (长边封顶 maxDim), 张数大时该项随张数线性增长——旧体检
+ * estTemp 固定约 600MB 不随张数, 200 张 3000×2000 实际 argb 缓存
+ * 约 4.8GB 却显示远小于此, 且纯 JPG 分支启动前无空间预检, 写到
+ * 中途才以通用 IO 错误失败。本估算供体检芯片与启动预检同口径。
+ */
+object SelectionSpaceEstimate {
+    /** 单帧封顶后 ARGB 字节 (保持宽高比, 与 decodeSampled 精确缩放同口径)。 */
+    fun argbBytes(width: Int, height: Int, maxDim: Int): Long {
+        if (width <= 0 || height <= 0 || maxDim <= 0) return 0L
+        val long = maxOf(width, height)
+        val (w, h) = if (long <= maxDim) width to height else {
+            val scale = maxDim.toDouble() / long
+            maxOf(1, Math.round(width * scale).toInt()) to
+                maxOf(1, Math.round(height * scale).toInt())
+        }
+        return w.toLong() * h.toLong() * 4L
+    }
+
+    /**
+     * 整组预计缓存: 已知尺寸逐帧 argb 之和, 未知尺寸按已知均值外推
+     * (全未知返回 0 = 无法估算, 调用方明示不编造); 再加画布临时
+     * (多数帧封顶尺寸 ×64B/px, 与引擎空间预检同口径)。
+     */
+    fun estimateBytes(dimensions: List<Pair<Int, Int>>, count: Int, maxDim: Int): Long {
+        val known = dimensions.filter { it.first > 0 && it.second > 0 }
+        if (known.isEmpty() || count <= 0) return 0L
+        val perFrame = known.map { argbBytes(it.first, it.second, maxDim) }
+        val avg = perFrame.sum() / perFrame.size
+        val argbTotal = perFrame.sum() + avg * (count - known.size).coerceAtLeast(0)
+        val canvas = known.groupingBy { it }.eachCount().entries
+            .maxWithOrNull(compareBy({ it.value }, { it.key.first.toLong() * it.key.second }))!!.key
+        val canvasPx = argbBytes(canvas.first, canvas.second, maxDim) / 4L
+        return argbTotal + canvasPx * 64L
+    }
+}
+
 /** 体检芯片: 一项一芯片, 警告异色, 不再拼一段文本。 */
 data class PreflightChip(val label: String, val value: String, val warning: Boolean = false)
 
@@ -321,6 +359,76 @@ object PanoRules {
 
     /** 单张长边封顶 (与 PanoViewModel 下发 maxDim 同口径)。 */
     fun maxDimFor(count: Int): Int = if (count > 6) 2048 else 4096
+}
+
+/**
+ * 六模式入口启动判定 (纯函数, 批11): 深空/地景/彗星/全景/延时/星轨
+ * (含纯天空/流星同口径) 空选/单帧/超限在启动前统一拦截, 不再靠
+ * 各入口散落的 `<2` 判断——彗星此前选 2 张界面放行、引擎才报
+ * insufficient_frames; 星轨单帧引擎曾假成功 valid=1 与界面门不一致。
+ * 判定带 requested/effective/reason 三元组供 diag/CrashLog 对账:
+ * 放行 effective=入口 id、reason 空; 拦截 effective 空、reason 枚举。
+ * 全景/延时文案沿用 PanoRules/TimelapseRules 原文案不改口径。
+ */
+object ModeStartRules {
+    data class Decision(
+        val requested: String,
+        val effective: String,
+        val reason: String,
+        val message: String?
+    ) {
+        val canStart: Boolean get() = message == null
+        fun diagLine(count: Int): String =
+            "mode_start_requested=$requested mode_start_effective=$effective " +
+                "mode_start_reason=$reason mode_start_count=$count"
+    }
+
+    fun minFrames(entry: StackModeEntry): Int = when (entry) {
+        StackModeEntry.COMET -> 3
+        StackModeEntry.TIMELAPSE -> TimelapseRules.MIN_FRAMES
+        else -> 2
+    }
+
+    fun maxFrames(entry: StackModeEntry): Int? = when (entry) {
+        StackModeEntry.PANORAMA -> PanoRules.MAX_FRAMES
+        StackModeEntry.TIMELAPSE -> TimelapseRules.MAX_FRAMES
+        else -> null // 堆栈类无总张数上限 (批7判定线待拍板, 不自创)
+    }
+
+    fun decision(
+        entry: StackModeEntry, count: Int,
+        timelapseParams: TimelapseParams = TimelapseParams()
+    ): Decision {
+        fun blocked(reason: String, message: String) =
+            Decision(entry.id, "", reason, message)
+        return when (entry) {
+            StackModeEntry.PANORAMA -> when {
+                count < PanoRules.MIN_FRAMES ->
+                    blocked("insufficient_frames", PanoRules.startBlockReason(count)!!)
+                count > PanoRules.MAX_FRAMES ->
+                    blocked("too_many_frames", PanoRules.startBlockReason(count)!!)
+                else -> Decision(entry.id, entry.id, "", null)
+            }
+            StackModeEntry.TIMELAPSE -> {
+                val block = TimelapseRules.startBlockReason(count, timelapseParams)
+                when {
+                    block == null -> Decision(entry.id, entry.id, "", null)
+                    count < TimelapseRules.MIN_FRAMES ->
+                        blocked("insufficient_frames", block)
+                    count > TimelapseRules.MAX_FRAMES ->
+                        blocked("too_many_frames", block)
+                    else -> blocked("stride_output_too_few", block)
+                }
+            }
+            else -> {
+                val min = minFrames(entry)
+                if (count < min) blocked(
+                    "insufficient_frames",
+                    "${entry.title}至少需要 $min 张照片（当前 $count 张）"
+                ) else Decision(entry.id, entry.id, "", null)
+            }
+        }
+    }
 }
 
 /** 全景进度阶段 (与③期阶段清单同呈现口径, 只按现有进度文案映射)。 */

@@ -464,11 +464,36 @@ pub fn run_job(spec_path: &Path, result_path: &Path, prog: JobProg) -> i32 {
         "spcc" => job_spcc(&spec, &mut result),
         _ => Err(format!("未知任务类型: {}", job)),
     };
+    // 批11 六模式启动三元组恒写: start_requested=job[:mode],
+    // 成功 effective 同值 reason 空; 失败 effective 空、reason 枚举
+    // (insufficient_frames/too_many_frames/unknown_job/unknown_mode/
+    // job_failed), 空选/单帧/未知模式不再靠 error 文本猜。
+    let start_requested = if matches!(job.as_str(), "stack" | "comet" | "sho") {
+        format!("{}:{}", job, spec.get_i32("mode", 0))
+    } else {
+        job.clone()
+    };
+    let frame_count = if job == "pano" {
+        ["pano_input", "image", "image_raw"].iter()
+            .map(|k| spec.get(k).map(|v| v.lines().filter(|l| !l.is_empty()).count()).unwrap_or(0))
+            .sum::<usize>()
+    } else {
+        spec.frames.len()
+    };
+    let min_frames = match job.as_str() {
+        "comet" => 3,
+        "stack" | "sho" | "pano" => 2,
+        _ => 0,
+    };
     match outcome {
         Ok(()) => {
             if matches!(job.as_str(), "stack" | "sho" | "comet") {
-                set_effective_triples(&spec, &mut result);
+                set_effective_triples(&spec, &mut result, true);
             }
+            result.set("start_requested", &start_requested);
+            result.set("start_effective", &start_requested);
+            result.set("start_reason", "");
+            result.set_i64("start_frame_count", frame_count as i64);
             result.set("ok", "1");
         }
         Err(e) => {
@@ -478,8 +503,48 @@ pub fn run_job(spec_path: &Path, result_path: &Path, prog: JobProg) -> i32 {
             // 失败路径也补三件套 (如 drizzle 冲突明确报错时
             // diag 仍可对账 requested/effective/reason)
             if matches!(job.as_str(), "stack" | "sho" | "comet") {
-                set_effective_triples(&spec, &mut result);
+                set_effective_triples(&spec, &mut result, false);
             }
+            // 全景失败三元组补齐 (批7仅成功恒写 effective/reason,
+            // 空选/单帧/超限/载入失败此前缺键靠猜)
+            if job == "pano" {
+                if result.kv.iter().all(|(k, _)| k != "pano_requested") {
+                    result.set_i64("pano_requested", frame_count as i64);
+                }
+                if result.kv.iter().all(|(k, _)| k != "pano_effective") {
+                    result.set("pano_effective", "0");
+                }
+                if result.kv.iter().all(|(k, _)| k != "pano_reason") {
+                    result.set("pano_reason", if frame_count < 2 {
+                        "insufficient_frames"
+                    } else if frame_count > 12 {
+                        "too_many_frames"
+                    } else {
+                        "pano_failed"
+                    });
+                }
+            }
+            let known_job = matches!(job.as_str(),
+                "stack" | "sho" | "comet" | "probe" | "mask_model" |
+                "mask_render" | "trail_toggle" | "pano" | "render_preview" |
+                "export_png16" | "export_tiff16" | "export_tiff16_float" |
+                "export_fits16" | "export_fits32" | "spcc");
+            let reason = if !known_job {
+                "unknown_job"
+            } else if matches!(job.as_str(), "stack" | "comet")
+                && !(0..=3).contains(&spec.get_i32("mode", 0)) {
+                "unknown_mode"
+            } else if min_frames > 0 && frame_count < min_frames {
+                "insufficient_frames"
+            } else if job == "pano" && frame_count > 12 {
+                "too_many_frames"
+            } else {
+                "job_failed"
+            };
+            result.set("start_requested", &start_requested);
+            result.set("start_effective", "");
+            result.set("start_reason", reason);
+            result.set_i64("start_frame_count", frame_count as i64);
             result.set("ok", "0");
             result.set("error_b64", &b64_encode(e.as_bytes()));
         }
@@ -500,7 +565,7 @@ pub fn run_job(spec_path: &Path, result_path: &Path, prog: JobProg) -> i32 {
 /// finish_linear/set_calib_diag 写), 只补缺口: reason 枚举、
 /// drizzle/meteor/detect 三件套、tiff 非 TIFF 路径、video
 /// 计数恒写 (缺席不再表 0)。不改任何像素路径。
-fn set_effective_triples(spec: &Spec, result: &mut JobResult) {
+fn set_effective_triples(spec: &Spec, result: &mut JobResult, job_ok: bool) {
     fn get(result: &JobResult, k: &str) -> Option<String> {
         result.kv.iter().rev().find(|(kk, _)| kk == k).map(|(_, v)| v.clone())
     }
@@ -586,7 +651,11 @@ fn set_effective_triples(spec: &Spec, result: &mut JobResult) {
             if trails_mode || path != "unknown" { if trails_mode { "0" } else { "1" } } else { "0" });
         result.set("detect_reason",
             if trails_mode { "not_applicable" }
-            else if path == "unknown" { "engine_version_mismatch" } else { "" });
+            // 批11: 失败路径 detect 未跑到时明示 not_run, 不误报
+            // engine_version_mismatch (成功却缺 detect_path 才算版本不匹配)
+            else if path == "unknown" {
+                if job_ok { "engine_version_mismatch" } else { "not_run" }
+            } else { "" });
     }
     // drizzle 三件套 + scale/pixfrac 恒写
     {
@@ -785,7 +854,7 @@ mod effective_triples_tests {
         let spec = parse_spec(spec_text);
         let mut r = JobResult::new();
         for (k, v) in preset { r.set(k, v); }
-        set_effective_triples(&spec, &mut r);
+        set_effective_triples(&spec, &mut r, true);
         r
     }
     fn get(r: &JobResult, k: &str) -> String {
@@ -824,6 +893,20 @@ mod effective_triples_tests {
         assert_eq!(get(&e3,"meteor_enhance_effective"),"2");
         assert_eq!(get(&e3,"meteor_enhance_reason"),"");
     }
+
+    #[test]
+    fn batch11_detect_not_run_on_failure() {
+        // 失败路径 detect 未跑: reason=not_run 不误报版本不匹配
+        let spec = parse_spec("job=stack\nmode=1\n");
+        let mut r = JobResult::new();
+        set_effective_triples(&spec, &mut r, false);
+        assert_eq!(get(&r, "detect_reason"), "not_run");
+        assert_eq!(get(&r, "detect_effective"), "0");
+        // 成功却缺 detect_path 仍报版本不匹配
+        let ok = run("job=stack\nmode=1\n", &[]);
+        assert_eq!(get(&ok, "detect_reason"), "engine_version_mismatch");
+    }
+
     #[test]
     fn batch8_switch_residue_triples() {
         // clip: 纯净关时请求不生效明示; 纯净开且 clip 已应用生效
@@ -2124,9 +2207,11 @@ fn lin_options(spec: &Spec) -> LinOptions {
     opt.screen_exclude = parse_idx("screen_exclude");
     opt.screen_undo = parse_idx("screen_undo");
     // 筛片历史基线三键 (Kotlin 填充): 坏值回落禁用口径 0/0/-1 明示。
-    opt.screen_history_score = spec.get_f32("screen_history_score", 0.0);
-    if !opt.screen_history_score.is_finite() || opt.screen_history_score < 0.0 || opt.screen_history_score > 1.0 {
-        opt.screen_history_score = 0.0;
+    if let Some(raw) = spec.get("screen_history_score") {
+        match raw.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => opt.screen_history_score = v,
+            _ => opt.screen_history_invalid = true,
+        }
     }
     opt.screen_history_sample = spec.get_i32("screen_history_sample", 0).max(0);
     opt.screen_history_age = spec.get_i32("screen_history_age", -1).max(-1);
@@ -2437,6 +2522,12 @@ fn fits_exptime_ev(path: &Path) -> Option<f64> {
 fn job_stack(spec: &Spec, result: &mut JobResult, prog: JobProg) -> Result<(), String> {
     let engine = spec.get("engine").unwrap_or("linear");
     let out_prefix = spec.get("out_prefix").ok_or("缺 out_prefix")?.to_string();
+    // 批11 空选/单帧边界: 与界面 ModeStartRules 同门 (>=2)。
+    // 此前空选误报「DNG 帧列表为空」, 星轨单帧假成功 valid=1。
+    if spec.frames.len() < 2 {
+        return Err(format!(
+            "堆栈至少需要 2 帧（当前 {} 帧）", spec.frames.len()));
+    }
     // 旧壳对 JPG/PNG 传 engine=8bit: 已并入线性管线 (帧种类为 argb)
     let _ = engine;
     // 身份不一致 → 报错; 仅文件系统环境问题 → 断点续算不可用, 主任务照常运行并如实告知。
@@ -2948,7 +3039,28 @@ fn stack_mixed(
             .map(|(i, d)| format!("第{}帧 {}°", i + 1, d))
             .collect::<Vec<_>>().join("; ")
     ));
+    // 混合尺寸结构化 diag (旧仅 summary 文案, 对账靠猜): 输入帧数/
+    // 尺寸组数/未知尺寸数/归一帧数/画布, 恒写不靠缺键。
+    {
+        let mut groups: Vec<(i32, i32)> = Vec::new();
+        let mut unknown = 0usize;
+        for i in 0..spec.frames.len() as i32 {
+            match src.native_dims(i) {
+                Some(d) if d.0 > 0 && d.1 > 0 => {
+                    if !groups.contains(&d) { groups.push(d); }
+                }
+                _ => unknown += 1,
+            }
+        }
+        result.set_i64("input_frame_count", spec.frames.len() as i64);
+        result.set_i64("input_size_groups", groups.len() as i64);
+        result.set_i64("input_size_unknown", unknown as i64);
+        result.set_i64("canvas_width", src.w as i64);
+        result.set_i64("canvas_height", src.h as i64);
+        result.set("stack_path", if pure_rotate { "pure_rotate" } else { "mixed" });
+    }
     let normalized = src.normalized_frames();
+    result.set_i64("normalized_frame_count", normalized.len() as i64);
     if normalized.is_empty() {
         note.push_str("尺寸/方向归一: 全部帧与画布同尺寸直通\n");
     } else {
@@ -4278,6 +4390,10 @@ fn finish_linear(
     result.set("score_baseline", if r.score_baseline.is_empty() { "na" } else { &r.score_baseline });
     result.set("screen_counts", if r.screen_counts.is_empty() { "na" } else { &r.screen_counts });
     result.set("screen_undo", &r.screen_undo_diag);
+    result.set_i64("screen_history_requested", if r.screen_history_requested { 1 } else { 0 });
+    result.set_i64("screen_history_effective", if r.screen_history_effective { 1 } else { 0 });
+    result.set("screen_history_reason", &r.screen_history_reason);
+    result.set("screen_history_score", &format!("{:.4}", r.screen_history_score));
     result.set("screen_history_diag", if r.screen_history_diag.is_empty() { "na" } else { &r.screen_history_diag });
     // 背景提取 diag 恒写 (未请求 requested=0, 不靠缺键猜)
     result.set_i64("bg_extract_requested", if r.bg_extract_requested { 1 } else { 0 });
@@ -4898,8 +5014,13 @@ fn frame_luminance(spec: &Spec, kind: &str, path: &str) -> Result<(Plane, f32), 
             }).collect();
             Ok((Plane::new(w, h, v)?, 1.0))
         }
-        "argb" => {
-            let (w, h) = (spec.get_i32("width", 0), spec.get_i32("height", 0));
+        // 批11: 混合组帧种类 argb@宽x高[@方向] 与 stack 同口径,
+        // 此前彗核定位报不支持帧种类、reason 只剩 comet_failed。
+        k if k == "argb" || k.starts_with("argb@") => {
+            let (w, h) = match parse_frame_kind(kind, path) {
+                Ok(FrameKind::Argb(_, Some(dims), _)) => dims,
+                _ => (spec.get_i32("width", 0), spec.get_i32("height", 0)),
+            };
             let n = checked_image_pixels(w, h)?;
             let px = read_i32_plane_file(path, n)?;
             Ok((argb_to_lum(&pano::Image { w, h, px }), 1.0))

@@ -45,22 +45,32 @@ object FeedbackClient {
     }
 
     private fun buildPackageBytes(ctx: Context, description: String, summary: String,
-                                  includeImage: Boolean, bitmap: Bitmap?): ByteArray =
-        FeedbackLogic.buildPackage(
+                                  includeImage: Boolean, bitmap: Bitmap?):
+            FeedbackLogic.PackageResult =
+        FeedbackLogic.buildPackageResult(
             description, metaText(ctx),
             DiagDump.lastDiagText() ?: DiagDump.readLastDiagFromDisk() ?: "",
             summary, CrashLog.tailLines(500),
             if (includeImage) resultJpeg(bitmap) else null)
 
+    /** 分享包结果: imageDropped=true 时调用方须明示成图已因超限丢弃。 */
+    data class SharedPackage(val file: File, val imageDropped: Boolean)
+
     fun buildAndSaveForShare(ctx: Context, description: String, summary: String,
-                              includeImage: Boolean, bitmap: Bitmap?): File {
+                              includeImage: Boolean, bitmap: Bitmap?): SharedPackage {
         val pkg = buildPackageBytes(ctx, description, summary, includeImage, bitmap)
-        val name = "feedback_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.zip"
-        return File(shareDir(ctx), name).apply { writeBytes(pkg) }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val dir = shareDir(ctx)
+        // 同秒连发不得覆盖上一包 (旧包可能正被邮件/分享应用读取)
+        val existing = dir.list()?.toSet() ?: emptySet()
+        val name = FeedbackLogic.uniqueLocalSaveFileName("feedback_$stamp.zip", existing)
+        val file = File(dir, name).apply { writeBytes(pkg.bytes) }
+        return SharedPackage(file, pkg.imageDropped)
     }
 
     /** 本地保存结果：displayPath 为用户可见完整路径，bytes 为包大小。 */
-    data class SavedLocally(val displayPath: String, val bytes: Int)
+    data class SavedLocally(val displayPath: String, val bytes: Int,
+                            val imageDropped: Boolean = false)
 
     /**
      * 本地保存反馈包（不联网、不自动上传、免存储权限）：
@@ -73,12 +83,25 @@ object FeedbackClient {
         val pkg = buildPackageBytes(ctx, description, summary, includeImage, bitmap)
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val name = FeedbackLogic.localSaveFileName(BuildConfig.VERSION_NAME, stamp)
-        return if (Build.VERSION.SDK_INT >= 29) saveViaMediaStore(ctx, name, pkg)
-               else saveToAppExternalDownloads(ctx, name, pkg)
+        val saved = if (Build.VERSION.SDK_INT >= 29) saveViaMediaStore(ctx, name, pkg.bytes)
+               else saveToAppExternalDownloads(ctx, name, pkg.bytes)
+        return saved.copy(imageDropped = pkg.imageDropped)
     }
 
-    private fun saveViaMediaStore(ctx: Context, name: String, pkg: ByteArray): SavedLocally {
+    private fun saveViaMediaStore(ctx: Context, baseName: String, pkg: ByteArray): SavedLocally {
         val resolver = ctx.contentResolver
+        // 同秒连存: 先查同目录既有 DISPLAY_NAME 避让, 不靠 MediaStore
+        // 自动改名 (自动名与回报路径可能不一致)。
+        val existing = mutableSetOf<String>()
+        try {
+            resolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
+                arrayOf("${FeedbackLogic.LOCAL_SAVE_RELATIVE_PATH}%"), null)?.use { c ->
+                while (c.moveToNext()) c.getString(0)?.let { existing += it }
+            }
+        } catch (_: Throwable) { }
+        val name = FeedbackLogic.uniqueLocalSaveFileName(baseName, existing)
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
@@ -122,7 +145,9 @@ object FeedbackClient {
         val dir = File(base, "StarStackFeedback").apply {
             if (!exists() && !mkdirs()) throw IllegalStateException("无法创建目录 $absolutePath")
         }
-        val file = File(dir, name)
+        // 同秒连存不得覆盖先前反馈包
+        val existing = dir.list()?.toSet() ?: emptySet()
+        val file = File(dir, FeedbackLogic.uniqueLocalSaveFileName(name, existing))
         file.writeBytes(pkg)
         if (file.length() != pkg.size.toLong())
             throw IllegalStateException("写入不完整：${file.length()}/${pkg.size} 字节")

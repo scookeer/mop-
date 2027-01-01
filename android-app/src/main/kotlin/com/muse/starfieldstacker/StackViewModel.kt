@@ -1092,6 +1092,20 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                     // 横竖混组/180° 倒置帧带 argb@宽x高@方向 交引擎
                     // 按 EXIF 方向差旋转归一到多数帧画布, 不再在壳层
                     // 盲转顺时针 90° (方向符号猜错会被门控跳过)。
+                    // 大批量空间预检 (纯 JPG 分支旧无预检): 每帧 argb
+                    // 缓存随张数线性增长, 先按文件头尺寸估算, 不足时
+                    // 启动前明示, 不写到中途才通用 IO 失败。尺寸全
+                    // 读不到时估算为 0 不拦截 (解码阶段仍会明示)。
+                    val boundDims = sorted.mapNotNull {
+                        FrameIo.boundsOf(app.contentResolver, it)
+                    }
+                    val estCache = SelectionSpaceEstimate.estimateBytes(boundDims, n, 3000)
+                    val freeCache = app.cacheDir.freeSpace
+                    if (estCache > 0 && freeCache > 0 && freeCache < estCache) {
+                        throw IOException("临时空间不足：本次 $n 张照片预计需约 " +
+                            (estCache shr 20) + " MB 缓存（逐帧解码缓存+处理临时），当前可用 " +
+                            (freeCache shr 20) + " MB。请清理空间或减少张数后重试。")
+                    }
                     val dims = ArrayList<Pair<Int, Int>>(n)
                     val oris = ArrayList<Int>(n)
                     val files = ArrayList<File>(n)

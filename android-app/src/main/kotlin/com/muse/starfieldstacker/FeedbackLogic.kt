@@ -32,6 +32,25 @@ object FeedbackLogic {
 
     data class Entry(val name: String, val bytes: ByteArray)
 
+    /**
+     * 同名避让: 同一秒内连存两次不得覆盖先前反馈包 (API<29 直接
+     * writeBytes 会静默覆盖; MediaStore 自动改名又与回报路径不一致)。
+     * 已存在集合含原名时依次加 _2/_3 后缀 (扩展名前)。
+     */
+    fun uniqueLocalSaveFileName(name: String, existing: Set<String>): String {
+        if (name !in existing) return name
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var i = 2
+        while ("${stem}_$i$ext" in existing) i++
+        return "${stem}_$i$ext"
+    }
+
+    /** 组包结果: imageDropped=true 表示成图因超限被丢弃 (调用方须明示)。 */
+    data class PackageResult(val bytes: ByteArray, val imageIncluded: Boolean,
+                             val imageDropped: Boolean)
+
     fun truncateUtf8(text: String, maxBytes: Int): ByteArray {
         val raw = text.toByteArray(Charsets.UTF_8)
         if (raw.size <= maxBytes) return raw
@@ -57,6 +76,35 @@ object FeedbackLogic {
     fun buildPackage(
         description: String, meta: String, diag: String, summary: String,
         crashLog: String, resultJpeg: ByteArray? = null
+    ): ByteArray = buildPackageResult(description, meta, diag, summary, crashLog, resultJpeg).bytes
+
+    /**
+     * 组包 (带降级明示): 成图使包超上限时不整包失败——丢弃成图重组,
+     * manifest 记 result_image_dropped=package_too_large, 结果
+     * imageDropped=true 由调用方对用户明示; 无成图仍超限才抛错。
+     */
+    fun buildPackageResult(
+        description: String, meta: String, diag: String, summary: String,
+        crashLog: String, resultJpeg: ByteArray? = null
+    ): PackageResult {
+        val withImage = assemble(description, meta, diag, summary, crashLog, resultJpeg, false)
+        val limit = if (resultJpeg == null) MAX_DEFAULT_PACKAGE_BYTES else MAX_PACKAGE_BYTES
+        if (withImage.size <= limit) {
+            return PackageResult(withImage,
+                resultJpeg != null && resultJpeg.isNotEmpty(), false)
+        }
+        if (resultJpeg == null || resultJpeg.isEmpty()) {
+            require(withImage.size <= limit) { "反馈包 ${withImage.size} 字节超过上限 $limit" }
+        }
+        val dropped = assemble(description, meta, diag, summary, crashLog, null, true)
+        require(dropped.size <= MAX_DEFAULT_PACKAGE_BYTES) {
+            "反馈包 ${dropped.size} 字节超过上限 $MAX_DEFAULT_PACKAGE_BYTES" }
+        return PackageResult(dropped, false, true)
+    }
+
+    private fun assemble(
+        description: String, meta: String, diag: String, summary: String,
+        crashLog: String, resultJpeg: ByteArray?, imageDropped: Boolean
     ): ByteArray {
         val entries = mutableListOf(
             Entry("meta.txt", truncateUtf8(meta, 8 * 1024)),
@@ -69,7 +117,9 @@ object FeedbackLogic {
         if (resultJpeg != null && resultJpeg.isNotEmpty()) entries += Entry("result.jpg", resultJpeg)
         val manifest = buildString {
             append("{\n  \"format\": \"starfield-feedback-v1\",\n")
-            append("  \"includes_result_image\": ${resultJpeg != null && resultJpeg.isNotEmpty()},\n  \"entries\": [\n")
+            append("  \"includes_result_image\": ${resultJpeg != null && resultJpeg.isNotEmpty()},\n")
+            if (imageDropped) append("  \"result_image_dropped\": \"package_too_large\",\n")
+            append("  \"entries\": [\n")
             entries.forEachIndexed { i, e ->
                 append("    {\"name\": \"${jsonEscape(e.name)}\", \"bytes\": ${e.bytes.size}, \"sha256\": \"${sha256(e.bytes)}\"}")
                 append(if (i == entries.lastIndex) "\n" else ",\n")
@@ -84,10 +134,7 @@ object FeedbackLogic {
             add("manifest.json", manifest.toByteArray(Charsets.UTF_8))
             entries.forEach { add(it.name, it.bytes) }
         }
-        val pkg = out.toByteArray()
-        val limit = if (resultJpeg == null) MAX_DEFAULT_PACKAGE_BYTES else MAX_PACKAGE_BYTES
-        require(pkg.size <= limit) { "反馈包 ${pkg.size} 字节超过上限 $limit" }
-        return pkg
+        return out.toByteArray()
     }
 
     /** 主题：版本 + 一句话；去换行防注入、截断，空描述给默认。 */

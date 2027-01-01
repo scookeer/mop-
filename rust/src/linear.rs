@@ -188,6 +188,8 @@ pub struct LinOptions {
     pub screen_history_score: f32,
     pub screen_history_sample: i32,
     pub screen_history_age: i32,
+    /// history 原始请求非法 (非数字/非有限/越界): 明示 invalid, 不静默当 0。
+    pub screen_history_invalid: bool,
     /// 逐帧天空背景归一化: 加性对齐到参考帧 (spec norm_bg=1)。
     pub normalize_bg: bool,
     /// 基于未饱和星点积分亮度的混合曝光匹配。
@@ -332,6 +334,7 @@ impl Default for LinOptions {
             screen_history_score: 0.0,
             screen_history_sample: 0,
             screen_history_age: -1,
+            screen_history_invalid: false,
             normalize_bg: true,
             exposure_match: false,
             checkpoint_dir: None,
@@ -828,6 +831,10 @@ pub struct LinResult {
     pub screen_undo_diag: String,
     /// 筛片历史 diag (恒写): requested/effective/reason/score/sample/age/变更/护栏。
     pub screen_history_diag: String,
+    pub screen_history_requested: bool,
+    pub screen_history_effective: bool,
+    pub screen_history_reason: String,
+    pub screen_history_score: f32,
     /// 背景提取 diag (恒写): requested/effective + 格数/修正/平坦度。
     pub bg_extract_requested: bool,
     pub bg_extract_effective: bool,
@@ -958,6 +965,10 @@ impl Default for LinResult {
             screen_counts: String::new(),
             screen_undo_diag: String::new(),
             screen_history_diag: String::new(),
+            screen_history_requested: false,
+            screen_history_effective: false,
+            screen_history_reason: String::new(),
+            screen_history_score: 0.0,
             bg_extract_requested: false,
             bg_extract_effective: false,
             bg_extract_diag: String::new(),
@@ -2443,6 +2454,14 @@ fn stack_aligned_inner(
         let hist_score = if opt.screen_history_score.is_finite()
             && opt.screen_history_score > 0.0 && opt.screen_history_score <= 1.0
             && opt.screen_history_sample > 0 { opt.screen_history_score } else { 0.0 };
+        r.screen_history_requested = opt.screen_history_score > 0.0 || opt.screen_history_invalid;
+        r.screen_history_score = opt.screen_history_score;
+        r.screen_history_effective = opt.screen && hist_score > 0.0;
+        r.screen_history_reason = if opt.screen_history_invalid { "invalid_history_score".to_string() }
+            else if opt.screen_history_score <= 0.0 { "no_history_baseline".to_string() }
+            else if !opt.screen { "screen_off".to_string() }
+            else if opt.screen_history_sample <= 0 { "sample_missing".to_string() }
+            else { String::new() };
         let sp = quality::screen_dual(&quals, &so, hist_score);
         if opt.screen {
             sum.push_str(&sp.note);

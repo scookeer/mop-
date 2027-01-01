@@ -60,6 +60,35 @@ class FeedbackLogicTest {
             FeedbackLogic.localSaveFileName("  ", ""))
     }
 
+    @Test fun uniqueLocalSaveFileNameAvoidsOverwrite() {
+        val n = "starstack-feedback_v1_20261230_235100.zip"
+        assertEquals(n, FeedbackLogic.uniqueLocalSaveFileName(n, emptySet()))
+        assertEquals("starstack-feedback_v1_20261230_235100_2.zip",
+            FeedbackLogic.uniqueLocalSaveFileName(n, setOf(n)))
+        assertEquals("starstack-feedback_v1_20261230_235100_3.zip",
+            FeedbackLogic.uniqueLocalSaveFileName(n,
+                setOf(n, "starstack-feedback_v1_20261230_235100_2.zip")))
+    }
+
+    @Test fun oversizeImageDroppedNotWholePackageFailed() {
+        // 不可压缩随机字节模拟超限成图 (>2MB 上限)
+        val rnd = java.util.Random(7)
+        val img = ByteArray(2_200_000).also { rnd.nextBytes(it) }
+        val r = FeedbackLogic.buildPackageResult("x", "m", "d", "s", "c", img)
+        assertTrue(r.imageDropped); assertFalse(r.imageIncluded)
+        assertFalse("result.jpg" in names(r.bytes))
+        assertTrue(r.bytes.size <= FeedbackLogic.MAX_DEFAULT_PACKAGE_BYTES)
+        val manifest = java.util.zip.ZipInputStream(
+            java.io.ByteArrayInputStream(r.bytes)).use { zip ->
+            var text = ""
+            while (true) { val e = zip.nextEntry ?: break
+                if (e.name == "manifest.json") text = zip.readBytes().decodeToString() }
+            text
+        }
+        assertTrue(manifest.contains("result_image_dropped"))
+        assertTrue(manifest.contains("package_too_large"))
+    }
+
     @Test fun emailBodyHasDescriptionVersionAndAttachmentNote() {
         val b = FeedbackLogic.emailBody("闪退", "版本行")
         assertTrue(b.contains("闪退")); assertTrue(b.contains("版本行"))

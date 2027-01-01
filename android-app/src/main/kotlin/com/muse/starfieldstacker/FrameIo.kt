@@ -221,6 +221,30 @@ object FrameIo {
         return exact
     }
 
+    /**
+     * 只读文件头的显示尺寸 (EXIF 90/270/转置时宽高互换); 读不到
+     * 返回 null。大批量空间预检用, 不解码像素。
+     */
+    @JvmStatic
+    fun boundsOf(cr: ContentResolver, uri: Uri): Pair<Int, Int>? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            (cr.openInputStream(uri) ?: return null).use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val ori = exifOrientation(cr, uri)
+            if (ori == ExifInterface.ORIENTATION_ROTATE_90 ||
+                ori == ExifInterface.ORIENTATION_ROTATE_270 ||
+                ori == ExifInterface.ORIENTATION_TRANSPOSE ||
+                ori == ExifInterface.ORIENTATION_TRANSVERSE)
+                bounds.outHeight to bounds.outWidth
+            else bounds.outWidth to bounds.outHeight
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** 原 EXIF Orientation (1..8); 读不到返回 0。混合帧组转置旋转判定用。 */
     @JvmStatic
     fun exifOrientation(cr: ContentResolver, uri: Uri): Int {

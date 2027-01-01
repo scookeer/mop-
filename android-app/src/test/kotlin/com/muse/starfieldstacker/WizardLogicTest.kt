@@ -216,4 +216,62 @@ class WizardLogicTest {
         // 堆栈口径不变: 3 张仍警告 (<4 纯净降噪截断平均无法执行)
         assertTrue(PreflightChips.build(stats).first { it.label == "张数" }.warning)
     }
+
+    @Test fun selectionSpaceEstimateScalesWithCount() {
+        // 200 张 3000x2000: argb 缓存 200*24MB=4.8GB 量级, 不得固定 600MB
+        val dims = List(200) { 3000 to 2000 }
+        val est = SelectionSpaceEstimate.estimateBytes(dims, 200, 3000)
+        assertTrue("est=$est", est > 4_000_000_000L)
+        // 封顶: 6000x4000 按长边 3000 缩到 3000x2000
+        assertEquals(3000L * 2000 * 4, SelectionSpaceEstimate.argbBytes(6000, 4000, 3000))
+        // 未知尺寸按已知均值外推; 全未知返回 0 不编造
+        val partial = SelectionSpaceEstimate.estimateBytes(listOf(3000 to 2000), 10, 3000)
+        assertTrue(partial > 10L * 3000 * 2000 * 4)
+        assertEquals(0L, SelectionSpaceEstimate.estimateBytes(emptyList(), 10, 3000))
+    }
+
+    @Test fun modeStartRulesSixModesEmptySingleBoundaries() {
+        // 深空/地景/星轨: 空选与单帧拦截, 2 张放行, 三元组对账
+        for (e in listOf(StackModeEntry.DEEPSKY, StackModeEntry.LANDSCAPE,
+                StackModeEntry.TRAILS)) {
+            for (n in listOf(0, 1)) {
+                val d = ModeStartRules.decision(e, n)
+                assertFalse(d.canStart)
+                assertEquals(e.id, d.requested)
+                assertEquals("", d.effective)
+                assertEquals("insufficient_frames", d.reason)
+                assertTrue(d.message!!.contains("至少需要 2 张"))
+            }
+            val ok = ModeStartRules.decision(e, 2)
+            assertTrue(ok.canStart)
+            assertEquals(e.id, ok.effective)
+            assertEquals("", ok.reason)
+        }
+        // 彗星至少 3 张: 2 张此前界面放行引擎才失败
+        val comet2 = ModeStartRules.decision(StackModeEntry.COMET, 2)
+        assertFalse(comet2.canStart)
+        assertEquals("insufficient_frames", comet2.reason)
+        assertTrue(comet2.message!!.contains("至少需要 3 张"))
+        assertTrue(ModeStartRules.decision(StackModeEntry.COMET, 3).canStart)
+        // 全景 0/1/13 拦截 reason 区分, 2/12 放行
+        assertEquals("insufficient_frames",
+            ModeStartRules.decision(StackModeEntry.PANORAMA, 0).reason)
+        assertEquals("insufficient_frames",
+            ModeStartRules.decision(StackModeEntry.PANORAMA, 1).reason)
+        assertEquals("too_many_frames",
+            ModeStartRules.decision(StackModeEntry.PANORAMA, 13).reason)
+        assertTrue(ModeStartRules.decision(StackModeEntry.PANORAMA, 12).canStart)
+        // 延时 0/1/3 拦截, 601 超限, 抽帧后不足单独 reason
+        assertEquals("insufficient_frames",
+            ModeStartRules.decision(StackModeEntry.TIMELAPSE, 1).reason)
+        assertEquals("too_many_frames",
+            ModeStartRules.decision(StackModeEntry.TIMELAPSE, 601).reason)
+        assertEquals("stride_output_too_few", ModeStartRules.decision(
+            StackModeEntry.TIMELAPSE, 4, TimelapseParams(stride = 5)).reason)
+        assertTrue(ModeStartRules.decision(StackModeEntry.TIMELAPSE, 4).canStart)
+        // diag 行三元组恒写
+        assertTrue(comet2.diagLine(2).contains(
+            "mode_start_requested=comet mode_start_effective= " +
+                "mode_start_reason=insufficient_frames mode_start_count=2"))
+    }
 }

@@ -319,6 +319,20 @@ class MainActivity : ComponentActivity() {
                     if (!paramsLocked()) {
                         val entry = StackModeEntry.fromId(entryId)
                         if (entry != null) {
+                            // 批11 切换残留清零: 筛片排除/撤销名单与蒙版
+                            // 低权重确认是上一模式那趟的运行态, 切模式后
+                            // 不得静默带进新模式下发; 选图/参数偏好/校准帧/
+                            // 涂抹蒙版/结果按向导设计保留 (参数页明示)。
+                            if (entry != StackModeEntry.fromParameterState(parameterState)) {
+                                val cleared = screenExcludeSelection.size +
+                                    screenUndoSelection.size
+                                screenExcludeSelection = emptyList()
+                                screenUndoSelection = emptyList()
+                                screenNotice = ""
+                                maskWeightConfirmed = false
+                                if (cleared > 0) CrashLog.mark(
+                                    "切换模式清筛片残留名单 $cleared 项")
+                            }
                             recordRecentEntry(entry.id)
                             // 纯天空/深空只差 tone_deepsky 档位, workflowId 同为 1;
                             // 全景写 mode=4 并入向导, 已选照片原样保留不重选。
@@ -876,7 +890,10 @@ class MainActivity : ComponentActivity() {
                             isEnabled = true
                             AlertDialog.Builder(this@MainActivity)
                                 .setTitle("已保存到本地")
-                                .setMessage("路径：${saved.displayPath}\n大小：${saved.bytes} 字节")
+                                .setMessage("路径：${saved.displayPath}\n大小：${saved.bytes} 字节" +
+                                    if (saved.imageDropped)
+                                        "\n注意：成图缩略图因反馈包超上限已丢弃，包内其余内容完整。"
+                                    else "")
                                 .setPositiveButton("知道了", null)
                                 .show()
                         }
@@ -902,10 +919,14 @@ class MainActivity : ComponentActivity() {
                 val withImage = includeImage.isChecked
                 Thread {
                     try {
-                        val f = FeedbackClient.buildAndSaveForShare(
+                        val shared = FeedbackClient.buildAndSaveForShare(
                             this, descText, lastSummary,
                             withImage, resultBitmap)
+                        val f = shared.file
                         runOnUiThread {
+                            if (shared.imageDropped) Toast.makeText(this,
+                                "成图缩略图因反馈包超上限已丢弃，其余内容完整",
+                                Toast.LENGTH_LONG).show()
                             val uri = DiagFileProvider.uriFor(f.name)
                             val share = Intent(Intent.ACTION_SEND).apply {
                                 type = "application/zip"
@@ -926,10 +947,15 @@ class MainActivity : ComponentActivity() {
                 val withImage = includeImage.isChecked
                 Thread {
                     try {
-                        val f = FeedbackClient.buildAndSaveForShare(
+                        val shared = FeedbackClient.buildAndSaveForShare(
                             this, descText, lastSummary,
                             withImage, resultBitmap)
-                        runOnUiThread { sendFeedbackEmail(f, descText) }
+                        runOnUiThread {
+                            if (shared.imageDropped) Toast.makeText(this,
+                                "成图缩略图因反馈包超上限已丢弃，其余内容完整",
+                                Toast.LENGTH_LONG).show()
+                            sendFeedbackEmail(shared.file, descText)
+                        }
                     } catch (t: Throwable) {
                         runOnUiThread { Toast.makeText(this,
                             "打包失败：${t.message}", Toast.LENGTH_LONG).show() }
@@ -2303,7 +2329,10 @@ class MainActivity : ComponentActivity() {
                     val estTotal = (avg * n).toLong()
                     // 参考: 66 张 × 约 9.1 MB 的 RAW (3072×4096), 处理临时约 600 MB, 约 5 秒/帧
                     val scale = (avg / 9.1e6).coerceIn(0.3, 8.0)
-                    val estTemp = (6.0e8 * scale).toLong()
+                    // 大批量: argb 解码缓存随张数线性增长, 固定 600MB
+                    // 口径会严重低估; 已知尺寸时取两者较大者。
+                    val estTemp = maxOf((6.0e8 * scale).toLong(),
+                        SelectionSpaceEstimate.estimateBytes(dims, n, 3000))
                     stats = stats.copy(
                         totalBytes = estTotal, knownSizeCount = known,
                         needBytes = estTotal + estTemp, freeBytes = cacheDir.freeSpace,
@@ -2841,6 +2870,10 @@ class MainActivity : ComponentActivity() {
 
     /** 开始延时合成: 用向导已选序列, 张数/抽帧门槛明示拦截。 */
     private fun startTimelapse() {
+        if (tlVm.isBusy) {
+            Toast.makeText(this, "延时合成正在进行，请等它结束或先取消", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (stackVm.isBusy || stackStartPending || panoVm.isBusy) {
             Toast.makeText(this, "其它任务正在进行，请等它结束", Toast.LENGTH_SHORT).show()
             return
@@ -2849,9 +2882,11 @@ class MainActivity : ComponentActivity() {
         TimelapseRules.clampedChoices(parameterState).takeIf { it.isNotEmpty() }?.let {
             CrashLog.mark("延时档位钳制明示：" + it.joinToString(" "))
         }
-        val block = TimelapseRules.startBlockReason(selected.size, params)
-        if (block != null) {
-            Toast.makeText(this, block, Toast.LENGTH_LONG).show()
+        val decision = ModeStartRules.decision(
+            StackModeEntry.TIMELAPSE, selected.size, params)
+        CrashLog.mark(decision.diagLine(selected.size))
+        if (decision.message != null) {
+            Toast.makeText(this, decision.message, Toast.LENGTH_LONG).show()
             return
         }
         // 延时合成已复用堆栈保活前台服务, 进度通知同样需要通知权限
@@ -2882,13 +2917,19 @@ class MainActivity : ComponentActivity() {
 
     /** 开始全景拼接: 用向导已选照片 (不再重选), 张数门槛明示拦截。 */
     private fun startPano() {
+        if (panoVm.isBusy) {
+            Toast.makeText(this, "全景拼接正在进行，请等它结束或先取消", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (stackVm.isBusy || stackStartPending || tlVm.isBusy) {
             Toast.makeText(this, "堆栈正在进行，请等它结束", Toast.LENGTH_SHORT).show()
             return
         }
-        val block = PanoRules.startBlockReason(selected.size)
-        if (block != null) {
-            Toast.makeText(this, block, Toast.LENGTH_LONG).show()
+        val decision = ModeStartRules.decision(
+            StackModeEntry.PANORAMA, selected.size)
+        CrashLog.mark(decision.diagLine(selected.size))
+        if (decision.message != null) {
+            Toast.makeText(this, decision.message, Toast.LENGTH_LONG).show()
             return
         }
         CrashLog.mark("点开始拼接：${selected.size} 张")
@@ -2951,13 +2992,21 @@ class MainActivity : ComponentActivity() {
     private fun startStacking() {
         if (isPanoMode()) { startPano(); return } // 防线: 全景永不走堆栈管线
         if (isTimelapseMode()) { startTimelapse(); return } // 防线: 延时永不走堆栈管线
-        if (stackVm.isBusy || stackStartPending) return
+        if (stackVm.isBusy || stackStartPending) {
+            Toast.makeText(this, "堆栈正在进行，请等它结束或先取消", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (panoVm.isBusy || tlVm.isBusy) {
             Toast.makeText(this, "全景拼接正在进行，请等它结束", Toast.LENGTH_SHORT).show()
             return
         }
-        if (selected.size < 2) {
-            Toast.makeText(this, "请至少选择 2 张照片", Toast.LENGTH_SHORT).show()
+        // 批11 六模式统一启动判定: 彗星至少 3 张在此拦截 (此前选 2 张
+        // 界面放行、引擎才报 insufficient_frames), 三元组落 CrashLog。
+        val startDecision = ModeStartRules.decision(
+            StackModeEntry.fromParameterState(parameterState), selected.size)
+        CrashLog.mark(startDecision.diagLine(selected.size))
+        if (startDecision.message != null) {
+            Toast.makeText(this, startDecision.message, Toast.LENGTH_LONG).show()
             return
         }
         // 静默防线: 手动蒙版权重<=1% 涂抹几乎不生效, 开跑拦截确认

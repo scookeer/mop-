@@ -1444,6 +1444,21 @@ mod tests {
     }
 
     #[test]
+    fn screen_dual_history_arm_tightens_lines() {
+        // 均匀好帧组内相对线全 keep; history 基线高时双线收紧:
+        // down<0.85*1.2=1.02 全降权, excl<0.64*1.2=0.768 无排除。
+        let q: Vec<FrameQuality> = (0..20).map(|i| sq(195 + (i % 5), 3.0, 1.0, 0.02, 100.0, 1.05, 0.45)).collect();
+        let o = screen_opts();
+        assert_eq!(super::screen_dual(&q, &o, 0.0).counts, (20, 0, 0));
+        assert_eq!(super::screen_dual(&q, &o, -1.0).counts, (20, 0, 0));
+        // 合并树 history 基线口径 0..=1: 1.2 越界禁用明示, 不收紧
+        // (批10 副本 1.2 系数分支未合并, 不得冒充生效)。
+        let p = super::screen_dual(&q, &o, 1.2);
+        assert!(!p.history_effective, "越界基线须禁用: {}", p.history_diag);
+        assert_eq!(p.counts, (20, 0, 0));
+    }
+
+    #[test]
     fn screen_uniform_gradient_group_not_mass_excluded() {
         // 真机复现: 117 张地景同渐变 spread0.89 总分高, 不得全排除
         let q: Vec<FrameQuality> = (0..117).map(|_| sq(200, 3.0, 1.0, 0.02, 100.0, 1.05, 0.89)).collect();

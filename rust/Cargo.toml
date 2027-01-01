@@ -1,6 +1,6 @@
 [package]
 name = "sfengine"
-version = "6.17.14"
+version = "6.17.15"
 edition = "2021"
 
 [features]

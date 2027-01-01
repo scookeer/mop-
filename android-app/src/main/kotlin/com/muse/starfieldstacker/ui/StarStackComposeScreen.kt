@@ -4,6 +4,7 @@ import com.muse.starfieldstacker.PhotographyMode
 import com.muse.starfieldstacker.PhotoFormatFilter
 import com.muse.starfieldstacker.PreflightChip
 import com.muse.starfieldstacker.PanoRules
+import com.muse.starfieldstacker.ModeStartRules
 import com.muse.starfieldstacker.PanoStage
 import com.muse.starfieldstacker.PanoSummaryParser
 import com.muse.starfieldstacker.ProgressStages
@@ -538,6 +539,13 @@ private fun WizardBottomBar(
             val tlBlock = TimelapseRules.startBlockReason(state.selectedCount, tlParams)
             val tlCountOk = state.selectedCount in
                 TimelapseRules.MIN_FRAMES..TimelapseRules.MAX_FRAMES
+            // 批11: 堆栈类张数门与 ModeStartRules 同口径 (彗星至少 3 张,
+            // 此前底栏按 >=2 放行、引擎才失败)
+            val stackEntry = StackModeEntry.fromParameterState(
+                StarStackParameterState(
+                    mode = state.mode, options = state.options, choices = state.choices))
+            val stackDecision = ModeStartRules.decision(stackEntry, state.selectedCount)
+            val stackCountOk = stackDecision.canStart
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 when {
                     state.isBusy -> {
@@ -568,7 +576,7 @@ private fun WizardBottomBar(
                             enabled = when {
                                 isPano -> panoCountOk
                                 isTimelapse -> tlCountOk
-                                else -> state.selectedCount >= 2
+                                else -> stackCountOk
                             },
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.weight(2f).height(54.dp)) {
@@ -578,8 +586,8 @@ private fun WizardBottomBar(
                                     isPano -> "需 2～12 张（当前 ${state.selectedCount} 张）"
                                     isTimelapse && tlCountOk -> "下一步：延时参数"
                                     isTimelapse -> "需 ${TimelapseRules.MIN_FRAMES}～${TimelapseRules.MAX_FRAMES} 张（当前 ${state.selectedCount} 张）"
-                                    state.selectedCount >= 2 -> "下一步：参数"
-                                    else -> "至少选 2 张"
+                                    stackCountOk -> "下一步：参数"
+                                    else -> "至少选 ${ModeStartRules.minFrames(stackEntry)} 张"
                                 },
                                 style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         }
@@ -592,7 +600,7 @@ private fun WizardBottomBar(
                             enabled = when {
                                 isPano -> panoCountOk
                                 isTimelapse -> tlBlock == null
-                                else -> state.selectedCount >= 2
+                                else -> stackCountOk
                             },
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.weight(2f).height(54.dp)) {
@@ -601,6 +609,7 @@ private fun WizardBottomBar(
                                     isPano -> "开始拼接"
                                     isTimelapse && tlBlock != null -> tlBlock
                                     isTimelapse -> "开始合成延时"
+                                    !stackCountOk -> stackDecision.message ?: "张数不足"
                                     else -> "开始堆栈"
                                 },
                                 style = MaterialTheme.typography.titleMedium,

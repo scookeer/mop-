@@ -413,6 +413,11 @@ class NativeEngine {
             // 即使误填进排除名单也不下发 (ScreenLogic 防线)。
             sb.append("screen=").append(if (o.screen) 1 else 0).append('\n')
             sb.append("screen_apply=").append(if (o.screenApply) 1 else 0).append('\n')
+            // history 基线恒写 (默认 0=无基线): 防连跑/旧 spec 残留
+            // 静默启用 history 臂; diag 三元组对账。
+            sb.append("screen_history_score=")
+                .append(String.format(java.util.Locale.US, "%.4f", o.screenHistoryScore))
+                .append('\n')
             val screenExcludeIdx = ScreenLogic.normalizedExcludeList(o.screenExclude, o.screenProtect)
             if (screenExcludeIdx.isNotEmpty()) {
                 sb.append("screen_exclude=").append(screenExcludeIdx.joinToString(",")).append('\n')
