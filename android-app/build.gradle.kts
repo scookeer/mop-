@@ -51,10 +51,18 @@ android {
         // v72.3.0 签名仍不同, 升级需卸载一次, 之后稳定。正式发布
         // 签名仍走环境变量 release 配置, 不受影响。
         getByName("debug") {
-            storeFile = file("starstack-debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+            // CI 急修: keystore 不在源码包内时 (候选包凭据排除)
+            // 不指向缺失文件, 否则 packageDebug 因 signing config
+            // 文件不存在失败; 文件在仓时保持固定 debug 签名不变,
+            // 缺失时回退 AGP 默认 debug 签名 (签名连续性以仓内
+            // keystore 为准, 此回退仅保构建不挂)。
+            val debugKs = file("starstack-debug.keystore")
+            if (debugKs.exists()) {
+                storeFile = debugKs
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
         }
         if (hasSigning) {
             create("release") {
@@ -85,12 +93,14 @@ android {
 
 
     sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("generated/jniLibs"))
-    // AI 二期化 (合并列车副本): ORT 运行时与 AI asset 不入包,
-    // OrtAiRuntime.kt 源码保留在仓内但不参与编译 (分支保留,
-    // 回滚=删此两行+恢复依赖); assets/ai/** 同步排除打包。
-    sourceSets["main"].java.exclude("**/OrtAiRuntime.kt")
+    // AI 二期化 (合并列车副本): ORT 运行时与 AI asset 不入包。
+    // OrtAiRuntime.kt / OrtDenoiseWireTest.kt 已移出 sourceSet
+    // 至 android-app/branch-retained/ (分支保留, 不参与编译;
+    // 不再依赖 java.exclude 对 kotlin 目录的排除语义, 该语义
+    // 在 CI 上不可靠时未解析 ai.onnxruntime 引用直接挂
+    // compileDebugKotlin)。回滚=移回原路径+恢复 ORT 依赖。
+    // assets/ai/** 同步排除打包。
     sourceSets["main"].assets.exclude("ai/**")
-    sourceSets["test"].java.exclude("**/OrtDenoiseWireTest.kt")
 
     packaging {
         jniLibs { useLegacyPackaging = true }

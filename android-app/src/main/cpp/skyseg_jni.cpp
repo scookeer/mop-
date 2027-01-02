@@ -123,7 +123,8 @@ Java_com_muse_starfieldstacker_NcnnSkySemanticSegmenter_nativeSegmentSky(
 
     ncnn::Extractor ex = g_skynet.create_extractor();
     ex.set_light_mode(true);
-    ex.set_num_threads(2); // v71: 4->2 降推理峰值内存 (与重载一起防第二趟 OOM)
+    // 线程数由 net.opt.num_threads=2 控制; Extractor::set_num_threads
+    // 已证 no-op 且新版 ncnn 已移除该 API, 不再调用。
     if (ex.input("input.1", in) != 0) {
         return nullptr;
     }
@@ -197,7 +198,6 @@ Java_com_muse_starfieldstacker_NcnnStarlessProvider_nativeStarlessTile(
 
     ncnn::Extractor ex = net.create_extractor();
     ex.set_light_mode(true);
-    ex.set_num_threads(2);
     if (ex.input("in0", in) != 0) return nullptr;
     ncnn::Mat out;
     if (ex.extract("out0", out) != 0) return nullptr;
