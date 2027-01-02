@@ -1,3 +1,6 @@
+## v72.3.20 (versionCode 474, 候选包未合并/未发布/真机未验)
+- 紧急修复: v72.3.19 Build207 包内 libskyseg_ncnn.so 为旧 vendored prebuilt、不含 nativeStarlessTile, S1 实验档开启必 effective=0。根因 scripts/build_skyseg_ncnn_android.sh 源码构建失败后静默回退 vendored .so (仅 WARN)。本版删除 prebuilt 捷径与回退, ncnn (OPENMP=OFF/VULKAN=OFF) + skyseg_jni.cpp 必须源码构建、失败即构建失败日志原文可见; 构建后符号守卫 nativeSegmentSky+nativeStarlessTile 缺一不许出包 (脚本层+workflow APK 层双守卫)。其余功能零改动。
+
 ## v72.2.1 (versionCode 453, crate 6.16.1)
 - 筛片灾难误排修: 筛片 landscape 口径含流星地景 mode3; gradient 硬门须相对基线显著异常 (spread_excess>0.25), spread 惩罚相对组内基线; 单一原因排除占比>30% 整组降级降权提示 (多类硬坏不降级)。真机 117 DNG 误排 116 修后同渐变组 keep117。
 - 存储残留修: diag 新增 storage_usage 用量行 (11 类+total); share/selfcheck zip 只留最近 1 个不等 24h; 终态删 checkpoint/result 留 1 趟/512MiB 上限保留, 跑完目标 <150MB 待真机复测。
