@@ -5,11 +5,11 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.18** (versionCode 472 / crate 6.17.17)
+Current version: **v72.3.20** (versionCode 474 / crate 6.17.7)
 
 Download (GitHub Release, APK only):
 
-https://github.com/scookeer/mop-/releases/tag/build-201-v72.3.18
+https://github.com/scookeer/mop-/releases/download/build-209-v72.3.20/StarStack-v72.3.20-debug.apk
 
 > Status, stated plainly: v72.3.15 passed cargo (383+11),
 > Kotlin 0 errors, JUnit 239, the synthetic anchor (md5 141200c0)
@@ -125,6 +125,13 @@ lights and near-black noise from dragging the horizon into the ground.
 - Multi-core parallel, cancellation effective in about a second;
   checkpointed tasks resume after interruption with pixel-identical
   results.
+
+## v72.3.20 highlights (S1 shrink experimental + ORT removed)
+
+- **ORT/AI/nox entry removed**: APK 42,984,518B -> 27,812,228B. Legacy AI denoise/shrink entries removed; AI is phase-2 work.
+- **S1 over-peak shrink (experimental, off by default)**: ncnn full25 starless + over-peak return; host combined arm half-height -7.83 to -11.81%, weak-star prom<0.9 share 0-2.37% (on-device verification in progress). Conflicts with PNG16/TIFF/FITS prompt a three-way choice before start; format is never changed silently.
+- **v72.3.19 defect**: that build's native library lacked the shrink entry point (S1 always eff0); its Release has been deleted, do not use it. v72.3.20 fixes this and adds dual JNI symbol guards that fail the build if missing.
+- **Signing note**: temporary debug signing differs from older builds; uninstall the old version before installing.
 
 ## v72.3.18 highlights (M42 bright-box fix)
 
