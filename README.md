@@ -4,11 +4,11 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.18**（versionCode 472 / crate 6.17.17）
+当前版本：**v72.3.20**（versionCode 474 / crate 6.17.7）
 
 下载（GitHub Release，仅 APK）：
 
-https://github.com/scookeer/mop-/releases/tag/build-201-v72.3.18
+https://github.com/scookeer/mop-/releases/download/build-209-v72.3.20/StarStack-v72.3.20-debug.apk
 
 > 状态如实标注：v72.3.18 已通过 cargo 385+11、Kotlin 0 error、
 > JUnit 250、合成锚点 141200c0 与 GitHub Actions #201 全绿构建。
@@ -92,6 +92,13 @@ https://github.com/scookeer/mop-/releases/tag/build-201-v72.3.18
   部分冻结开启时检查点自动关闭并明示。
 - 多核并行，取消约 1 秒内生效；任务带检查点，中断后可断点续算，
   续算结果与不中断逐像素一致。
+
+## v72.3.20 更新要点（S1 缩星实验档 + 砍 ORT）
+
+- **砍 ORT/AI/nox 入口**：APK 42,984,518B → 27,812,228B。AI 降噪/缩星旧入口移除，降为二期工程。
+- **S1 超峰缩星（实验档，默认关）**：ncnn full25 去星 + 超峰回收，宿主组合臂半高降 7.83–11.81%、弱星 prom<0.9 占比 0–2.37%（真机验收中）。与 PNG16/TIFF/FITS 冲突时启动前三选一，不静默改格式。
+- **v72.3.19 缺陷说明**：该版原生库缺缩星入口、S1 必 eff0，已删除该 Release，请勿使用；v72.3.20 已修复并加双 JNI 符号守卫，缺符号构建直接失败。
+- **签名注意**：临时 debug 签名与旧版不同，安装前须先卸载旧版。
 
 ## v72.3.18 更新要点（M42 方框修复）
 
