@@ -243,6 +243,8 @@ pub struct LinOptions {
     /// 峰值钳制核+环带返还, 依赖外部 starless 文件;
     /// ORT 砍除后 App 无来源, 开而无文件 eff0 no_model_pack。
     pub star_shrink_s1exceed: bool,
+    /// S1 starless provider 串 (App 下发, 白名单透传 diag)。
+    pub s1exceed_provider: String,
     /// starless argb 原始文件路径 (LE i32, 与成品同尺寸)。
     pub star_shrink_starless_file: Option<String>,
     /// 可选包/推理提供方 diag 透传 (App 侧 NoxPack 状态):
@@ -355,6 +357,7 @@ impl Default for LinOptions {
             drizzle_pixfrac: 0.8,
             star_shrink_nox: false,
             star_shrink_s1exceed: false,
+            s1exceed_provider: String::new(),
             star_shrink_starless_file: None,
             star_shrink_provider_reason: String::new(),
             star_shrink_pack_version: String::new(),
@@ -1968,14 +1971,20 @@ fn tone_phase(
     // 明示不施加; 无 starless 文件 eff0 no_model_pack。
     if opt.star_shrink_s1exceed {
         r.s1exceed_requested = true;
+        let provider = if opt.s1exceed_provider.is_empty() {
+            "none".to_string()
+        } else { opt.s1exceed_provider.clone() };
         if disp16.is_some() {
             r.s1exceed_reason = "conflict_disp16".to_string();
+            r.s1exceed_diag = format!("{} provider={} tile=512 overlap=64 power=1.45",
+                posts::S1ExceedDiag::default().to_diag_string(), provider);
         } else {
             let d = posts::s1_exceed_argb(store, p_argb, w, h,
                 opt.star_shrink_starless_file.as_deref())?;
             r.s1exceed_effective = d.effective;
             r.s1exceed_reason = d.reason.clone();
-            r.s1exceed_diag = d.to_diag_string();
+            r.s1exceed_diag = format!("{} provider={} tile=512 overlap=64 power=1.45",
+                d.to_diag_string(), provider);
         }
     }
     *t_tone += t_to.elapsed().as_secs_f64();

@@ -47,6 +47,11 @@ class NativeEngine {
         @Volatile private var loadError: String? = null
         private val jobSeq = AtomicInteger(0)
         private val lastResultTextLocal = ThreadLocal<String?>()
+        // 失败明示: 最近一趟 rc/阶段/result 状态/最后进度 (diag 恒写用)。
+        private val lastFailureLocal = ThreadLocal<String?>()
+
+        @JvmStatic
+        fun lastFailureDiag(): String? = lastFailureLocal.get()
 
         /** 返回 null 表示已加载；否则返回可直接展示给用户的失败原因。 */
         @JvmStatic
@@ -88,9 +93,17 @@ class NativeEngine {
             specBody: String,
             cb: ProgressCallback?
         ): Map<String, String> {
+            lastFailureLocal.remove()
+            var stage = "load"
+            var lastProgress: String? = null
             val loadErr = ensureLoaded()
-            if (loadErr != null) throw IOException(loadErr)
+            if (loadErr != null) {
+                lastFailureLocal.set(EngineFailureDiag.format(null, stage, "missing", null, null, false))
+                throw IOException(loadErr)
+            }
+            stage = "workdir"
             if (!workDir.exists() && !workDir.mkdirs()) {
+                lastFailureLocal.set(EngineFailureDiag.format(null, stage, "missing", null, null, false))
                 throw IOException("无法创建工作目录")
             }
 
@@ -101,6 +114,7 @@ class NativeEngine {
             try {
                 // 先删除同名旧结果，避免误解析上次进程留下的文件。
                 result.delete()
+                stage = "spec_write"
                 Files.write(spec.toPath(), specBody.toByteArray(StandardCharsets.UTF_8))
 
                 var jobName = specBody
@@ -108,12 +122,23 @@ class NativeEngine {
                 if (nl > 0) jobName = jobName.substring(0, nl)
                 CrashLog.mark("native runJob 调用前 $jobName")
                 val jobStartMs = System.currentTimeMillis()
+                stage = "jni_call"
+                val wrappedCb = if (cb == null) null else object : ProgressCallback {
+                    override fun onProgress(done: Int, total: Int, text: String): Boolean {
+                        lastProgress = "[$done/$total] $text"
+                        return cb.onProgress(done, total, text)
+                    }
+                }
                 val rc = try {
-                    runJob(spec.absolutePath, result.absolutePath, cb)
+                    runJob(spec.absolutePath, result.absolutePath, wrappedCb)
                 } catch (t: Throwable) {
+                    lastFailureLocal.set(
+                        EngineFailureDiag.format(null, stage, "missing", lastProgress, t.toString(), false)
+                    )
                     throw IOException("原生引擎调用失败：$t。请把手机型号与这段提示反馈给开发者。")
                 }
                 CrashLog.mark("native runJob 返回 rc=$rc $jobName")
+                stage = "result_parse"
 
                 val staleResult = result.exists() && result.lastModified() < jobStartMs - 1000
                 val kv = LinkedHashMap<String, String>()
@@ -131,10 +156,26 @@ class NativeEngine {
                     }
                 }
 
+                val resultState = when {
+                    staleResult -> "stale"
+                    !result.exists() -> "missing"
+                    kv.isEmpty() -> "empty"
+                    else -> "present"
+                }
                 if (staleResult) {
+                    lastFailureLocal.set(
+                        EngineFailureDiag.format(rc, "result_stale", resultState, lastProgress,
+                            decodeB64(kv["engine_stderr_tail_b64"]),
+                            kv["engine_stderr_truncated"] == "1")
+                    )
                     throw IOException("引擎结果文件已过期（疑似上一趟残留），已按失败处理，请重试。")
                 }
                 if (kv["ok"] != "1") {
+                    lastFailureLocal.set(
+                        EngineFailureDiag.format(rc, stage, resultState, lastProgress,
+                            decodeB64(kv["engine_stderr_tail_b64"]),
+                            kv["engine_stderr_truncated"] == "1")
+                    )
                     val err = decodeB64(kv["error_b64"])
                     throw IOException(if (err.isNullOrEmpty()) "引擎执行失败 (rc=$rc)" else err)
                 }
@@ -319,6 +360,8 @@ class NativeEngine {
             // 引擎 effective=0 reason=no_starless 明示
             sb.append("star_shrink_nox=").append(if (o.starShrinkNox) 1 else 0).append('\n')
             sb.append("star_shrink_s1exceed=").append(if (o.starShrinkS1Exceed) 1 else 0).append('\n')
+            if (o.starShrinkS1Exceed && o.s1ExceedProvider.isNotEmpty())
+                sb.append("s1exceed_provider=").append(o.s1ExceedProvider).append('\n')
             // AI降噪恒写钉死 (默认关 0); 开时 provider reason 明示
             // (无包/阻断 = no_model 等, 引擎 effective=0 不静默替代)
             sb.append("ai_denoise=").append(if (o.aiDenoise) 1 else 0).append('\n')
@@ -490,7 +533,7 @@ class NativeEngine {
             val kv = try {
                 runJobSpec(workDir, specBody, cb)
             } catch (e: IOException) {
-                DiagDump.writeStackDiag(specBody, frames, o.displayNames, lastResultText(), e.message ?: e.toString())
+                DiagDump.writeStackDiag(specBody, frames, o.displayNames, lastResultText(), e.message ?: e.toString(), lastFailureDiag())
                 throw e
             }
             // 静默防线对账: 单一 Kotlin 判定层组装清单, 同步进
@@ -841,6 +884,8 @@ class NativeEngine {
         /** S1超峰实验档 (默认关; ncnn full25 starless 二趟供给,
          *  无资产/失败 eff0 明示 reason, 像素不动)。 */
         @JvmField var starShrinkS1Exceed: Boolean = false
+        /** S1 starless provider 串 (二趟 provider 填, diag 透传)。 */
+        @JvmField var s1ExceedProvider: String = ""
         /** 可选包 provider diag (NoxPack 状态; 开关关时不写不查包)。 */
         @JvmField var starShrinkProviderReason: String = ""
         @JvmField var starShrinkPackVersion: String = ""

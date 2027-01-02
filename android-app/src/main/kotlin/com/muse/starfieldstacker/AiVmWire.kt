@@ -29,6 +29,7 @@ object AiVmWire {
             aiDenoise = false
             starShrinkNox = false
             starShrinkS1Exceed = false
+            s1ExceedProvider = ""
             aiDenoiseDenoisedFile = ""
             starShrinkStarlessFile = ""
             aiDenoiseSigmaRaw = 0f
@@ -43,6 +44,7 @@ object AiVmWire {
         files: AiTwoPassOrchestrator.ProviderFiles
     ): NativeEngine.Options = cloneOptions(src).apply {
         starShrinkStarlessFile = files.starlessFile
+        s1ExceedProvider = files.provider
         aiDenoiseDenoisedFile = files.denoisedFile
         aiDenoiseSigmaRaw = files.sigmaRaw
         aiDenoiseSigma = files.sigmaUsed
@@ -92,7 +94,11 @@ object AiVmWire {
         if (s1On) append(
             "s1exceed_requested=1\ns1exceed_effective=0\n" +
                 "s1exceed_reason=${reason.ifEmpty { "no_model_pack" }}\n" +
-                "s1exceed_diag=provider=ncnn_full25_fp16 changed=0.000%\n")
+                "s1exceed_diag=provider=ncnn_full25_fp16 changed=0.000% " +
+                "changed_def=luma299_587_114_gt1dn_per_pixel " +
+                "any_changed=0.000% r_changed=0.000% g_changed=0.000% " +
+                "b_changed=0.000% rgb_signed_mean_dn=0.000/0.000/0.000 " +
+                "channel_def=any_rgb_gt1dn_per_pixel_total\n")
         append(AiTwoPassOrchestrator.errorDiagLines(
             errorStage, errorClass, errorMessage))
     }

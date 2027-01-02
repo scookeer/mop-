@@ -684,12 +684,18 @@ pub struct S1ExceedDiag {
     pub used: usize,
     pub alpha_median: f32,
     pub changed_pct: f32,
+    pub any_changed_pct: f32,
+    pub rgb_changed_pct: [f32; 3],
+    pub rgb_signed_mean_dn: [f32; 3],
     pub satonly_capped_px: usize,
 }
 impl S1ExceedDiag {
     pub fn to_diag_string(&self) -> String {
-        format!("mode=s1_exceed s=0.90 beta=2.5 rmax=15 annulus=sin2_r5_15 gen_peaks={} used={} alpha_median={:.3} changed={:.3}% satonly_capped_px={} changed_def=luma299_587_114_gt1dn_per_pixel",
-            self.gen_peaks, self.used, self.alpha_median, self.changed_pct, self.satonly_capped_px)
+        format!("mode=s1_exceed s=0.90 beta=2.5 rmax=15 annulus=sin2_r5_15 gen_peaks={} used={} alpha_median={:.3} changed={:.3}% satonly_capped_px={} changed_def=luma299_587_114_gt1dn_per_pixel any_changed={:.3}% r_changed={:.3}% g_changed={:.3}% b_changed={:.3}% rgb_signed_mean_dn={:.3}/{:.3}/{:.3} channel_def=any_rgb_gt1dn_per_pixel_total",
+            self.gen_peaks, self.used, self.alpha_median, self.changed_pct, self.satonly_capped_px,
+            self.any_changed_pct, self.rgb_changed_pct[0], self.rgb_changed_pct[1],
+            self.rgb_changed_pct[2], self.rgb_signed_mean_dn[0],
+            self.rgb_signed_mean_dn[1], self.rgb_signed_mean_dn[2])
     }
 }
 
@@ -810,8 +816,12 @@ pub fn s1_exceed_apply(rgb: &mut [f32], starless: &[f32], w: usize, h: usize) ->
     }
     alphas.sort_by(|a, b| a.total_cmp(b));
     diag.alpha_median = alphas[alphas.len()/2];
-    // gentle satonly + changed
+    // gentle satonly + changed (luma + any/逐通道五键同域:
+    // DN 浮点 out vs orig, |Δ|>1DN 严格, 分母像素数)
     let mut changed = 0usize;
+    let mut any_changed = 0usize;
+    let mut rgb_changed = [0usize; 3];
+    let mut rgb_signed = [0f64; 3];
     for i in 0..n {
         let sat_orig = (0..3).any(|c| orig[i*3+c] >= 254.0);
         let cap = if sat_orig { 255.0 } else { 253.0 };
@@ -823,9 +833,21 @@ pub fn s1_exceed_apply(rgb: &mut [f32], starless: &[f32], w: usize, h: usize) ->
         }
         if capped { diag.satonly_capped_px += 1; }
         if (lum(&out, i) - lum(&orig, i)).abs() > 1.0 { changed += 1; }
+        let mut any_c = false;
+        for c in 0..3 {
+            let d = out[i*3+c] - orig[i*3+c];
+            if d.abs() > 1.0 { rgb_changed[c] += 1; any_c = true; }
+            rgb_signed[c] += d as f64;
+        }
+        if any_c { any_changed += 1; }
         for c in 0..3 { rgb[i*3+c] = (out[i*3+c] / 255.0).clamp(0.0, 1.0); }
     }
     diag.changed_pct = 100.0 * changed as f32 / n as f32;
+    diag.any_changed_pct = 100.0 * any_changed as f32 / n as f32;
+    for c in 0..3 {
+        diag.rgb_changed_pct[c] = 100.0 * rgb_changed[c] as f32 / n as f32;
+        diag.rgb_signed_mean_dn[c] = (rgb_signed[c] / n as f64) as f32;
+    }
     diag.effective = true;
     diag
 }

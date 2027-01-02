@@ -231,11 +231,22 @@ mod jni {
                 if is_cancel {
                     r.set("ok", "0");
                     r.set("cancelled", "1");
+                    r.set("engine_rc", "2");
+                    r.set("engine_stage", "cancelled");
+                    r.set("engine_stderr_truncated", "0");
                     r.set("error_b64", &crate::job::b64_encode("用户取消".as_bytes()));
                     let _ = std::fs::write(result_p, r.render());
                     return 2;
                 }
                 r.set("ok", "0");
+                r.set("engine_rc", "1");
+                r.set("engine_stage", "panic_guard");
+                let tail: String = detail.chars().rev().take(2000)
+                    .collect::<String>().chars().rev().collect();
+                r.set("engine_stderr_truncated",
+                    if detail.chars().count() > 2000 { "1" } else { "0" });
+                r.set("engine_stderr_tail_b64",
+                    &crate::job::b64_encode(tail.as_bytes()));
                 r.set(
                     "error_b64",
                     &crate::job::b64_encode(

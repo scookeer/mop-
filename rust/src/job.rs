@@ -427,6 +427,10 @@ pub fn run_job(spec_path: &Path, result_path: &Path, prog: JobProg) -> i32 {
             let mut r = JobResult::new();
             r.set("engine_crate_version", ENGINE_CRATE_VERSION);
             r.set("ok", "0");
+            r.set("engine_rc", "1");
+            r.set("engine_stage", "spec_read");
+            r.set("engine_stderr_truncated", "0");
+            r.set("engine_stderr_tail_b64", &b64_encode(format!("无法读取任务规格: {}", e).as_bytes()));
             r.set("error_b64", &b64_encode(format!("无法读取任务规格: {}", e).as_bytes()));
             let _ = std::fs::write(result_path, r.render());
             return 1;
@@ -546,6 +550,15 @@ pub fn run_job(spec_path: &Path, result_path: &Path, prog: JobProg) -> i32 {
             result.set("start_reason", reason);
             result.set_i64("start_frame_count", frame_count as i64);
             result.set("ok", "0");
+            // 失败明示: rc/阶段/stderr 尾部恒写 (成功路径不写)。
+            // 引擎进程内无 stderr 通道, 尾部以错误原文充当并截断明示。
+            result.set("engine_rc", "1");
+            result.set("engine_stage", &job);
+            let tail: String = e.chars().rev().take(2000).collect::<String>()
+                .chars().rev().collect();
+            result.set("engine_stderr_truncated",
+                if e.chars().count() > 2000 { "1" } else { "0" });
+            result.set("engine_stderr_tail_b64", &b64_encode(tail.as_bytes()));
             result.set("error_b64", &b64_encode(e.as_bytes()));
         }
     }
@@ -2119,6 +2132,11 @@ fn lin_options(spec: &Spec) -> LinOptions {
     // effective=0 reason=no_starless 明示, 不静默劣化。
     opt.star_shrink_nox = spec.get_bool("star_shrink_nox", false);
     opt.star_shrink_s1exceed = spec.get_bool("star_shrink_s1exceed", false);
+    // S1 provider 串白名单透传 (非法值丢弃回 none, 防 diag 污染)
+    opt.s1exceed_provider = match spec.get("s1exceed_provider") {
+        Some(p @ "ncnn_full25_fp16") => p.to_string(),
+        _ => String::new(),
+    };
     opt.star_shrink_starless_file = spec.get("star_shrink_starless_file").map(|s| s.to_string());
     // 可选包 provider diag 透传 (reason 白名单, 非法值丢弃
     // 回落 no_starless, 不让外部字符串污染 diag 口径)

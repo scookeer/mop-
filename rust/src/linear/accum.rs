@@ -1125,6 +1125,85 @@ pub(super) fn finalize_pass_a(store: &mut BandStore, acc: &mut LAccum, w: i32, h
     } else {
         acc.noise_sig = 0.7 * bg_lum;
     }
+    // 第四步副本: 真时域 varmap 导出 (env SF_VARMAP_OUT=<prefix> 门控,
+    // 未设零行为变化)。导出 Pass A sigma 平面原样 + 均值 luma 平面 +
+    // 元数据 (floor/bg/valid), var=(sig-sig_floor)^2 下游还原。
+    // 只读平面, 不改任何像素路径。
+    if purity {
+        if let Ok(prefix) = std::env::var("SF_VARMAP_OUT") {
+            if !prefix.is_empty() {
+                use std::io::Write as _;
+                let floor_frac = if reject_cfg().winsor {
+                    reject_cfg().floor_frac
+                } else {
+                    CLIP_FLOOR_FRAC
+                };
+                let sig_floor = (floor_frac * bg_lum as f64) as f32;
+                let mut fsig = std::fs::File::create(format!("{prefix}.sig.f32"))
+                    .map_err(|e| format!("varmap sig create: {e}"))?;
+                let mut fmean = std::fs::File::create(format!("{prefix}.meanlum.f32"))
+                    .map_err(|e| format!("varmap mean create: {e}"))?;
+                for y0 in (0..h).step_by(BAND as usize) {
+                    let rows = BAND.min(h - y0);
+                    let sig = posts::band_f(store, acc.p_sig, w, y0, rows)?;
+                    let m_r = posts::band_f(store, acc.p_mean_r, w, y0, rows)?;
+                    let m_g = posts::band_f(store, acc.p_mean_g, w, y0, rows)?;
+                    let m_b = posts::band_f(store, acc.p_mean_b, w, y0, rows)?;
+                    let mut buf = Vec::with_capacity(sig.len() * 4);
+                    for v in &sig { buf.extend_from_slice(&v.to_le_bytes()); }
+                    fsig.write_all(&buf).map_err(|e| format!("varmap sig write: {e}"))?;
+                    buf.clear();
+                    for j in 0..sig.len() {
+                        let ml = 0.299 * m_r[j] + 0.587 * m_g[j] + 0.114 * m_b[j];
+                        buf.extend_from_slice(&ml.to_le_bytes());
+                    }
+                    fmean.write_all(&buf).map_err(|e| format!("varmap mean write: {e}"))?;
+                }
+                let meta = format!(
+                    "w={w}\nh={h}\nvalid={}\nbg_lum={bg_lum:.8}\nsig_floor={sig_floor:.8}\nfloor_frac={floor_frac:.6}\nnoise_sig={:.8}\nvar_def=(sig-sig_floor)^2 luma weighted sample var, unbiased_corr(valid) applied to sig\n",
+                    acc.valid, acc.noise_sig
+                );
+                std::fs::write(format!("{prefix}.varmeta.txt"), meta)
+                    .map_err(|e| format!("varmap meta write: {e}"))?;
+            }
+        }
+    }
+    // 第五步副本: 线性 RGB 逐通道均值平面导出 (env SF_LINRGB_OUT=<prefix>
+    // 门控, 未设零行为变化)。导出 Pass A p_mean_r/g/b f32 原样 + 元数据,
+    // 供线性域 Anscombe 逐通道施加。只读平面, 不改任何像素路径。
+    if purity {
+        if let Ok(prefix) = std::env::var("SF_LINRGB_OUT") {
+            if !prefix.is_empty() {
+                use std::io::Write as _;
+                let mut fr = std::fs::File::create(format!("{prefix}.meanr.f32"))
+                    .map_err(|e| format!("linrgb meanr create: {e}"))?;
+                let mut fg = std::fs::File::create(format!("{prefix}.meang.f32"))
+                    .map_err(|e| format!("linrgb meang create: {e}"))?;
+                let mut fb = std::fs::File::create(format!("{prefix}.meanb.f32"))
+                    .map_err(|e| format!("linrgb meanb create: {e}"))?;
+                for y0 in (0..h).step_by(BAND as usize) {
+                    let rows = BAND.min(h - y0);
+                    for (plane, file) in [
+                        (acc.p_mean_r, &mut fr),
+                        (acc.p_mean_g, &mut fg),
+                        (acc.p_mean_b, &mut fb),
+                    ] {
+                        let band = posts::band_f(store, plane, w, y0, rows)?;
+                        let mut buf = Vec::with_capacity(band.len() * 4);
+                        for v in &band { buf.extend_from_slice(&v.to_le_bytes()); }
+                        file.write_all(&buf)
+                            .map_err(|e| format!("linrgb write: {e}"))?;
+                    }
+                }
+                let meta = format!(
+                    "w={w}\nh={h}\nvalid={}\nbg_lum={bg_lum:.8}\nlin_def=Pass A per-channel linear mean planes f32 LE, pre-tone\n",
+                    acc.valid
+                );
+                std::fs::write(format!("{prefix}.linmeta.txt"), meta)
+                    .map_err(|e| format!("linrgb meta write: {e}"))?;
+            }
+        }
+    }
     store.free_plane(acc.p_sum_w);
     acc.p_sum_w = -1;
     if acc.p_sum_sq >= 0 {

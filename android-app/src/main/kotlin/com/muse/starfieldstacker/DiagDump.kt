@@ -142,7 +142,8 @@ object DiagDump {
         frames: List<NativeEngine.FrameRef>?,
         displayNames: Array<String>?,
         resultText: String?,
-        errorInfo: String?
+        errorInfo: String?,
+        failureBlock: String? = null
     ) {
         try {
             val builder = StringBuilder()
@@ -187,6 +188,17 @@ object DiagDump {
             } else {
                 builder.append(resultText)
                 if (!resultText.endsWith("\n")) builder.append('\n')
+            }
+
+            // 失败明示恒写 (成功路径不写, diag 逐字节不变):
+            // rc/阶段/result 状态/最后进度/stderr 尾部, result
+            // 缺失时也不靠猜。
+            if (errorInfo != null) {
+                builder.append("\n===== 引擎失败明示 =====\n")
+                builder.append(
+                    failureBlock
+                        ?: EngineFailureDiag.format(null, "unknown", "unknown", null, null, false)
+                )
             }
 
             // storage 用量行: 本快照在 NativeEngine.stack() 返回时组装,

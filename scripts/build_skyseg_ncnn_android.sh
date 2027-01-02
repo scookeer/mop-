@@ -22,12 +22,12 @@ if [[ ! -f "${SRC_ZIP}" ]]; then curl -fL "https://github.com/Tencent/ncnn/relea
 if [[ ! -d "${SRC_DIR}" ]]; then mkdir -p "${SRC_DIR}"; unzip -q -o "${SRC_ZIP}" -d "${SRC_DIR}"; fi
 if [[ ! -f "${INSTALL_DIR}/lib/cmake/ncnn/ncnnConfig.cmake" ]]; then
   NCNN_BUILD="${WORK_DIR}/build-ncnn-arm64-noomp-novk"; rm -rf "${NCNN_BUILD}" "${INSTALL_DIR}"
-  cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -S "${SRC_DIR}" -B "${NCNN_BUILD}" -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}" -DNCNN_OPENMP=OFF -DNCNN_VULKAN=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_BENCHMARK=OFF -DNCNN_BUILD_TESTS=OFF
+  cmake -S "${SRC_DIR}" -B "${NCNN_BUILD}" -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}" -DNCNN_OPENMP=OFF -DNCNN_VULKAN=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_BENCHMARK=OFF -DNCNN_BUILD_TESTS=OFF
   cmake --build "${NCNN_BUILD}" --config Release -j2
   cmake --install "${NCNN_BUILD}" --config Release
 fi
 BUILD_DIR="${WORK_DIR}/build-skyseg-arm64"; rm -rf "${BUILD_DIR}"
-cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -S "${ROOT_DIR}/android-app/src/main/cpp" -B "${BUILD_DIR}" -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release -Dncnn_DIR="${INSTALL_DIR}/lib/cmake/ncnn"
+cmake -S "${ROOT_DIR}/android-app/src/main/cpp" -B "${BUILD_DIR}" -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release -Dncnn_DIR="${INSTALL_DIR}/lib/cmake/ncnn"
 cmake --build "${BUILD_DIR}" --config Release -j2
 cp -f "${BUILD_DIR}/libskyseg_ncnn.so" "${OUT_DIR}/libskyseg_ncnn.so"
 # Symbol guard (v72.3.20): produced .so MUST export both JNI entry points;

@@ -820,5 +820,17 @@ mod purity_global_tests {
         assert!(rgb[(32*w+32)*3] <= peak0 + 1.0/255.0,
             "peak {} -> {}", peak0, rgb[(32*w+32)*3]);
         assert!(d.changed_pct > 0.0);
+        // changed 五键: any>=luma, 逐通道在 [0,any], diag 串齐键
+        assert!(d.any_changed_pct >= d.changed_pct);
+        for c in 0..3 {
+            assert!(d.rgb_changed_pct[c] >= 0.0
+                && d.rgb_changed_pct[c] <= d.any_changed_pct);
+        }
+        let s = d.to_diag_string();
+        for k in ["any_changed=", "r_changed=", "g_changed=",
+                  "b_changed=", "rgb_signed_mean_dn=",
+                  "channel_def=any_rgb_gt1dn_per_pixel_total"] {
+            assert!(s.contains(k), "diag 缺 {}: {}", k, s);
+        }
     }
 }

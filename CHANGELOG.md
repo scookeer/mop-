@@ -1,3 +1,9 @@
+## v72.3.21 (versionCode 475, 候选副本未合并/未发布/真机未验)
+- diag: s1exceed_diag 恒写 provider 串与 changed any/R/G/B/luma 五键+channel_def (含 eff0/失败/conflict 零值), Kotlin fallback 同步五键。
+- 引擎失败明示: rc=1/无 result 时 diag 写 engine_rc/engine_stage/result 状态 (present/missing/stale/empty)/last progress/stderr 尾; 进程内 JNI 无 stderr 通道明示 unavailable_inprocess 不伪造; 成功 diag 不变。
+- 线性导出 (env 门控默认关): SF_VARMAP_OUT 导出真时域方差 sig/meanlum f32 平面+varmeta; SF_LINRGB_OUT 导出线性 RGB 三通道均值 f32+linmeta; 未设 env 零行为变化, 设 env 像素恒等。
+- S1 缩星仍实验档默认关; 真机 27 项 17 通过/3 部分/7 未验不销账。
+
 ## v72.3.20 (versionCode 474, 候选包未合并/未发布/真机未验)
 - 紧急修复: v72.3.19 Build207 包内 libskyseg_ncnn.so 为旧 vendored prebuilt、不含 nativeStarlessTile, S1 实验档开启必 effective=0。根因 scripts/build_skyseg_ncnn_android.sh 源码构建失败后静默回退 vendored .so (仅 WARN)。本版删除 prebuilt 捷径与回退, ncnn (OPENMP=OFF/VULKAN=OFF) + skyseg_jni.cpp 必须源码构建、失败即构建失败日志原文可见; 构建后符号守卫 nativeSegmentSky+nativeStarlessTile 缺一不许出包 (脚本层+workflow APK 层双守卫)。其余功能零改动。
 

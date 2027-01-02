@@ -45,10 +45,27 @@ class NcnnStarlessWireTest {
         assertTrue(lines.contains("s1exceed_requested=1"))
         assertTrue(lines.contains("s1exceed_reason=inference_failed"))
         assertTrue(lines.contains("changed=0.000%"))
+        assertTrue(lines.contains("provider=ncnn_full25_fp16"))
+        for (k in listOf("any_changed=0.000%", "r_changed=0.000%",
+            "g_changed=0.000%", "b_changed=0.000%",
+            "rgb_signed_mean_dn=0.000/0.000/0.000",
+            "channel_def=any_rgb_gt1dn_per_pixel_total"))
+            assertTrue(lines.contains(k))
     }
 
     @Test fun pass1ClearsS1() {
-        val src = NativeEngine.Options().apply { starShrinkS1Exceed = true }
+        val src = NativeEngine.Options().apply {
+            starShrinkS1Exceed = true; s1ExceedProvider = "ncnn_full25_fp16" }
         assertEquals(false, AiVmWire.pass1Options(src).starShrinkS1Exceed)
+        assertEquals("", AiVmWire.pass1Options(src).s1ExceedProvider)
+    }
+
+    @Test fun pass2CarriesProvider() {
+        val src = NativeEngine.Options().apply { starShrinkS1Exceed = true }
+        val files = AiTwoPassOrchestrator.ProviderFiles(
+            "/tmp/s.argb", "", 0f, 0f, false, 1, 1L,
+            provider = "ncnn_full25_fp16")
+        assertEquals("ncnn_full25_fp16",
+            AiVmWire.pass2Options(src, files).s1ExceedProvider)
     }
 }
