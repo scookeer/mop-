@@ -5,7 +5,7 @@ English | [中文](README.md)
 **Stack night-sky photos on your Android phone: align on the stars,
 freeze the foreground.**
 
-Current version: **v72.3.20** (versionCode 474 / crate 6.17.7)
+Current version: **v72.3.20** (Build 209 / versionCode 474 / crate 6.17.7, APK sha256 `49620030de0c8b53aef9c7fcce93270cb564e8a7c19cf77ea6a4aad75c762736`)
 
 Download (GitHub Release, APK only):
 
