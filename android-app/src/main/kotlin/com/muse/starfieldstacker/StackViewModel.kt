@@ -426,36 +426,6 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         }
         historyEntries = kept
         persistHistory()
-        recordScreenHistory(result)
-    }
-
-    /**
-     * 筛片历史记录方: 成功趟 frame_score/frame_action diag 聚合成
-     * 趟分数 (keep 帧 total 中位数) 按同键 (workflowId+tone) 落盘,
-     * 供下一趟 ScreenHistoryLogic 近3次聚合填充。无筛片 diag
-     * (旧引擎/未评分) 不记, 不编造; 写入失败不影响堆栈结果。
-     */
-    private fun recordScreenHistory(result: ResultData) {
-        try {
-            if (result.workflowId < 0) return
-            val run = ScreenHistoryLogic.runScore(
-                result.encoded.frameScoreRaw, result.encoded.frameActionRaw)
-                ?: return
-            val prefs = app.getSharedPreferences(
-                "starstack_screen_history", Context.MODE_PRIVATE)
-            val entries = ScreenHistoryLogic.parse(prefs.getString("entries", ""))
-            val entry = ScreenHistoryLogic.Entry(
-                key = ScreenHistoryLogic.keyFor(result.workflowId, result.toneDeepsky),
-                timestampMs = System.currentTimeMillis(),
-                runScore = run.first,
-                sample = run.second
-            )
-            prefs.edit().putString(
-                "entries",
-                ScreenHistoryLogic.serialize(ScreenHistoryLogic.append(entries, entry))
-            ).apply()
-        } catch (_: Exception) {
-        }
     }
 
     /**
@@ -635,7 +605,8 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             // (旧快照无键 = 当时未开, 恢复保持关)。
             "aiDenoise" to opt.aiDenoise.toString(),
             "starShrinkNox" to opt.starShrinkNox.toString(),
-            "bgExtract" to opt.bgExtract.toString()
+            "bgExtract" to opt.bgExtract.toString(),
+            "starShrinkS1Exceed" to opt.starShrinkS1Exceed.toString()
         )
         return TaskRequestStore.Request(
             taskId = id,
@@ -758,6 +729,7 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
             aiDenoise = bool("aiDenoise")
             starShrinkNox = bool("starShrinkNox")
             bgExtract = bool("bgExtract")
+            starShrinkS1Exceed = bool("starShrinkS1Exceed")
             // 旧快照无键 = 当时 CFA 恒减偏置, 恢复保持开
             biasSubtract = if (request.options.containsKey("biasSubtract")) bool("biasSubtract") else true
             // 筛片: 旧快照无键走新默认 (只评分不自动删, 名单为空)
@@ -1246,13 +1218,38 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         opt: NativeEngine.Options, w: Int, h: Int,
         progress: NativeEngine.ProgressCallback
     ): NativeEngine.Result {
+        // S1超峰实验档单开 (默认关): ncnn full25 二趟供给
+        // starless; 与 AI 双开关同开时走下方既有路径 (ORT 砍除
+        // 阻断回退, s1 随首趟关)。失败回首趟像素不动明示。
+        if (opt.starShrinkS1Exceed && !opt.aiDenoise && !opt.starShrinkNox)
+            return stackWithS1Ncnn(taskId, wd, engine, frames, opt, w, h, progress)
         if (!opt.aiDenoise && !opt.starShrinkNox)
             return NativeEngine.stack(wd, engine, frames, opt, w, h, progress)
+        if (opt.exportFloat) {
+            // P1 纵深防御: UI 漏拦/绕 UI 直达时单趟 + 既有回退修正
+            // 三面同步明示 conflict_disp16, 不进 provider/二趟白跑。
+            val single = NativeEngine.stack(wd, engine, frames,
+                AiVmWire.pass1Options(opt), w, h, progress)
+            val amended = AiVmWire.amendFallbackChecklist(
+                single.checklist, opt.aiDenoise, opt.starShrinkNox,
+                "conflict_disp16")
+            single.checklist = amended
+            single.summary = AiVmWire.amendFallbackSummary(
+                single.summary, amended, opt.aiDenoise, opt.starShrinkNox,
+                "conflict_disp16") + "\n" +
+                AiVmWire.fallbackDiagLines(opt.aiDenoise, opt.starShrinkNox,
+                    "conflict_disp16")
+            DiagDump.appendCorrection(AiVmWire.fallbackCorrectionBlock(
+                amended, opt.aiDenoise, opt.starShrinkNox,
+                "conflict_disp16"))
+            CrashLog.mark("ai conflict_disp16 single-pass fallback")
+            return single
+        }
         val pack = NoxPack.status(app.filesDir)
         val basePlan = AiChainProvider.stagePlan(
             opt.aiDenoise, opt.starShrinkNox,
             if (opt.starShrinkNox) pack else null,
-            runtimeAvailable = OrtAiRuntime.isAvailable(),
+            runtimeAvailable = false, // AI二期: ORT已砍, 显式不可用
             landscape = opt.mode == NativeEngine.MODE_LANDSCAPE)
         // 链 A 降噪单开亦需 nox 分离底图: 包未就绪同阻断
         val packReason = if (pack.state == NoxPack.State.READY) ""
@@ -1280,12 +1277,9 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
                 if (model.size.toLong() != AiChainProvider.DENOISE_BYTES)
                     throw IllegalStateException("no_model")
-                OrtAiRuntime(model,
-                    File(NoxPack.packDir(app.filesDir),
-                        NoxPack.MODEL_FILE)).use { runtime ->
-                    AiVmWire.providerFiles(runtime, File(argb),
-                        first.w, first.h, wd, opt.aiDenoise)
-                }
+                // AI二期: ORT已砍, provider 不可达 (stagePlan 先行
+                // 阻断 no_model_pack/inference_failed); 纵深防御明示。
+                throw IllegalStateException("no_model_pack")
             },
             pass2 = { files ->
                 checkCancelled(taskId)
@@ -1319,6 +1313,90 @@ class StackViewModel(private val app: Application) : AndroidViewModel(app) {
         }
         outcome.result.summary =
             outcome.result.summary + "\n" + outcome.diag
+        return outcome.result
+    }
+
+    /**
+     * S1超峰 ncnn 实验档二趟 (副本, 未合并; 默认关):
+     * 首趟 s1 关出成品 -> NcnnStarlessProvider tile512/
+     * overlap64 分离 starless -> 二趟 s1 开+文件键重跑,
+     * 引擎 s1exceed 算子接 starless 生效 (eff1)。资产缺失/
+     * 推理失败/二趟失败回首趟, 清单+diag 三面同步明示
+     * requested=1/effective=0/reason/changed=0, 不静默。
+     * disp16 冲突单趟明示 conflict_disp16 不白跑二趟。
+     */
+    private fun stackWithS1Ncnn(
+        taskId: Long, wd: File, engine: String,
+        frames: List<NativeEngine.FrameRef>,
+        opt: NativeEngine.Options, w: Int, h: Int,
+        progress: NativeEngine.ProgressCallback
+    ): NativeEngine.Result {
+        if (opt.exportFloat) {
+            val single = NativeEngine.stack(wd, engine, frames,
+                AiVmWire.pass1Options(opt), w, h, progress)
+            val amended = AiVmWire.amendFallbackChecklist(
+                single.checklist, false, false, "conflict_disp16",
+                s1On = true)
+            single.checklist = amended
+            single.summary = AiVmWire.amendFallbackSummary(
+                single.summary, amended, false, false,
+                "conflict_disp16", s1On = true) + "\n" +
+                AiVmWire.fallbackDiagLines(false, false,
+                    "conflict_disp16", s1On = true)
+            DiagDump.appendCorrection(AiVmWire.fallbackCorrectionBlock(
+                amended, false, false, "conflict_disp16", s1On = true))
+            CrashLog.mark("s1exceed conflict_disp16 single-pass fallback")
+            return single
+        }
+        val outcome = AiTwoPassOrchestrator.execute(
+            false, true,
+            AiChainProvider.StagePlan("", ""),
+            isCancelled = { isCancelRequested() },
+            pass1 = {
+                NativeEngine.stack(wd, engine, frames,
+                    AiVmWire.pass1Options(opt), w, h, progress)
+            },
+            provider = { first ->
+                checkCancelled(taskId)
+                progress.onProgress(500, 1000, "ncnn starless 推理中")
+                val argb = first.argbFile
+                    ?: throw IllegalStateException("argb_unreadable")
+                val r = NcnnStarlessProvider.starlessToFile(
+                    app, File(argb), w, h, wd,
+                    isCancelled = { isCancelRequested() })
+                AiTwoPassOrchestrator.ProviderFiles(
+                    r.starlessFile, "", 0f, 0f, false,
+                    r.tiles, r.wallMs, provider = "ncnn_full25_fp16")
+            },
+            pass2 = { files ->
+                checkCancelled(taskId)
+                NativeEngine.stack(wd, engine, frames,
+                    AiVmWire.pass2Options(opt, files), w, h, progress)
+            })
+        CrashLog.mark("s1exceed ncnn " + outcome.diag)
+        if (outcome.requested && outcome.passes == 1) {
+            val amended = AiVmWire.amendFallbackChecklist(
+                outcome.result.checklist, false, false,
+                outcome.reason, s1On = true)
+            outcome.result.checklist = amended
+            outcome.result.summary = AiVmWire.amendFallbackSummary(
+                outcome.result.summary, amended, false, false,
+                outcome.reason, outcome.errorStage,
+                outcome.errorClass, outcome.errorMessage,
+                s1On = true) + "\n" +
+                AiVmWire.fallbackDiagLines(false, false,
+                    outcome.reason, outcome.errorStage,
+                    outcome.errorClass, outcome.errorMessage,
+                    s1On = true)
+            DiagDump.appendCorrection(
+                AiVmWire.fallbackCorrectionBlock(amended,
+                    false, false, outcome.reason,
+                    outcome.errorStage, outcome.errorClass,
+                    outcome.errorMessage, s1On = true))
+        }
+        outcome.result.summary = outcome.result.summary +
+            "\ns1exceed_provider=ncnn_full25_fp16 tile=512 overlap=64 power=1.45\n" +
+            outcome.diag
         return outcome.result
     }
 

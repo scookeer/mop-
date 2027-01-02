@@ -2118,6 +2118,7 @@ fn lin_options(spec: &Spec) -> LinOptions {
     // 缩星候选默认关; starless 文件由 noX 提供方下发, 缺失时
     // effective=0 reason=no_starless 明示, 不静默劣化。
     opt.star_shrink_nox = spec.get_bool("star_shrink_nox", false);
+    opt.star_shrink_s1exceed = spec.get_bool("star_shrink_s1exceed", false);
     opt.star_shrink_starless_file = spec.get("star_shrink_starless_file").map(|s| s.to_string());
     // 可选包 provider diag 透传 (reason 白名单, 非法值丢弃
     // 回落 no_starless, 不让外部字符串污染 diag 口径)
@@ -2248,15 +2249,14 @@ fn lin_options(spec: &Spec) -> LinOptions {
     opt.screen_protect = parse_idx("screen_protect");
     opt.screen_exclude = parse_idx("screen_exclude");
     opt.screen_undo = parse_idx("screen_undo");
-    // 筛片历史基线三键 (Kotlin 填充): 坏值回落禁用口径 0/0/-1 明示。
+    // 筛片 history 基线: spec 显式给值才请求; 非数字/非有限/负数
+    // 记 invalid 明示 (旧版无此键, 写了静默忽略且 diag 无三元组)。
     if let Some(raw) = spec.get("screen_history_score") {
         match raw.trim().parse::<f32>() {
-            Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => opt.screen_history_score = v,
+            Ok(v) if v.is_finite() && v >= 0.0 => opt.screen_history_score = v,
             _ => opt.screen_history_invalid = true,
         }
     }
-    opt.screen_history_sample = spec.get_i32("screen_history_sample", 0).max(0);
-    opt.screen_history_age = spec.get_i32("screen_history_age", -1).max(-1);
     // R57: 默认开启逐帧天空背景归一化 (norm_bg=0 可关闭)，消除大漂移晚拍帧边缘竖直拼缝。
     opt.normalize_bg = spec.get_bool("norm_bg", true);
     opt.exposure_match = spec.get_bool("exposure_match", false);
@@ -4436,7 +4436,6 @@ fn finish_linear(
     result.set_i64("screen_history_effective", if r.screen_history_effective { 1 } else { 0 });
     result.set("screen_history_reason", &r.screen_history_reason);
     result.set("screen_history_score", &format!("{:.4}", r.screen_history_score));
-    result.set("screen_history_diag", if r.screen_history_diag.is_empty() { "na" } else { &r.screen_history_diag });
     // 背景提取 diag 恒写 (未请求 requested=0, 不靠缺键猜)
     result.set_i64("bg_extract_requested", if r.bg_extract_requested { 1 } else { 0 });
     result.set_i64("bg_extract_effective", if r.bg_extract_effective { 1 } else { 0 });
@@ -4446,6 +4445,10 @@ fn finish_linear(
     result.set_i64("star_shrink_effective", if r.star_shrink_effective { 1 } else { 0 });
     result.set("star_shrink_reason", &r.star_shrink_reason);
     result.set("star_shrink_diag", if r.star_shrink_diag.is_empty() { "na" } else { &r.star_shrink_diag });
+    result.set_i64("s1exceed_requested", if r.s1exceed_requested { 1 } else { 0 });
+    result.set_i64("s1exceed_effective", if r.s1exceed_effective { 1 } else { 0 });
+    result.set("s1exceed_reason", &r.s1exceed_reason);
+    result.set("s1exceed_diag", if r.s1exceed_diag.is_empty() { "na" } else { &r.s1exceed_diag });
     result.set_i64("ai_denoise_requested", if r.ai_denoise_requested { 1 } else { 0 });
     result.set_i64("ai_denoise_effective", if r.ai_denoise_effective { 1 } else { 0 });
     result.set("ai_denoise_reason", &r.ai_denoise_reason);

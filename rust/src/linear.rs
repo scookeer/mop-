@@ -182,13 +182,12 @@ pub struct LinOptions {
     pub screen_protect: Vec<i32>,
     pub screen_exclude: Vec<i32>,
     pub screen_undo: Vec<i32>,
-    /// 筛片历史基线 (spec screen_history_score/sample/age, Kotlin 近3次
-    /// 同键聚合填充): score<=0 或 sample<=0 禁用历史臂; age=-1 未知,
-    /// 只上报不拦截 (过期策略未定)。默认 0/0/-1 = 无历史逐字节不变。
+    /// 筛片 history 基线分 (spec screen_history_score, 默认 0=无历史
+    /// 基线不启用 history 臂; >0 时 screen_dual 双线判定)。旧版
+    /// screen_dual 无入口不可达, spec 写了也被静默忽略。
     pub screen_history_score: f32,
-    pub screen_history_sample: i32,
-    pub screen_history_age: i32,
-    /// history 原始请求非法 (非数字/非有限/越界): 明示 invalid, 不静默当 0。
+    /// history 原始请求是否非法 (spec 值非数字/非有限/负数): 明示
+    /// invalid_history_score, 不静默当 0。
     pub screen_history_invalid: bool,
     /// 逐帧天空背景归一化: 加性对齐到参考帧 (spec norm_bg=1)。
     pub normalize_bg: bool,
@@ -240,6 +239,10 @@ pub struct LinOptions {
     /// + 重合成。关时逐字节不变; 开但 starless 缺失时
     /// effective=0 + reason 明示。翼收益不保留 (见 posts::starshrink)。
     pub star_shrink_nox: bool,
+    /// S1 超峰实验档 (spec star_shrink_s1exceed=1, 默认关):
+    /// 峰值钳制核+环带返还, 依赖外部 starless 文件;
+    /// ORT 砍除后 App 无来源, 开而无文件 eff0 no_model_pack。
+    pub star_shrink_s1exceed: bool,
     /// starless argb 原始文件路径 (LE i32, 与成品同尺寸)。
     pub star_shrink_starless_file: Option<String>,
     /// 可选包/推理提供方 diag 透传 (App 侧 NoxPack 状态):
@@ -332,8 +335,6 @@ impl Default for LinOptions {
             screen_exclude: Vec::new(),
             screen_undo: Vec::new(),
             screen_history_score: 0.0,
-            screen_history_sample: 0,
-            screen_history_age: -1,
             screen_history_invalid: false,
             normalize_bg: true,
             exposure_match: false,
@@ -353,6 +354,7 @@ impl Default for LinOptions {
             drizzle_scale: 0.0,
             drizzle_pixfrac: 0.8,
             star_shrink_nox: false,
+            star_shrink_s1exceed: false,
             star_shrink_starless_file: None,
             star_shrink_provider_reason: String::new(),
             star_shrink_pack_version: String::new(),
@@ -829,8 +831,8 @@ pub struct LinResult {
     pub score_baseline: String,
     pub screen_counts: String,
     pub screen_undo_diag: String,
-    /// 筛片历史 diag (恒写): requested/effective/reason/score/sample/age/变更/护栏。
-    pub screen_history_diag: String,
+    /// 筛片 history 三元组 diag (恒写): requested=spec 给了 >0 基线,
+    /// effective=history 臂实际参与判定, reason 明示未生效原因。
     pub screen_history_requested: bool,
     pub screen_history_effective: bool,
     pub screen_history_reason: String,
@@ -844,6 +846,10 @@ pub struct LinResult {
     pub star_shrink_effective: bool,
     pub star_shrink_reason: String,
     pub star_shrink_diag: String,
+    pub s1exceed_requested: bool,
+    pub s1exceed_effective: bool,
+    pub s1exceed_reason: String,
+    pub s1exceed_diag: String,
     /// AI 降噪 + 双开链路 diag (恒写)。
     pub ai_denoise_requested: bool,
     pub ai_denoise_effective: bool,
@@ -964,7 +970,6 @@ impl Default for LinResult {
             score_baseline: String::new(),
             screen_counts: String::new(),
             screen_undo_diag: String::new(),
-            screen_history_diag: String::new(),
             screen_history_requested: false,
             screen_history_effective: false,
             screen_history_reason: String::new(),
@@ -976,6 +981,10 @@ impl Default for LinResult {
             star_shrink_effective: false,
             star_shrink_reason: String::new(),
             star_shrink_diag: String::new(),
+            s1exceed_requested: false,
+            s1exceed_effective: false,
+            s1exceed_reason: String::new(),
+            s1exceed_diag: String::new(),
             ai_denoise_requested: false,
             ai_denoise_effective: false,
             ai_denoise_reason: String::new(),
@@ -1955,6 +1964,20 @@ fn tone_phase(
             }
         }
     }
+    // S1 超峰实验档 (默认关): 与 AI 双开关独立; disp16 冲突
+    // 明示不施加; 无 starless 文件 eff0 no_model_pack。
+    if opt.star_shrink_s1exceed {
+        r.s1exceed_requested = true;
+        if disp16.is_some() {
+            r.s1exceed_reason = "conflict_disp16".to_string();
+        } else {
+            let d = posts::s1_exceed_argb(store, p_argb, w, h,
+                opt.star_shrink_starless_file.as_deref())?;
+            r.s1exceed_effective = d.effective;
+            r.s1exceed_reason = d.reason.clone();
+            r.s1exceed_diag = d.to_diag_string();
+        }
+    }
     *t_tone += t_to.elapsed().as_secs_f64();
     Ok(p_argb)
 }
@@ -2449,20 +2472,26 @@ fn stack_aligned_inner(
             manual_exclude: opt.screen_exclude.clone(),
             undo: opt.screen_undo.clone(),
         };
-        // 历史臂: score 有效且 sample>0 才进 screen_dual; 否则 score 传 0
-        // 禁用并在 diag 明示原因 (不编造样本)。
-        let hist_score = if opt.screen_history_score.is_finite()
-            && opt.screen_history_score > 0.0 && opt.screen_history_score <= 1.0
-            && opt.screen_history_sample > 0 { opt.screen_history_score } else { 0.0 };
+        // history 臂: 基线 >0 且筛片开时双线判定; 三元组恒记,
+        // 非法/无基线/筛片关分别明示, 不静默忽略 spec 请求。
         r.screen_history_requested = opt.screen_history_score > 0.0 || opt.screen_history_invalid;
         r.screen_history_score = opt.screen_history_score;
-        r.screen_history_effective = opt.screen && hist_score > 0.0;
-        r.screen_history_reason = if opt.screen_history_invalid { "invalid_history_score".to_string() }
-            else if opt.screen_history_score <= 0.0 { "no_history_baseline".to_string() }
-            else if !opt.screen { "screen_off".to_string() }
-            else if opt.screen_history_sample <= 0 { "sample_missing".to_string() }
-            else { String::new() };
-        let sp = quality::screen_dual(&quals, &so, hist_score);
+        r.screen_history_effective = opt.screen && opt.screen_history_score > 0.0
+            && opt.screen_history_score.is_finite();
+        r.screen_history_reason = if opt.screen_history_invalid {
+            "invalid_history_score".to_string()
+        } else if opt.screen_history_score <= 0.0 {
+            "no_history_baseline".to_string()
+        } else if !opt.screen {
+            "screen_off".to_string()
+        } else {
+            String::new()
+        };
+        let sp = if r.screen_history_effective {
+            quality::screen_dual(&quals, &so, opt.screen_history_score)
+        } else {
+            quality::screen(&quals, &so)
+        };
         if opt.screen {
             sum.push_str(&sp.note);
             for (i, sc) in sp.scores.iter().enumerate() {
@@ -2479,10 +2508,6 @@ fn stack_aligned_inner(
             r.score_baseline = sp.baseline.clone();
             r.screen_counts = sp.diag_counts();
             r.screen_undo_diag = sp.undo_applied.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-            r.screen_history_diag = format!("{},sample={},age={}{}",
-                sp.history_diag, opt.screen_history_sample, opt.screen_history_age,
-                if opt.screen_history_score > 0.0 && opt.screen_history_sample <= 0 {
-                    ",gate=sample_missing" } else { "" });
             if opt.screen_apply {
                 let already: std::collections::HashSet<i32> = qplan.rejected.iter().map(|(i, _)| *i).collect();
                 let mut kept = n as usize - already.len();
@@ -2503,14 +2528,6 @@ fn stack_aligned_inner(
                 qplan.rejected.sort_by_key(|(i, _)| *i);
             }
         }
-    }
-    if r.screen_history_diag.is_empty() {
-        r.screen_history_diag = format!(
-            "requested={},effective=0,reason={},score={:.3},sample={},age={},changed=0,guard_promoted=0,keep=na",
-            if opt.screen_history_score > 0.0 { 1 } else { 0 },
-            if opt.screen { "no_frames" } else { "screen_off" },
-            if opt.screen_history_score.is_finite() { opt.screen_history_score } else { 0.0 },
-            opt.screen_history_sample, opt.screen_history_age);
     }
     if opt.hdr_bracket {
         // 只记 requested; effective/曝光组/增益统计对齐后按 valid

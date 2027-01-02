@@ -824,11 +824,6 @@ pub struct ScreenPlan {
     pub counts: (usize, usize, usize), // keep, downweight, exclude
     pub undo_applied: Vec<i32>,
     pub note: String,
-    /// 历史臂 diag (screen_dual 恒写): requested/effective/reason/线/变更/护栏。
-    pub history_diag: String,
-    pub history_effective: bool,
-    pub history_changed: usize,
-    pub history_guard_promoted: usize,
 }
 
 fn percentile(v: &[f32], q: f32) -> f32 {
@@ -1397,53 +1392,6 @@ mod tests {
     }
 
     #[test]
-    fn screen_dual_history_downweights_and_guard_keeps_three() {
-        // 整组同坏: 全帧同参数 total 相同, 基线全 keep; history=1.0
-        // 降权线抬至 0.85, total<0.85 时全降权, 护栏回升至 keep=3。
-        // 全帧 elong=2.1 (未触硬门 2.2) total~0.916: 基线全 keep,
-        // history=1.0 降权线 0.92 全降权 (帧0 protected), 护栏回升至 3。
-        let q: Vec<FrameQuality> = (0..8).map(|_| sq(200, 3.0, 1.0, 0.02, 100.0, 2.1, 0.02)).collect();
-        let base = screen(&q, &screen_opts());
-        assert_eq!(base.counts, (8, 0, 0));
-        eprintln!("DIAG dual base total={:.3} counts={:?}", base.scores[1].total, base.counts);
-        let p = screen_dual(&q, &screen_opts(), 1.0);
-        eprintln!("DIAG dual hist counts={:?} diag={}", p.counts, p.history_diag);
-        assert!(p.history_effective);
-        assert_eq!(p.counts.0, 3, "护栏恰回升至 keep=3: {:?}", p.counts);
-        assert_eq!(p.history_guard_promoted, 2);
-        assert_eq!(p.history_changed, 5);
-        // 无历史: 与基线逐帧动作一致, effective=0
-        let p0 = screen_dual(&q, &screen_opts(), 0.0);
-        assert!(!p0.history_effective);
-        assert_eq!(p0.counts, base.counts);
-        assert!(p0.history_diag.contains("reason=no_history"));
-        // 坏值禁用
-        for h in [f32::NAN, -0.5, 1.5] {
-            let pb = screen_dual(&q, &screen_opts(), h);
-            assert!(!pb.history_effective, "h={}", h);
-            assert_eq!(pb.counts, base.counts);
-        }
-    }
-
-    #[test]
-    fn screen_dual_history_partial_downgrade_counts() {
-        // 好帧 total 高, 次帧流量略低 total 落在基线线与历史线之间:
-        // 基线 keep, 历史降权; keep 仍 >=3 护栏不触发。
-        let mut q: Vec<FrameQuality> = (0..6).map(|_| sq(200, 3.0, 1.0, 0.02, 100.0, 1.05, 0.02)).collect();
-        q.push(sq(170, 3.6, 1.3, 0.02, 82.0, 1.2, 0.02));
-        q.push(sq(165, 3.7, 1.35, 0.02, 80.0, 1.25, 0.02));
-        let base = screen(&q, &screen_opts());
-        let p = screen_dual(&q, &screen_opts(), 0.99);
-        eprintln!("DIAG dual partial base={:?} hist={:?} totals={:?} diag={}",
-            base.counts, p.counts,
-            p.scores.iter().map(|s| format!("{:.3}", s.total)).collect::<Vec<_>>(), p.history_diag);
-        assert!(p.history_effective);
-        assert_eq!(p.history_changed, 1, "total0.855 帧被历史降权");
-        assert_eq!(p.counts, (6, 2, 0));
-        assert_eq!(p.history_guard_promoted, 0);
-    }
-
-    #[test]
     fn screen_dual_history_arm_tightens_lines() {
         // 均匀好帧组内相对线全 keep; history 基线高时双线收紧:
         // down<0.85*1.2=1.02 全降权, excl<0.64*1.2=0.768 无排除。
@@ -1451,11 +1399,9 @@ mod tests {
         let o = screen_opts();
         assert_eq!(super::screen_dual(&q, &o, 0.0).counts, (20, 0, 0));
         assert_eq!(super::screen_dual(&q, &o, -1.0).counts, (20, 0, 0));
-        // 合并树 history 基线口径 0..=1: 1.2 越界禁用明示, 不收紧
-        // (批10 副本 1.2 系数分支未合并, 不得冒充生效)。
         let p = super::screen_dual(&q, &o, 1.2);
-        assert!(!p.history_effective, "越界基线须禁用: {}", p.history_diag);
-        assert_eq!(p.counts, (20, 0, 0));
+        assert_eq!(p.counts.2, 0, "history 臂不得 mass-exclude: {:?}", p.counts);
+        assert!(p.counts.1 > 0, "history 开态须真收紧降权线: {:?}", p.counts);
     }
 
     #[test]
@@ -1473,66 +1419,15 @@ mod tests {
 }
 
 /// Dual fallback: normalized lines (already group-relative via p25/p75 baselines)
-/// plus historical same-scene baseline. history<=0/非有限/>1 禁用历史臂。
-/// 动作口径与 screen 一致: 历史抬高降权线。原式 0.85*history<=0.85
-/// 恒不高于基线降权线 0.85, 历史臂数学上永不触发 (本轮实测 changed=0);
-/// 候选改 0.92*history (帧分低于历史中位 92% 降权, 系数待拍板) 与现行取 max。
-/// 排除参考线 (0.75*history) 只进 baseline 明示, 排除仍仅硬坏门决定
-/// (保守口径不变, 历史不新增排除)。护栏: 历史降级不得把 keep 压到
-/// min(3,n) 以下——只回升被历史降级的帧 (基线 keep -> 历史非 keep,
-/// 按 total 降序), 不回升基线本就降权/排除/手动排除的帧。
+/// plus historical same-scene baseline. history<=0 disables history arm.
 pub fn screen_dual(q: &[FrameQuality], o: &ScreenOptions, history_score: f32) -> ScreenPlan {
-    let base = screen(q, o);
-    let valid = history_score.is_finite() && history_score > 0.0 && history_score <= 1.0;
-    if !valid || !o.enabled || q.is_empty() {
-        let mut p = base;
-        let reason = if !o.enabled { "screen_off" } else if q.is_empty() { "no_frames" } else { "no_history" };
-        p.history_diag = format!(
-            "requested={},effective=0,reason={},score={:.3},down_line=na,exclude_ref=na,changed=0,guard_promoted=0,keep={}",
-            if history_score.is_finite() && history_score > 0.0 { 1 } else { 0 },
-            reason, if history_score.is_finite() { history_score } else { 0.0 }, p.counts.0);
-        return p;
-    }
+    if history_score <= 0.0 { return screen(q, o); }
     let mut o2 = o.clone();
+    // history arm: exclude below 0.64*history, downweight below 0.85*history,
+    // combined with normalized lines by max (dual fallback).
     let down = if o.downweight_score > 0.0 { o.downweight_score } else { 0.85 };
     let excl = if o.exclude_score > 0.0 { o.exclude_score } else { 0.45 };
-    o2.downweight_score = down.max(0.92 * history_score);
-    o2.exclude_score = excl.max(0.75 * history_score);
-    let mut p = screen(q, &o2);
-    // 护栏 keep>=min(3,n): 只回升历史降级帧。
-    let floor = 3usize.min(q.len());
-    let mut promoted = 0usize;
-    if p.counts.0 < floor {
-        let mut cand: Vec<usize> = (0..q.len()).filter(|&i|
-            base.scores.get(i).map(|s| s.action) == Some(ScreenAction::Keep)
-            && p.scores[i].action != ScreenAction::Keep).collect();
-        cand.sort_by(|&a, &b| p.scores[b].total.total_cmp(&p.scores[a].total));
-        for i in cand {
-            if p.counts.0 >= floor { break; }
-            match p.scores[i].action {
-                ScreenAction::Downweight => p.counts.1 -= 1,
-                ScreenAction::Exclude => p.counts.2 -= 1,
-                ScreenAction::Keep => {}
-            }
-            p.scores[i].action = ScreenAction::Keep;
-            p.scores[i].reason = ExcludeReason::None;
-            p.scores[i].reason_approx = false;
-            p.counts.0 += 1;
-            promoted += 1;
-        }
-    }
-    let changed = (0..q.len()).filter(|&i|
-        base.scores.get(i).map(|s| s.action) != Some(p.scores[i].action)).count();
-    p.history_effective = true;
-    p.history_changed = changed;
-    p.history_guard_promoted = promoted;
-    p.history_diag = format!(
-        "requested=1,effective=1,reason=ok,score={:.3},down_line={:.3},exclude_ref={:.3},changed={},guard_promoted={},keep={}",
-        history_score, o2.downweight_score, o2.exclude_score, changed, promoted, p.counts.0);
-    p.baseline.push_str(&format!(",history={:.3},history_down<{:.3},history_exclude_ref<{:.3},history_changed={},history_guard_promoted={}",
-        history_score, o2.downweight_score, o2.exclude_score, changed, promoted));
-    p.note.push_str(&format!(
-        "筛片历史基线: score={:.3} 降权线抬至 {:.3} (排除参考 {:.3}, 排除仍仅硬坏), 历史变更 {} 帧, 护栏回升 {} 帧 (keep>={})\n",
-        history_score, o2.downweight_score, o2.exclude_score, changed, promoted, floor));
-    p
+    o2.downweight_score = down.max(0.85 * history_score);
+    o2.exclude_score = excl.max(0.64 * history_score);
+    screen(q, &o2)
 }

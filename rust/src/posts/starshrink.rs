@@ -664,3 +664,210 @@ mod tests {
         assert_eq!(rgb, orig, "effective=0 像素逐字节不动");
     }
 }
+
+// ===== S1 超峰实验档 (默认关, 合并列车副本) =====
+// 机制冻结同 s1-exceed-verify 预登记: 峰值钳制核 amp=A s=0.90
+// beta2.5 rmax15 + 核流量缺额 sin^2(pi(r-5)/10) 返还 r5-15 环带
+// + gentle satonly; 生成峰/alpha/A 同 S1 算子 (nox 星层 7x7
+// thr25DN NMS12 cap4000)。证据: 计数组半高降 6.56-8.87%,
+// 超峰中位 0DN, 弱 prom 中位 0.9983-1.0000/<0.9 占比 0%;
+// 代价 changed any 1.41-12.17%, 流量 -0.52~-2.03%, 强星
+// r15 流量 <0.9 占比 1.29-7.81% (补件)。依赖外部 starless
+// 文件: ORT 砍除后 App 内无 starless 来源, 开而无文件
+// effective=0 reason=no_model_pack 明示, 不静默、不冒充可用;
+// 二期可选包下发 starless 后同算子生效。
+#[derive(Clone, Debug, Default)]
+pub struct S1ExceedDiag {
+    pub effective: bool,
+    pub reason: String,
+    pub gen_peaks: usize,
+    pub used: usize,
+    pub alpha_median: f32,
+    pub changed_pct: f32,
+    pub satonly_capped_px: usize,
+}
+impl S1ExceedDiag {
+    pub fn to_diag_string(&self) -> String {
+        format!("mode=s1_exceed s=0.90 beta=2.5 rmax=15 annulus=sin2_r5_15 gen_peaks={} used={} alpha_median={:.3} changed={:.3}% satonly_capped_px={} changed_def=luma299_587_114_gt1dn_per_pixel",
+            self.gen_peaks, self.used, self.alpha_median, self.changed_pct, self.satonly_capped_px)
+    }
+}
+
+pub fn s1_exceed_apply(rgb: &mut [f32], starless: &[f32], w: usize, h: usize) -> S1ExceedDiag {
+    let n = w * h;
+    let mut diag = S1ExceedDiag::default();
+    if n == 0 || rgb.len() < n * 3 || starless.len() < n * 3 {
+        diag.reason = "bad_input".to_string();
+        return diag;
+    }
+    // DN 域 (0..255) 与原型逐字同口径
+    let orig: Vec<f32> = rgb.iter().map(|v| v * 255.0).collect();
+    let sl: Vec<f32> = starless.iter().map(|v| v * 255.0).collect();
+    let lum = |img: &[f32], i: usize| 0.299 * img[i*3] + 0.587 * img[i*3+1] + 0.114 * img[i*3+2];
+    let star_y: Vec<f32> = (0..n).map(|i| lum(&orig, i) - lum(&sl, i)).collect();
+    // 生成峰: 7x7 局部极大 thr25, 降序 NMS12 cap4000
+    let mut cand: Vec<(usize, usize, f32)> = Vec::new();
+    for y in 0..h { for x in 0..w {
+        let v = star_y[y*w+x];
+        if v < 25.0 { continue; }
+        let mut mx = f32::MIN;
+        for dy in -3i32..=3 { for dx in -3i32..=3 {
+            let xx = x as i32 + dx; let yy = y as i32 + dy;
+            if xx >= 0 && yy >= 0 && xx < w as i32 && yy < h as i32 {
+                mx = mx.max(star_y[yy as usize*w + xx as usize]);
+            }
+        }}
+        if v >= mx { cand.push((y, x, v)); }
+    }}
+    cand.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut occ = vec![false; n];
+    let mut peaks: Vec<(usize, usize)> = Vec::new();
+    for (y, x, _) in cand {
+        if occ[y*w+x] { continue; }
+        peaks.push((y, x));
+        for yy in y.saturating_sub(12)..=(y+12).min(h-1) {
+            for xx in x.saturating_sub(12)..=(x+12).min(w-1) { occ[yy*w+xx] = true; }
+        }
+        if peaks.len() >= 4000 { break; }
+    }
+    diag.gen_peaks = peaks.len();
+    let rmax = 15i32;
+    let mut out = orig.clone();
+    let mut alphas: Vec<f32> = Vec::new();
+    // 环带权重和 (circ 内)
+    let mut wsum = 0f64;
+    for dy in -rmax..=rmax { for dx in -rmax..=rmax {
+        let r = ((dx*dx + dy*dy) as f32).sqrt();
+        if r <= 15.0 && r >= 5.0 { wsum += (std::f32::consts::PI*(r-5.0)/10.0).sin().powi(2) as f64; }
+    }}
+    for (y, x) in peaks {
+        if (y as i32) < rmax || (x as i32) < rmax || y as i32 >= h as i32 - rmax || x as i32 >= w as i32 - rmax { continue; }
+        // 径向剖面 r0..10 环均值 -> 半高半径 (log 插值, clip 1..6, 缺省 2)
+        let mut prof = [0f32; 11];
+        for (ri, p) in prof.iter_mut().enumerate() {
+            let (mut sum, mut cnt) = (0f64, 0usize);
+            for dy in -rmax..=rmax { for dx in -rmax..=rmax {
+                let r = ((dx*dx + dy*dy) as f32).sqrt();
+                if r >= ri as f32 - 0.5 && r < ri as f32 + 0.5 {
+                    sum += star_y[(y as i32+dy) as usize*w + (x as i32+dx) as usize] as f64; cnt += 1;
+                }
+            }}
+            *p = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
+        }
+        let mut rh = 2.0f32;
+        if prof[0] > 0.0 {
+            let half = prof[0] / 2.0;
+            for r in 1..prof.len() {
+                if prof[r] <= half {
+                    rh = if prof[r-1] <= 0.0 || prof[r] <= 0.0 || prof[r-1] == prof[r] { r as f32 }
+                        else { (r-1) as f32 + (prof[r-1].ln()-half.ln())/(prof[r-1].ln()-prof[r].ln()) };
+                    break;
+                }
+            }
+        }
+        let rh = rh.clamp(1.0, 6.0);
+        let beta = 2.5f32;
+        let alpha = rh / (2f32.powf(1.0/beta) - 1.0).sqrt();
+        alphas.push(alpha);
+        let a: [f32; 3] = [0,1,2].map(|c| (orig[(y*w+x)*3+c] - sl[(y*w+x)*3+c]).max(0.0));
+        // 缺额 (circ 内 model-core 逐通道和)
+        let mut deficit = [0f64; 3];
+        for dy in -rmax..=rmax { for dx in -rmax..=rmax {
+            let r2 = (dx*dx + dy*dy) as f32;
+            if r2 > 225.0 { continue; }
+            for c in 0..3 {
+                let model = a[c] * (1.0 + r2/(alpha*alpha)).powf(-beta);
+                let a2 = alpha * 0.90;
+                let core = a[c] * (1.0 + r2/(a2*a2)).powf(-beta);
+                deficit[c] += (model - core) as f64;
+            }
+        }}
+        for dy in -rmax..=rmax { for dx in -rmax..=rmax {
+            let r2 = (dx*dx + dy*dy) as f32;
+            if r2 > 225.0 { continue; }
+            let r = r2.sqrt();
+            let wgt = if r >= 5.0 { (std::f32::consts::PI*(r-5.0)/10.0).sin().powi(2) } else { 0.0 };
+            let idx = (y as i32+dy) as usize*w + (x as i32+dx) as usize;
+            let mut delta = [0f32; 3];
+            let (mut mmax, mut cmax, mut amax) = (f32::MIN, f32::MIN, f32::MIN);
+            for c in 0..3 {
+                let model = a[c] * (1.0 + r2/(alpha*alpha)).powf(-beta);
+                let a2 = alpha * 0.90;
+                let core = a[c] * (1.0 + r2/(a2*a2)).powf(-beta);
+                let ann = (wgt as f64 / wsum * deficit[c]) as f32;
+                delta[c] = core + ann - model;
+                mmax = mmax.max(model); cmax = cmax.max(core); amax = amax.max(ann);
+            }
+            if mmax > 0.5 || cmax > 0.5 || amax > 0.01 {
+                for c in 0..3 { out[idx*3+c] += delta[c]; }
+            }
+        }}
+        diag.used += 1;
+    }
+    if diag.used == 0 {
+        diag.reason = "no_bright_peaks".to_string();
+        return diag;
+    }
+    alphas.sort_by(|a, b| a.total_cmp(b));
+    diag.alpha_median = alphas[alphas.len()/2];
+    // gentle satonly + changed
+    let mut changed = 0usize;
+    for i in 0..n {
+        let sat_orig = (0..3).any(|c| orig[i*3+c] >= 254.0);
+        let cap = if sat_orig { 255.0 } else { 253.0 };
+        let mut capped = false;
+        for c in 0..3 {
+            let v = out[i*3+c].min(orig[i*3+c].max(cap));
+            if out[i*3+c] - v > 0.01 { capped = true; }
+            out[i*3+c] = v;
+        }
+        if capped { diag.satonly_capped_px += 1; }
+        if (lum(&out, i) - lum(&orig, i)).abs() > 1.0 { changed += 1; }
+        for c in 0..3 { rgb[i*3+c] = (out[i*3+c] / 255.0).clamp(0.0, 1.0); }
+    }
+    diag.changed_pct = 100.0 * changed as f32 / n as f32;
+    diag.effective = true;
+    diag
+}
+
+/// argb 平面入口: starless 文件缺失 -> no_model_pack (ORT 砍除后
+/// App 内无来源的显式降级); 尺寸不符/无峰同明示, 像素不动。
+pub fn s1_exceed_argb(store: &mut BandStore, p_argb: i32, w: i32, h: i32,
+    starless_path: Option<&str>) -> PRes<S1ExceedDiag> {
+    let mut diag = S1ExceedDiag::default();
+    let path = match starless_path {
+        Some(p) if !p.is_empty() => p,
+        _ => { diag.reason = "no_model_pack".to_string(); return Ok(diag); }
+    };
+    let n = (w as usize) * (h as usize);
+    let starless = match read_argb_rgb(path, n) {
+        Ok(v) => v,
+        Err("unreadable") => { diag.reason = "starless_unreadable".to_string(); return Ok(diag); }
+        Err(_) => { diag.reason = "starless_size_mismatch".to_string(); return Ok(diag); }
+    };
+    let mut rgb = vec![0f32; n * 3];
+    let mut y0 = 0;
+    while y0 < h {
+        let rows = 256.min(h - y0);
+        let band = band_i(store, p_argb, w, y0, rows)?;
+        for (j, &px) in band.iter().enumerate() {
+            let i = (y0 as usize) * (w as usize) + j;
+            rgb[i*3..i*3+3].copy_from_slice(&argb_to_rgb(px));
+        }
+        y0 += rows;
+    }
+    diag = s1_exceed_apply(&mut rgb, &starless, w as usize, h as usize);
+    if !diag.effective { return Ok(diag); }
+    let mut y0 = 0;
+    while y0 < h {
+        let rows = 256.min(h - y0);
+        let mut band = vec![0i32; (rows * w) as usize];
+        for j in 0..band.len() {
+            let i = (y0 as usize) * (w as usize) + j;
+            band[j] = rgb_to_argb([rgb[i*3], rgb[i*3+1], rgb[i*3+2]]);
+        }
+        store.write_band_i(p_argb, y0, &band, rows)?;
+        y0 += rows;
+    }
+    Ok(diag)
+}

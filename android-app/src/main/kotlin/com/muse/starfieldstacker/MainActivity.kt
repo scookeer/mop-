@@ -19,6 +19,8 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.text.SpannableStringBuilder
+import android.text.TextPaint
+import android.widget.LinearLayout
 import android.text.Spanned
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
@@ -54,6 +56,9 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
 
     private companion object {
+        /** 关于页链接强调色 (可供性修复)。 */
+        const val ABOUT_LINK_COLOR = 0xFF1565C0.toInt()
+
         /** 进程级: 上次会话是否异常结束只判断一次。 */
         var sessionChecked = false
 
@@ -71,7 +76,6 @@ class MainActivity : ComponentActivity() {
         const val REQ_PERM_PANO = 1008 // 全景保存 (API<29) 存储权限; 选图已并入向导共用 REQ_PICK
         const val REQ_PERM_TL = 1009 // 延时保存 (API<29) 存储权限
         const val REQ_PICK_FOLDER = 1010 // 文件夹导入 (OPEN_DOCUMENT_TREE)
-        const val REQ_NOX_IMPORT = 1011 // noX 可选包本地导入 (OPEN_DOCUMENT, 不联网)
 
         // v1.4 输出格式: 与结果绑定的保存状态 (格式在堆栈时确定, TIFF
         // 需要堆栈期导出浮点数据; 保存时按 resultFormat 写出并回报大小)
@@ -203,6 +207,8 @@ class MainActivity : ComponentActivity() {
     private var videoBusy = false
     private var videoStatus = ""
     private var maskWeightConfirmed = false
+    // P1: 16 位格式与 AI 冲突启动前三选一 (0 未选/1 保16位关AI/2 改JPG续AI)
+    private var disp16ConflictChoice = 0
     @Volatile private var videoCancelled = false
     private var lastResult: NativeEngine.Result? = null   // 产物文件 (argb/lin16/float) 在缓存目录, 保存时按格式导出
     private var lastSummary = ""
@@ -459,7 +465,6 @@ class MainActivity : ComponentActivity() {
                 },
                 onExportDiag = { shareDiag() },
                 onFeedback = { showFeedbackDialog() },
-                onImportNoxPack = { pickNoxPack() },
                 onHistoryRerun = { runId -> rerunFromHistory(runId) },
                 onHistoryDelete = { runId ->
                     if (stackVm.deleteHistory(runId)) {
@@ -730,6 +735,7 @@ class MainActivity : ComponentActivity() {
                     "ai_denoise" to bool("aiDenoise"),
                     "star_shrink_nox" to bool("starShrinkNox"),
                     "bg_extract" to bool("bgExtract"),
+                    "star_shrink_s1exceed" to bool("starShrinkS1Exceed"),
                     "fast" to bool("fastMode")
                 ),
                 choices = StarStackParameterState.defaultChoices + mapOf(
@@ -1454,6 +1460,37 @@ class MainActivity : ComponentActivity() {
         refreshComposeUi()
     }
 
+    /** 关于页链接打开: 先落诊断 mark 区分 span/行未触发与 Intent 被吞,
+     *  失败 Toast 明示不静默。 */
+    private fun openAboutLink(url: String, via: String) {
+        CrashLog.mark("about link click via=$via $url")
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (t: Throwable) {
+            CrashLog.mark("关于页链接打开失败 $url: $t")
+            Toast.makeText(this,
+                "没有可用的浏览器打开链接，可长按链接复制地址手动打开：$url",
+                Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** 关于页链接长按复制: 应用锁/无浏览器拦截时用户可粘贴手动打开,
+     *  不阻断点击打开; mark 区分 via=span|row 长按与点击。 */
+    private fun copyAboutLink(url: String, via: String) {
+        CrashLog.mark("about link longpress via=$via $url")
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: throw IllegalStateException("clipboard unavailable")
+            cm.setPrimaryClip(ClipData.newPlainText("about-link", url))
+            Toast.makeText(this, "已复制链接：$url", Toast.LENGTH_SHORT).show()
+        } catch (t: Throwable) {
+            CrashLog.mark("关于页链接复制失败 $url: $t")
+            Toast.makeText(this,
+                "复制链接失败，可手动输入：$url",
+                Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun showAbout() {
         val tv = TextView(this)
         // 关于文案中的网址显式绑定 ClickableSpan 精确 URL (不用 Linkify:
@@ -1470,15 +1507,11 @@ class MainActivity : ComponentActivity() {
             for ((url, range) in linkRanges.ranges) {
                 spanned.setSpan(
                     object : ClickableSpan() {
-                        override fun onClick(widget: View) {
-                            try {
-                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                            } catch (t: Throwable) {
-                                CrashLog.mark("关于页链接打开失败 $url: $t")
-                                Toast.makeText(this@MainActivity,
-                                    "没有可用的浏览器打开链接，可复制地址手动打开：$url",
-                                    Toast.LENGTH_LONG).show()
-                            }
+                        override fun onClick(widget: View) = openAboutLink(url, "span")
+                        // 可供性: 强调色+下划线, 与正文可区分 (旧版同色无下划线)。
+                        override fun updateDrawState(ds: TextPaint) {
+                            ds.color = ABOUT_LINK_COLOR
+                            ds.isUnderlineText = true
                         }
                     },
                     range.first,
@@ -1490,13 +1523,74 @@ class MainActivity : ComponentActivity() {
         }
         tv.text = buildSpanned("统计中…")
         tv.movementMethod = LinkMovementMethod.getInstance()
+        // 正文 span 长按复制: ClickableSpan 无长按回调, 以触点偏移定位
+        // 链接区间; 长按复制后吞掉本次 ACTION_UP, 防松手又触发 span
+        // 点击打开 (LinkMovementMethod 在 UP 时回调 onClick)。
+        var lastTouchX = 0f
+        var lastTouchY = 0f
+        var longPressCopied = false
+        fun linkAtTouch(): String? {
+            val layout = tv.layout ?: return null
+            val line = layout.getLineForVertical(
+                (lastTouchY - tv.totalPaddingTop + tv.scrollY).toInt())
+            val offset = layout.getOffsetForHorizontal(line,
+                lastTouchX - tv.totalPaddingLeft + tv.scrollX)
+            val text = tv.text?.toString().orEmpty()
+            return ABOUT_LINKS.firstOrNull { url ->
+                val start = text.indexOf(url)
+                start >= 0 && offset >= start && offset < start + url.length
+            }
+        }
+        tv.isLongClickable = true
+        tv.setOnTouchListener { _, ev ->
+            lastTouchX = ev.x
+            lastTouchY = ev.y
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> longPressCopied = false
+                android.view.MotionEvent.ACTION_UP ->
+                    if (longPressCopied) return@setOnTouchListener true
+            }
+            false
+        }
+        tv.setOnLongClickListener {
+            val url = linkAtTouch() ?: return@setOnLongClickListener false
+            longPressCopied = true
+            copyAboutLink(url, "span")
+            true
+        }
         tv.setTextSize(13f)
         tv.setPadding(dp(20), dp(12), dp(20), dp(12))
         val sv = android.widget.ScrollView(this)
         sv.addView(tv)
+        // 整行可点链接行: 触控高度>=48dp, 绕正文小字 span 精确点击;
+        // 与正文 span 同一打开通路+诊断 mark。
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(sv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        for (url in ABOUT_LINKS) {
+            val row = TextView(this).apply {
+                text = url
+                setTextSize(14f)
+                setTextColor(ABOUT_LINK_COLOR)
+                paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
+                minHeight = dp(48)
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(dp(20), dp(8), dp(20), dp(8))
+                isClickable = true
+                isFocusable = true
+                isLongClickable = true
+                contentDescription = "$url，长按复制链接"
+                setOnClickListener { openAboutLink(url, "row") }
+                // 长按复制返回 true 消费事件, 不再触发点击打开。
+                setOnLongClickListener { copyAboutLink(url, "row"); true }
+            }
+            root.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
         AlertDialog.Builder(this)
             .setTitle("关于")
-            .setView(sv)
+            .setView(root)
             .setPositiveButton("关闭", null)
             .show()
         val cd = cacheDir; val fd = filesDir
@@ -1524,7 +1618,6 @@ class MainActivity : ComponentActivity() {
             versionText = nativeStatusText,
             selectedCount = selected.size,
             formatFilter = formatFilter,
-            noxPackLabel = NoxPack.statusLabel(NoxPack.status(filesDir)),
             photoUris = selected.toList(),
             photoNames = photoNamesCache,
             referenceIndex = referenceIndex,
@@ -2023,42 +2116,8 @@ class MainActivity : ComponentActivity() {
         refreshComposeUi()
     }
 
-    /** noX 可选包导入入口: 本地文件选择, 不下载不联网;
-     *  无包时 UI 明示未装, 导入校验 sha256 后原子落盘。 */
-    private fun pickNoxPack() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-        }
-        startActivityForResult(intent, REQ_NOX_IMPORT)
-    }
-
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_NOX_IMPORT) {
-            val uri = if (resultCode == RESULT_OK) data?.data else null
-            if (uri == null) return
-            Toast.makeText(this, "noX 包校验导入中（约 109MB）…", Toast.LENGTH_SHORT).show()
-            Thread {
-                val tmp = java.io.File(cacheDir, "nox_import_tmp.onnx")
-                val st = try {
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        tmp.outputStream().use { input.copyTo(it) }
-                    } ?: throw IllegalStateException("open_failed")
-                    NoxPack.install(filesDir, tmp, NoxPack.LICENSE_TEXT)
-                } catch (e: Exception) {
-                    NoxPack.Status(NoxPack.State.UNREADABLE, detail = "import_exception")
-                } finally { tmp.delete() }
-                runOnUiThread {
-                    Toast.makeText(this,
-                        if (st.state == NoxPack.State.READY) "noX 可选包已就绪"
-                        else "noX 导入失败：${st.detail}（须 fp16 版 108,852,679B）",
-                        Toast.LENGTH_LONG).show()
-                    refreshComposeUi()
-                }
-            }.start()
-            return
-        }
         if (requestCode == REQ_PICK_FOLDER) {
             if (resultCode == RESULT_OK) data?.data?.let { onFolderPicked(it) }
             return
@@ -3056,6 +3115,27 @@ class MainActivity : ComponentActivity() {
             return
         }
         maskWeightConfirmed = false
+        // P1 主修: 16 位格式 (TIFF/PNG16/FITS) 与 AI 任一开时启动前拦截,
+        // 不再三段白跑后由引擎 conflict_disp16 丢弃; 不静默改格式或关 AI。
+        val fmt0 = (parameterState.choices["format"] ?: 0).coerceIn(0, 4)
+        val eff0 = PhotographyWorkflowPolicy.resolve(parameterState)
+        if ((fmt0 == FMT_TIFF || fmt0 == FMT_PNG16 || fmt0 == FMT_FITS)
+            && (eff0.aiDenoise || eff0.starShrinkNox || eff0.starShrinkS1Exceed)
+            && disp16ConflictChoice == 0) {
+            AlertDialog.Builder(this)
+                .setTitle("16 位导出与 AI 冲突")
+                .setMessage("AI 降噪/缩星当前只支持 JPG 显示域, 与 TIFF/PNG 16 位/FITS " +
+                    "16 位导出冲突, 同时开启 AI 将无法生效。请选择:")
+                .setPositiveButton("保留16位导出，关闭AI后开始") { _, _ ->
+                    disp16ConflictChoice = 1; startStacking()
+                }
+                .setNeutralButton("改JPG，保留AI后开始") { _, _ ->
+                    disp16ConflictChoice = 2; startStacking()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
         // 窄带入口已移除: parameterState.mode 经 fromWorkflowId 归一化,
         // 旧快照 workflowId=5 在此已回退 LANDSCAPE, 不会按窄带 (job=sho) 跑。
         val opt = NativeEngine.Options()
@@ -3093,6 +3173,7 @@ class MainActivity : ComponentActivity() {
         opt.rejectWinsor = effective.rejectWinsor
         opt.bgExtract = effective.bgExtract
         opt.starShrinkNox = effective.starShrinkNox
+        opt.starShrinkS1Exceed = effective.starShrinkS1Exceed
         opt.aiDenoise = effective.aiDenoise
         if (effective.aiDenoise || effective.starShrinkNox) {
             // AI链 provider (副本): denoise fp16 内置 assets
@@ -3112,7 +3193,7 @@ class MainActivity : ComponentActivity() {
                 NoxPack.status(filesDir) else null
             val plan = AiChainProvider.stagePlan(
                 effective.aiDenoise, effective.starShrinkNox,
-                pack, runtimeAvailable = OrtAiRuntime.isAvailable(),
+                pack, runtimeAvailable = false, // AI二期 ORT已砍
                 landscape = parameterState.mode ==
                     PhotographyMode.LANDSCAPE.workflowId)
             if (effective.aiDenoise)
@@ -3186,25 +3267,6 @@ class MainActivity : ComponentActivity() {
         opt.screenExclude = screenExcludeSelection
         opt.screenUndo = screenUndoSelection
         opt.screenProtect = screenProtectIdx()
-        // 筛片历史填充 (实验默认关): 开关 screen_history 开时才读
-        // 近3次同键 (workflowId+tone) 成功趟 diag 聚合真实值下发;
-        // 关时保持 0/0/-1, 引擎历史臂不触发、diag 明示。记录方在
-        // StackViewModel.recordSuccessfulRun (成功趟 frame_score)。
-        if (parameterState.options["screen_history"] == true) run {
-            val histKey = ScreenHistoryLogic.keyFor(
-                workflow.workflowId, effective.toneDeepsky)
-            val histEntries = ScreenHistoryLogic.parse(
-                getSharedPreferences("starstack_screen_history", MODE_PRIVATE)
-                    .getString("entries", ""))
-            val fill = ScreenHistoryLogic.aggregate(
-                histEntries, histKey, System.currentTimeMillis())
-            opt.screenHistoryScore = fill.score
-            opt.screenHistorySample = fill.sample
-            opt.screenHistoryAgeSec = fill.ageSec
-            CrashLog.mark(
-                "筛片历史填充 key=$histKey runs=${fill.runs} " +
-                    "score=${fill.score} sample=${fill.sample} age=${fill.ageSec}s")
-        }
         opt.excludeCircles = ArrayList(excludeCircles)
         opt.excludeAspect = excludeAspect
         opt.enhanceMode = if ((parameterState.choices["tone"] ?: 0) == 0)
@@ -3217,7 +3279,13 @@ class MainActivity : ComponentActivity() {
         else if ((parameterState.choices["milky_way"] ?: 0) == 1)
             NativeEngine.MW_STRONG
         else NativeEngine.MW_OFF
-        val fmt = (parameterState.choices["format"] ?: 0).coerceIn(0, 4)
+        var fmt = (parameterState.choices["format"] ?: 0).coerceIn(0, 4)
+        // P1 消费三选一: 1 保16位关AI (含 provider reason 清理); 2 改JPG续AI
+        if (disp16ConflictChoice == 1) {
+            opt.aiDenoise = false; opt.starShrinkNox = false; opt.starShrinkS1Exceed = false
+            opt.aiDenoiseProviderReason = ""; opt.starShrinkProviderReason = ""
+        } else if (disp16ConflictChoice == 2) fmt = FMT_JPG
+        disp16ConflictChoice = 0 // 本趟消费后复位, 下趟重新判定
         opt.exportFloat = fmt == FMT_TIFF || fmt == FMT_PNG16 || fmt == FMT_FITS
         opt.exportFits32 = fmt == FMT_FITS
         opt.horizonOffsetFrac = if (workflow.usesHorizonMask) horizonOffsetFrac() else 0f

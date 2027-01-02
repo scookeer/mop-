@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -29,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -172,6 +174,7 @@ internal fun MaskPaintDialog(
         version++
     }
 
+    val landscape = LocalConfiguration.current.screenWidthDp > LocalConfiguration.current.screenHeightDp
     Dialog(onDismissRequest = onCancel, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             Canvas(
@@ -263,7 +266,9 @@ internal fun MaskPaintDialog(
                 }
             }
             Column(
-                Modifier.fillMaxWidth().padding(12.dp)
+                Modifier.fillMaxWidth()
+                    .then(if (landscape) Modifier.heightIn(max = 180.dp) else Modifier)
+                    .padding(12.dp)
                     .verticalScroll(rememberScrollState())
             ) {
                 Text(
@@ -306,9 +311,9 @@ internal fun MaskPaintDialog(
                 Text("涂过的地方听谁的：100% 完全按你涂的，0% 涂抹不生效、仍按自动识别。一般保持 100%；" +
                     "自动识别大体对、只想轻轻修正时用 70%–90%。",
                     style = hintStyle, color = hintColor)
-                Slider(value = weight, onValueChange = { weight = it }, valueRange = 0f..1f)
+                Slider(value = weight, onValueChange = { weight = it }, valueRange = 0f..1f, steps = 99)
                 if (weight <= 0.01f) {
-                    Text("注意：权重 0%，现在涂的不会生效。调高后再点完成。",
+                    Text("注意：权重 ${(weight * 100).roundToInt()}%，现在涂的几乎不会生效。调高后再点完成。",
                         style = hintStyle, color = MaterialTheme.colorScheme.error)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

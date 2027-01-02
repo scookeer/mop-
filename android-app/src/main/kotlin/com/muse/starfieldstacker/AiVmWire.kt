@@ -15,9 +15,6 @@ object AiVmWire {
     fun cloneOptions(src: NativeEngine.Options): NativeEngine.Options {
         val dst = NativeEngine.Options()
         for (f in NativeEngine.Options::class.java.fields) {
-            // 跳过 static 字段 (Kotlin 合成 $stable 为 public static final,
-            // 反射 set 必抛 IllegalAccessException, AI 开态真机同崩)。
-            if (java.lang.reflect.Modifier.isStatic(f.modifiers)) continue
             f.set(dst, f.get(src))
         }
         return dst
@@ -28,6 +25,7 @@ object AiVmWire {
         cloneOptions(src).apply {
             aiDenoise = false
             starShrinkNox = false
+            starShrinkS1Exceed = false
             aiDenoiseDenoisedFile = ""
             starShrinkStarlessFile = ""
             aiDenoiseSigmaRaw = 0f
@@ -59,13 +57,17 @@ object AiVmWire {
      */
     fun amendFallbackChecklist(
         checklist: List<EffectiveChecklist.Entry>,
-        denoiseOn: Boolean, shrinkOn: Boolean, reason: String
+        denoiseOn: Boolean, shrinkOn: Boolean, reason: String,
+        s1On: Boolean = false
     ): List<EffectiveChecklist.Entry> = checklist.map { e ->
         when {
             e.feature == "ai_denoise" && denoiseOn ->
                 e.copy(requested = "1", effective = "0",
                     reason = reason.ifEmpty { "no_model" })
             e.feature == "star_shrink_nox" && shrinkOn ->
+                e.copy(requested = "1", effective = "0",
+                    reason = reason.ifEmpty { "no_model_pack" })
+            e.feature == "star_shrink_s1exceed" && s1On ->
                 e.copy(requested = "1", effective = "0",
                     reason = reason.ifEmpty { "no_model_pack" })
             else -> e
@@ -76,7 +78,7 @@ object AiVmWire {
     fun fallbackDiagLines(
         denoiseOn: Boolean, shrinkOn: Boolean, reason: String,
         errorStage: String = "", errorClass: String = "",
-        errorMessage: String = ""
+        errorMessage: String = "", s1On: Boolean = false
     ): String = buildString {
         if (denoiseOn) append(
             "ai_denoise_requested=1\nai_denoise_effective=0\n" +
@@ -84,6 +86,10 @@ object AiVmWire {
         if (shrinkOn) append(
             "star_shrink_requested=1\nstar_shrink_effective=0\n" +
                 "star_shrink_reason=${reason.ifEmpty { "no_model_pack" }}\n")
+        if (s1On) append(
+            "s1exceed_requested=1\ns1exceed_effective=0\n" +
+                "s1exceed_reason=${reason.ifEmpty { "no_model_pack" }}\n" +
+                "s1exceed_diag=provider=ncnn_full25_fp16 changed=0.000%\n")
         append(AiTwoPassOrchestrator.errorDiagLines(
             errorStage, errorClass, errorMessage))
     }
@@ -98,12 +104,12 @@ object AiVmWire {
         amended: List<EffectiveChecklist.Entry>,
         denoiseOn: Boolean, shrinkOn: Boolean, reason: String,
         errorStage: String = "", errorClass: String = "",
-        errorMessage: String = ""
+        errorMessage: String = "", s1On: Boolean = false
     ): String = buildString {
         append("ai_fallback_correction=1\n")
         append("supersedes=pass1_checklist\n")
         append(fallbackDiagLines(denoiseOn, shrinkOn, reason,
-            errorStage, errorClass, errorMessage))
+            errorStage, errorClass, errorMessage, s1On))
         append(EffectiveChecklist.diagLines(amended))
         append("effective_checklist_b64=")
         append(java.util.Base64.getEncoder().encodeToString(
@@ -119,10 +125,10 @@ object AiVmWire {
         amended: List<EffectiveChecklist.Entry>,
         denoiseOn: Boolean, shrinkOn: Boolean, reason: String,
         errorStage: String = "", errorClass: String = "",
-        errorMessage: String = ""
+        errorMessage: String = "", s1On: Boolean = false
     ): String = "[AI回退修正清单 supersedes 首趟清单]\n" +
         fallbackCorrectionBlock(amended, denoiseOn, shrinkOn, reason,
-            errorStage, errorClass, errorMessage) +
+            errorStage, errorClass, errorMessage, s1On) +
         "\n" + summary
 
     /**
@@ -141,7 +147,7 @@ object AiVmWire {
         val t0 = System.nanoTime()
         val starless = File(dir, "ai_starless.argb")
         val nox = AiStreamProvider.noxToFile(argbFile, starless, w, h, runtime)
-        val provider = (runtime as? OrtAiRuntime)?.lastProvider
+        val provider = null as String? // AI二期 ORT已砍
             ?: runtime.name
         if (!denoiseOn) {
             return AiTwoPassOrchestrator.ProviderFiles(
@@ -157,7 +163,7 @@ object AiVmWire {
             den.stats.sigmaRaw, den.stats.sigma,
             den.stats.sigmaCapHit, nox.tiles + den.tiles,
             (System.nanoTime() - t0) / 1_000_000,
-            provider = (runtime as? OrtAiRuntime)?.lastProvider
+            provider = null as String? // AI二期 ORT已砍
                 ?: runtime.name)
     }
 }

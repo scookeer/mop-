@@ -12,7 +12,7 @@ plugins {
 val crateVersion = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
     .find(rootProject.file("rust/Cargo.toml").readText())?.groupValues?.get(1)
     ?: error("rust/Cargo.toml 未找到 [package] version")
-val appVersion = "72.3.18"
+val appVersion = "72.3.19"
 
 android {
     namespace = "com.muse.starfieldstacker"
@@ -24,7 +24,7 @@ android {
         applicationId = "com.muse.starfieldstacker"
         minSdk = 26
         targetSdk = 34 // Keep current platform behavior during the migration.
-        versionCode = 472
+        versionCode = 473
         versionName = "$crateVersion-starstack-v$appVersion"
         buildConfigField("String", "ENGINE_CRATE_VERSION", "\"$crateVersion\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -85,6 +85,12 @@ android {
 
 
     sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("generated/jniLibs"))
+    // AI 二期化 (合并列车副本): ORT 运行时与 AI asset 不入包,
+    // OrtAiRuntime.kt 源码保留在仓内但不参与编译 (分支保留,
+    // 回滚=删此两行+恢复依赖); assets/ai/** 同步排除打包。
+    sourceSets["main"].java.exclude("**/OrtAiRuntime.kt")
+    sourceSets["main"].assets.exclude("ai/**")
+    sourceSets["test"].java.exclude("**/OrtDenoiseWireTest.kt")
 
     packaging {
         jniLibs { useLegacyPackaging = true }
@@ -108,9 +114,11 @@ dependencies {
     // assets/ai/denoise_fp16.onnx 路径/哈希落位 (NOTICE/
     // provenance 同目录)。AAR manifest 带 INTERNET+
     // telemetry provider, 已在 AndroidManifest merger 移除,
-    // 不恢复联网权限。denoise 自训项目自有 provenance 已清 (见 assets/ai/PROVENANCE.md);
+    // 不恢复联网权限。denoise license 缺失仍为分发硬门;
     // custom build 为后续体积档。
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    // AI 二期化: ORT 依赖已移除 (原 1.32.0, arm64 .so deflate
+    // 13,775,513B); 二期可选包连运行时一起下发时恢复此行。
+    // implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 
     testImplementation("junit:junit:4.13.2")
 }

@@ -318,6 +318,7 @@ class NativeEngine {
             // 缩星候选恒写钉死 (默认关 0); starless 文件未下发时
             // 引擎 effective=0 reason=no_starless 明示
             sb.append("star_shrink_nox=").append(if (o.starShrinkNox) 1 else 0).append('\n')
+            sb.append("star_shrink_s1exceed=").append(if (o.starShrinkS1Exceed) 1 else 0).append('\n')
             // AI降噪恒写钉死 (默认关 0); 开时 provider reason 明示
             // (无包/阻断 = no_model 等, 引擎 effective=0 不静默替代)
             sb.append("ai_denoise=").append(if (o.aiDenoise) 1 else 0).append('\n')
@@ -347,7 +348,7 @@ class NativeEngine {
             // provider starless 文件下发 (降噪单开亦需分离底图,
             // 故独立于缩星开关写; 空 = 未下发不写键, 引擎
             // reason=no_starless 明示)
-            if ((o.starShrinkNox || o.aiDenoise) &&
+            if ((o.starShrinkNox || o.aiDenoise || o.starShrinkS1Exceed) &&
                 o.starShrinkStarlessFile.isNotEmpty())
                 sb.append("star_shrink_starless_file=")
                     .append(o.starShrinkStarlessFile).append('\n')
@@ -430,20 +431,6 @@ class NativeEngine {
             if (screenProtectIdx.isNotEmpty()) {
                 sb.append("screen_protect=").append(screenProtectIdx.joinToString(",")).append('\n')
             }
-            // 筛片历史三键恒写真实值 (防连跑残留/缺键猜): 无同键
-            // 历史写 0/0/-1 明示禁用历史臂, 不编造基线。填充方为
-            // ScreenHistoryLogic (近3次同键 diag 聚合), 本层只钉死
-            // 下发并做有限性/范围钳制, 坏值回落无历史口径。
-            val histScore = o.screenHistoryScore
-                .takeIf { it.isFinite() && it > 0.0 } ?: 0.0
-            sb.append("screen_history_score=")
-                .append(if (histScore > 0.0) histScore else 0.0).append('\n')
-            sb.append("screen_history_sample=")
-                .append(if (histScore > 0.0) o.screenHistorySample.coerceAtLeast(0) else 0)
-                .append('\n')
-            sb.append("screen_history_age=")
-                .append(if (histScore > 0.0) o.screenHistoryAgeSec.coerceAtLeast(0L) else -1L)
-                .append('\n')
             if (o.normalizeBg) sb.append("norm_bg=1\n")
             sb.append("exposure_match=").append(if (o.exposureMatch) 1 else 0).append('\n')
             sb.append("hdr=").append(if (o.hdrBracket) 1 else 0).append('\n')
@@ -851,6 +838,9 @@ class NativeEngine {
         @JvmField var bgExtract: Boolean = false
         /** 缩星候选 R5+中心窗+f0.60 (默认关; 二趟编排下发 starless, 无包/失败 effective=0 明示)。 */
         @JvmField var starShrinkNox: Boolean = false
+        /** S1超峰实验档 (默认关; ncnn full25 starless 二趟供给,
+         *  无资产/失败 eff0 明示 reason, 像素不动)。 */
+        @JvmField var starShrinkS1Exceed: Boolean = false
         /** 可选包 provider diag (NoxPack 状态; 开关关时不写不查包)。 */
         @JvmField var starShrinkProviderReason: String = ""
         @JvmField var starShrinkPackVersion: String = ""
@@ -918,13 +908,8 @@ class NativeEngine {
         @JvmField var screenUndo: List<Int> = emptyList()
         /** 流星帧免疫名单 (spec screen_protect, 引擎帧序 idx)。 */
         @JvmField var screenProtect: List<Int> = emptyList()
-        /** 筛片历史基线 (spec screen_history_score): 近3次同键 diag
-         *  聚合真实值, ScreenHistoryLogic 填充; 0=无历史禁用历史臂。 */
-        @JvmField var screenHistoryScore: Double = 0.0
-        /** 历史基线样本帧总数 (spec screen_history_sample); 无历史=0。 */
-        @JvmField var screenHistorySample: Int = 0
-        /** 最近同键 diag 距今秒数 (spec screen_history_age); 无历史=-1。 */
-        @JvmField var screenHistoryAgeSec: Long = -1L
+        /** 筛片 history 基线分 (spec screen_history_score, 默认 0 无基线)。 */
+        @JvmField var screenHistoryScore: Float = 0f
         @JvmField var exposureMatch: Boolean = false
         /** HDR 包围曝光合成 (默认关): 增益归一 + 饱和感知权重。 */
         @JvmField var hdrBracket: Boolean = false

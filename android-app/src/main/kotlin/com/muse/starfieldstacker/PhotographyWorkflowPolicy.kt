@@ -42,6 +42,8 @@ internal data class EffectivePhotographyOptions(
     val starShrinkNox: Boolean,
     /** AI降噪候选 (默认关, 与缩星独立); 星点对齐模式生效。 */
     val aiDenoise: Boolean,
+    /** S1超峰实验档 (默认关); 星点对齐模式生效。 */
+    val starShrinkS1Exceed: Boolean,
     val horizon: Float
 )
 
@@ -104,6 +106,7 @@ internal object PhotographyWorkflowPolicy {
             bgExtract = aligned && (options["bg_extract"] ?: false),
             starShrinkNox = aligned && (options["star_shrink_nox"] ?: false),
             aiDenoise = aligned && (options["ai_denoise"] ?: false),
+            starShrinkS1Exceed = aligned && (options["star_shrink_s1exceed"] ?: false),
             horizon = if (mode.usesHorizonMask) state.horizon.coerceIn(0f, 1f) else 0.5f
         )
     }

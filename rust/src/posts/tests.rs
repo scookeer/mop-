@@ -800,4 +800,25 @@ mod purity_global_tests {
         assert_eq!(params::ds_asinh_b_eff(Some(18.0), true), 18.0);
         assert_eq!(params::DS_ASINH_B_DEFAULT, TONE_DS_ASINH_B);
     }
+
+    #[test]
+    fn s1_exceed_synthetic_peak_clamped() {
+        // 合成锚点: 64x64 平坦 starless + 单 Moffat 星 (峰 200DN)
+        let (w, h) = (64usize, 64usize);
+        let mut rgb = vec![0.1f32; w*h*3];
+        let starless = vec![0.1f32; w*h*3];
+        for y in 0..h { for x in 0..w {
+            let r2 = ((x as f32-32.0).powi(2) + (y as f32-32.0).powi(2));
+            let v = (200.0/255.0) * (1.0 + r2/4.0).powf(-2.5);
+            for c in 0..3 { rgb[(y*w+x)*3+c] += v; }
+        }}
+        let peak0 = rgb[(32*w+32)*3];
+        let d = crate::posts::s1_exceed_apply(&mut rgb, &starless, w, h);
+        assert!(d.effective, "reason={}", d.reason);
+        assert_eq!(d.used, 1);
+        // 峰值钳制: 中心不超原峰 (+1DN 容差)
+        assert!(rgb[(32*w+32)*3] <= peak0 + 1.0/255.0,
+            "peak {} -> {}", peak0, rgb[(32*w+32)*3]);
+        assert!(d.changed_pct > 0.0);
+    }
 }

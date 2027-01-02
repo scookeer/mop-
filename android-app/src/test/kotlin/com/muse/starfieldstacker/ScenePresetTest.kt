@@ -55,8 +55,9 @@ class ScenePresetTest {
             assertEquals(false, s.options["reject_winsor"])
             assertEquals(1, s.choices["gradient_level"])
             assertEquals(0, s.choices["drizzle"])
-            assertEquals(false, s.options["star_shrink_nox"]) // 批A入版后为正式键, 预设不开启
-            assertEquals(false, s.options["ai_denoise"])
+            // AI二期: star_shrink_nox/ai_denoise 键已砍, 预设不复活
+            assertEquals(null, s.options["star_shrink_nox"])
+            assertEquals(null, s.options["ai_denoise"])
             assertTrue(s.options.keys.containsAll(StarStackParameterState.booleanKeys))
         }
     }

@@ -150,3 +150,62 @@ Java_com_muse_starfieldstacker_NcnnSkySemanticSegmenter_nativeSegmentSky(
     env->SetFloatArrayRegion(result, 2, out_n, probs.data());
     return result;
 }
+
+// full25 starless ncnn 实验档 (副本, 默认关): 复用同一 ncnn
+// 运行时; 每 tile clear+重载 (同 skyseg v71 教训, 不跨趟保留
+// Net 状态); 输入/输出 CHW 3x512x512 float, in0/out0,
+// fp16 arithmetic/packed 开, storage 关 (宿主同门 fp16 臂口径)。
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_muse_starfieldstacker_NcnnStarlessProvider_nativeStarlessTile(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring j_param_path,
+    jstring j_bin_path,
+    jfloatArray j_input
+) {
+    const int TILE = 512;
+    if (!j_param_path || !j_bin_path || !j_input) return nullptr;
+    if (env->GetArrayLength(j_input) != 3 * TILE * TILE) return nullptr;
+    const char* c_param = env->GetStringUTFChars(j_param_path, nullptr);
+    const char* c_bin = env->GetStringUTFChars(j_bin_path, nullptr);
+    std::string param_path = c_param ? c_param : "";
+    std::string bin_path = c_bin ? c_bin : "";
+    if (c_param) env->ReleaseStringUTFChars(j_param_path, c_param);
+    if (c_bin) env->ReleaseStringUTFChars(j_bin_path, c_bin);
+
+    std::lock_guard<std::mutex> lock(g_net_mu);
+    disable_omp_affinity_once();
+    static ncnn::Net net;
+    net.clear();
+    net.opt.use_vulkan_compute = false;
+    net.opt.num_threads = 2;
+    net.opt.use_fp16_storage = false;
+    net.opt.use_fp16_arithmetic = true;
+    net.opt.use_fp16_packed = true;
+    net.opt.use_int8_storage = false;
+    net.opt.use_int8_arithmetic = false;
+    if (net.load_param(param_path.c_str()) != 0) return nullptr;
+    if (net.load_model(bin_path.c_str()) != 0) return nullptr;
+
+    ncnn::Mat in(TILE, TILE, 3);
+    jfloat* input = env->GetFloatArrayElements(j_input, nullptr);
+    if (!input) return nullptr;
+    for (int c = 0; c < 3; c++)
+        std::memcpy(in.channel(c), input + c * TILE * TILE,
+                    sizeof(float) * TILE * TILE);
+    env->ReleaseFloatArrayElements(j_input, input, JNI_ABORT);
+
+    ncnn::Extractor ex = net.create_extractor();
+    ex.set_light_mode(true);
+    ex.set_num_threads(2);
+    if (ex.input("in0", in) != 0) return nullptr;
+    ncnn::Mat out;
+    if (ex.extract("out0", out) != 0) return nullptr;
+    if (out.w != TILE || out.h != TILE || out.c != 3) return nullptr;
+    jfloatArray result = env->NewFloatArray(3 * TILE * TILE);
+    if (!result) return nullptr;
+    for (int c = 0; c < 3; c++)
+        env->SetFloatArrayRegion(result, c * TILE * TILE, TILE * TILE,
+                                 static_cast<const float*>(out.channel(c)));
+    return result;
+}

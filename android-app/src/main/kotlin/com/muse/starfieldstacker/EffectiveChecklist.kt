@@ -64,6 +64,7 @@ object EffectiveChecklist {
         "no_growth_data" -> "无星轨生长数据"
         "no_linear_planes" -> "无 16 位线性平面，降级产出"
         "missing_lin16" -> "无 16 位线性平面（lin16），已降级为 PNG 8 位"
+        "conflict_disp16" -> "与 16 位导出冲突，AI 未生效（启动前已明示）"
         "export_failed" -> "导出失败"
         "spec_off" -> "界面已关"
         "no_meteor_output" -> "流星融合零输出"
@@ -242,6 +243,18 @@ object EffectiveChecklist {
                 "star_shrink_nox", "缩星(noX候选)", requested, eff,
                 if (requested == "1" && eff != "1") (result["star_shrink_reason"] ?: "").ifEmpty { "no_starless" } else "",
                 result["star_shrink_diag"] ?: ""
+            )
+        }
+        // S1超峰实验档 (默认关; ncnn full25 starless 供给,
+        // 无资产/失败 eff0 明示 reason)
+        run {
+            val requested = result["s1exceed_requested"] ?: req("star_shrink_s1exceed", "0")
+            val eff = result["s1exceed_effective"]
+            if (eff == null) out += missing("star_shrink_s1exceed", "缩星S1超峰(实验)", requested, "s1exceed_effective")
+            else out += Entry(
+                "star_shrink_s1exceed", "缩星S1超峰(实验)", requested, eff,
+                if (requested == "1" && eff != "1") (result["s1exceed_reason"] ?: "").ifEmpty { "no_model_pack" } else "",
+                result["s1exceed_diag"] ?: ""
             )
         }
         // AI降噪候选 (默认关; 实验态二趟编排, 无包/失败 reason 明示)

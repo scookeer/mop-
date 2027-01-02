@@ -44,7 +44,8 @@ class EffectiveChecklistTest {
 
     @Test fun allOffTriplesComplete() {
         val entries = EffectiveChecklist.build(baseSpec(), baseResult())
-        assertEquals(16, entries.size) // +流星加强一条 (批6); 彗星仅 job=comet 出条目 // +缩星/AI降噪两条对账 (批A) +深空档调性恒写条目 (v72.3.10)
+        assertEquals(17, entries.size) // +流星加强一条 (批6); 彗星仅 job=comet 出条目 // +缩星/AI降噪两条 (批A) +深空档调性 tone_deepsky 一条 (deepsky-diag) +S1超峰实验一条 (s1-exceed, ncnn供给)
+        assertEquals(1, entries.count { it.feature == "tone_deepsky" })
         entries.forEach {
             assertTrue(it.requested.isNotEmpty())
             assertTrue(it.effective.isNotEmpty())
@@ -252,7 +253,7 @@ class EffectiveChecklistTest {
             this["comet_velocity"] = "1.0,0.5"; this["comet_adaptive_effective"] = "0"
         }
         val entries = EffectiveChecklist.build(spec, ok)
-        assertEquals(17, entries.size)
+        assertEquals(18, entries.size) // 17 + 彗星一条
         assertFalse(entry(entries, "comet").notEffective)
         val bad = baseResult().apply {
             this["comet_requested"] = "1"; this["comet_effective"] = "0"
