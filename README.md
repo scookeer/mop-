@@ -4,7 +4,7 @@
 
 **在手机上完成星野照片堆栈：天空按星点对齐降噪，地面冻结不糊。**
 
-当前版本：**v72.3.20**（versionCode 474 / crate 6.17.7）
+当前版本：**v72.3.20**（Build 209 / versionCode 474 / crate 6.17.7，APK sha256 `49620030de0c8b53aef9c7fcce93270cb564e8a7c19cf77ea6a4aad75c762736`）
 
 下载（GitHub Release，仅 APK）：
 
