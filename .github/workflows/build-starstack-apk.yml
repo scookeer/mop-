@@ -1,4 +1,4 @@
-# 星野堆栈 GitHub Actions 工作流（整份替换版）
+# 星野堆栈 GitHub Actions 工作流（整份替换版，ci-fix3 诊断版：assembleDebug 失败日志 annotations/落盘）
 # 用法：整份粘贴覆盖仓库 .github/workflows/build-starstack-apk.yml，不要拼片段。
 # 与现行版的差别只有三处：
 #   1. 新增 engine-tests job：源码树 rust/ 跑 cargo test --release（引擎全部测试）。
@@ -129,12 +129,50 @@ jobs:
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
 
+      # 诊断版（ci-fix3）：assembleDebug 输出落盘 build.log；失败时把 FAILURE 段
+      # 与尾部经 ::error:: annotations 分段输出（每段 <=3000 字符、最多 12 段，
+      # 超出截断并明示），同时写入 step summary，并由下一步 upload-artifact 保存
+      # 完整 build.log。构建命令与原版逐字相同，仅加 tee 与失败回显，不改业务代码。
       - name: Build debug APK
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           chmod +x scripts/*.sh || true
-          gradle --no-daemon -PndkVersion="${NDK_VERSION}" :android-app:assembleDebug
+          set +e
+          gradle --no-daemon -PndkVersion="${NDK_VERSION}" :android-app:assembleDebug 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            python3 - <<'PYEOF'
+          import pathlib
+          log = pathlib.Path("build.log").read_text(errors="replace").splitlines()
+          start = next((i for i, l in enumerate(log) if l.startswith("FAILURE:")), None)
+          section = log[start:] if start is not None else []
+          tail = log[-200:]
+          text = "\n".join(section + ["--- build.log tail 200 ---"] + tail)
+          def esc(s):
+              return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          chunks = [text[i:i+3000] for i in range(0, len(text), 3000)]
+          for i, c in enumerate(chunks[:12]):
+              print(f"::error title=assembleDebug FAILURE part {i+1}/{min(len(chunks),12)}::{esc(c)}")
+          if len(chunks) > 12:
+              print(f"::error title=assembleDebug FAILURE truncated::total {len(text)} chars in {len(chunks)} parts, only first 12 shown; full text in build.log artifact")
+          summary = pathlib.Path(__import__("os").environ["GITHUB_STEP_SUMMARY"])
+          with summary.open("a") as f:
+              f.write("## assembleDebug FAILURE (diagnostic)\n\n```text\n")
+              f.write(text[-12000:])
+              f.write("\n```\n")
+          PYEOF
+            exit "$rc"
+          fi
+
+      - name: Upload build log (diagnostic)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: build.log
+          if-no-files-found: ignore
 
       # Kotlin 单元测试（android-app/src/test）。排在 assembleDebug 之后增量跑，
       # 原生库已由 preBuild 编好，这一步只多几十秒；不过则不上传、不发 Release。
