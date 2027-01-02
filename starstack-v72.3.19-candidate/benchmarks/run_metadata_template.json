@@ -1,0 +1,50 @@
+{
+  "run_id": "replace-with-unique-run-id",
+  "date_utc": "YYYY-MM-DD",
+  "dataset_id": "dataset-id-from-datasets.json",
+  "source_archive_sha256": "",
+  "source_license_and_attribution": "",
+  "track": "deep_sky_raw | deep_sky_fits | nightscape | meteor | star_trails",
+  "software": {
+    "name": "StarStack | Siril | PixInsight | DSS | Sequator | StarFans | StarStaX",
+    "version": "",
+    "operating_system": "",
+    "cpu": "",
+    "gpu": "",
+    "ram_gb": null
+  },
+  "input": {
+    "frame_count": null,
+    "formats": [],
+    "width": null,
+    "height": null,
+    "iso": null,
+    "exposure_seconds": null,
+    "camera": "",
+    "lens_or_telescope": "",
+    "temperature_c": null
+  },
+  "processing": {
+    "calibration_frames": {"dark": 0, "flat": 0, "bias": 0},
+    "registration": "",
+    "integration": "",
+    "rejection": "",
+    "normalization": "",
+    "tone_mapping": "",
+    "denoise": "",
+    "sharpening": "",
+    "other_options": ""
+  },
+  "output": {
+    "format": "",
+    "bit_depth": "",
+    "linear_or_rendered": "linear",
+    "width": null,
+    "height": null,
+    "crop": "",
+    "file_sha256": "",
+    "processing_seconds": null,
+    "peak_ram_mb": null
+  },
+  "observations": []
+}

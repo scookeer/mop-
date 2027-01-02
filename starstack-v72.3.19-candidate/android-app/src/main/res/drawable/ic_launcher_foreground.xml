@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- background color: #0B1B3D (set @color/ic_launcher_background) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- 方案A流星山脊。原稿按全画布构图，adaptive icon 实际只显示中央72/108，
+         故整体以中心(54,54)缩放0.75，使可见区构图与设计稿一致：
+         流星尾/绿头/松树/四芒星均在圆形蒙版内，山脊仍出血到可见区边缘。 -->
+    <group android:scaleX="0.75" android:scaleY="0.75" android:pivotX="54" android:pivotY="54">
+
+    <path android:fillColor="#BFD6FF" android:pathData="M28.4,30.0 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0"/>
+    <path android:fillColor="#FFE2B0" android:pathData="M82.6,24.0 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M64.8,36.0 a1.2,1.2 0 1,0 2.4,0 a1.2,1.2 0 1,0 -2.4,0"/>
+    <path android:fillColor="#FFF4D6" android:pathData="M86.0,15.5 L86.9,19.1 L90.5,20.0 L86.9,20.9 L86.0,24.5 L85.1,20.9 L81.5,20.0 L85.1,19.1 Z"/>
+    <path android:fillColor="#FFB46B" android:fillAlpha="0.85" android:pathData="M22,27 L74,58 L72,61 L24,31 Z"/>
+    <path android:fillColor="#FFF7E8" android:pathData="M38,37 L74,58 L72,61 L40,41 Z"/>
+    <path android:fillColor="#69FFBE" android:pathData="M56,48 L74,58 L72,61 L57,52 Z"/>
+    <path android:fillColor="#69FFBE" android:fillAlpha="0.45" android:pathData="M68.8,60.0 a5.2,5.2 0 1,0 10.4,0 a5.2,5.2 0 1,0 -10.4,0"/>
+    <path android:fillColor="#EFFFF5" android:pathData="M71.4,60.0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0"/>
+    <path android:fillColor="#050C1C" android:pathData="M0,108 L0,84 L18,76 L35,84 L53,73 L70,83 L88,75 L108,84 L108,108 Z"/>
+    <path android:fillColor="#6EBEFF" android:strokeColor="#6EBEFF" android:strokeWidth="0.8" android:strokeLineCap="round" android:pathData="M0,84 L18,76 L35,84 L53,73 L70,83 L88,75 L108,84"/>
+    <path android:fillColor="#030916" android:pathData="M14,66 L19,82 L9,82 Z"/>
+    <path android:fillColor="#030916" android:pathData="M92,68 L97,83 L87,83 Z"/>
+    </group>
+</vector>

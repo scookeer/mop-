@@ -1,0 +1,2864 @@
+diff -ruN -x '*.patch' orig/starfield-v34-source/.github/workflows/ci.yml src/starfield-v36-source/.github/workflows/ci.yml
+--- orig/starfield-v34-source/.github/workflows/ci.yml	1970-01-01 00:00:00.000000000 +0000
++++ src/starfield-v36-source/.github/workflows/ci.yml	2026-11-28 00:46:06.400155069 +0000
+@@ -0,0 +1,33 @@
++name: ci
++on:
++  push:
++  pull_request:
++
++jobs:
++  rust-host:
++    name: Rust 主机测试 (单测 + 合成星场)
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: dtolnay/rust-toolchain@stable
++      - uses: Swatinem/rust-cache@v2
++        with:
++          workspaces: rust
++      - name: cargo test (debug)
++        run: cargo test --manifest-path rust/Cargo.toml --lib --tests
++      - name: cargo build --release (含 LTO, 确认发布配置可编译)
++        run: cargo build --manifest-path rust/Cargo.toml --release --lib --bin sfcli
++
++  rust-android-check:
++    name: Rust 交叉检查 (aarch64-linux-android, 只 check 不链接)
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: dtolnay/rust-toolchain@stable
++        with:
++          targets: aarch64-linux-android
++      - uses: Swatinem/rust-cache@v2
++        with:
++          workspaces: rust
++      - name: cargo check (android)
++        run: cargo check --manifest-path rust/Cargo.toml --lib --target aarch64-linux-android
+diff -ruN -x '*.patch' orig/starfield-v34-source/REVIEW_V35_OPTIMIZATION.md src/starfield-v36-source/REVIEW_V35_OPTIMIZATION.md
+--- orig/starfield-v34-source/REVIEW_V35_OPTIMIZATION.md	1970-01-01 00:00:00.000000000 +0000
++++ src/starfield-v36-source/REVIEW_V35_OPTIMIZATION.md	2026-11-28 00:46:27.525839858 +0000
+@@ -0,0 +1,203 @@
++# 星野堆栈 v34 → v35 检查 / 优化 / 同类对比报告
++
++> **验证边界（先看这个）**：本次环境没有 cargo / rustc / JDK / kotlinc / Android SDK，
++> 所有改动**只做了静态核对**（逐行复核、括号平衡校验、手算权重性质），**未编译、未运行、未真机**。
++> 请在构建机按文末"验证清单"走一遍再发布。
++
++## 一、检查结论（已逐行读过的部分）
++
++读了：`lib.rs`(JNI)、`detector.rs`、`aligner.rs` 的重采样段、`linear.rs` 的选项/累积/pass A/B、
++`job.rs` 选项解析、`store.rs` 清理逻辑、全部 Kotlin 管线（ViewModel/FrameIo/NativeEngine/StackService/Manifest）。
++`posts.rs`/`gates.rs`/`selfcheck.rs`/`dng.rs` 等大文件只做了符号级浏览，**未做深度审查**。
++
++| # | 发现 | 严重度 | 状态 |
++|---|------|--------|------|
++| 1 | 图像重采样只有**双线性**：多帧随机亚像素相位叠加后星点 FWHM 展宽，是与 Siril/PixInsight/DSS 的最大画质差距 | 高(画质) | **已加可选双三次**（默认关） |
++| 2 | 被系统杀掉（LMK，重型堆栈常见）时 Rust `Drop` 不执行，`starfield_band_*.tmp`(≈64B/像素，24MP≈1.5GB)、帧副本、旧产物永久遗留；原代码无任何冷启动清理 | 高(存储) | **已修** |
++| 3 | `StackService` 用 `START_STICKY`：进程被杀后系统会重启一个**没有任务的前台服务**，常驻通知无人清除 | 中 | **已修** → `START_NOT_STICKY` |
++| 4 | 预览先建**全分辨率 ARGB_8888 Bitmap**（24MP≈96MB，50MP≈200MB）再缩小，是大图 OOM 的瞬时峰值；且 `createScaledBitmap` 大比例缩小用双线性，会混叠丢星 | 中 | **已修**（缩小比≥2 走按带盒式平均；<2 沿用原路径） |
++| 5 | 进度回调若抛异常，会带着 pending exception 回到 native，其后 JNI 调用可能 abort | 中 | **已修**（回调体整体 try/catch；未动 JNI 槽位） |
++| 6 | `decodeSampled` 解码异常时不关流（fd 泄漏）；`copyUriToFile` 用 `read()>0` 判结束 | 低 | **已修** |
++| 7 | 逐帧**无亮度/背景归一化**就进入 2.5σ 截断（仅有默认关闭的色度归一化）。黄昏渐暗/月出/气辉变化的长序列里，截断会偏向某一端 | 高(画质) | **未改**，见路线图 |
++| 8 | 无逐帧质量加权（FWHM / 噪声 / 星数）；无暗场/偏置校准；无 drizzle | 中 | 未改，见路线图 |
++| 9 | 手写 JNI 函数表槽位（37/167/169/23…）。我按 jni.h 顺序重新数了 `ExceptionCheck=228`、`ExceptionClear=17`，与既有槽位自洽，但**无法在本环境用 JVM 验证**，所以我**没有**新增任何依赖这些槽位的代码 | 风险提示 | 建议改用 `jni` crate |
++| 10 | `build.gradle.kts` 未固定 `ndkVersion`、无 release buildType/签名配置；`lto=false` | 低 | LTO 已开，其余未改 |
++| 11 | 检测器每个灵敏度档位都 `residual.to_vec()` 整帧复制（24MP≈96MB×最多6档） | 低 | 未改 |
++
++## 二、本次改动清单（均可在 `v34-to-v35-optimize.patch` 中逐行核对）
++
++**Rust**
++- `aligner.rs`：新增 `catmull_rom_w`、`cubic_plane_sub`、`warp_band_sub_f_cubic`（接口/feather 权重/输出布局与 `warp_band_sub_f` 一致，仅采样核不同）+ 2 个单元测试。
++  - Catmull-Rom：权重和恒为 1，t=0/1 时严格通过采样点（已手算）。
++  - **防振铃**：结果钳在中心 2×2 邻域 [min,max]，星点周围不出现负值暗环；对 NaN 源有保护（避免 `f64::clamp` panic）。
++  - 边缘抽头坐标钳位（复制边缘），配合 64px feather 权重影响可忽略。
++- `linear.rs`：`LinOptions.interp_cubic`（默认 `false`）；pass A 与 pass B 的**图像** warp 同步切换（二者必须一致，否则 pass B 的截断基准与 pass A 均值不匹配）。门控/标志平面仍用双线性。
++- `job.rs`：解析 spec `interp_cubic=1`。
++- `Cargo.toml`：`lto="fat"`、`codegen-units=1`（Rust 默认不启用 fast-math，浮点结果不应改变；但**请用既有 66 帧 md5 基线确认**）。并加注释：**严禁 `panic="abort"`**，取消与 panic 拦截依赖 unwind。
++
++**Kotlin**
++- `NativeEngine.kt`：`Options.interpCubic` → spec `interp_cubic=1`。
++- `MainActivity.kt`：新增复选框"高精度重采样（双三次）"（默认关）；冷启动（`savedInstanceState==null` 且无任务、无保活服务）后台线程清理遗留。
++- `FrameIo.kt`：`purgeStaleWork`、`previewFromArgbFile`、`decodeSampled` 用 `use{}`、复制循环 `!= -1`。
++- `StackViewModel.kt`：预览改用 `previewFromArgbFile`；进度回调 try/catch。
++- `StackService.kt`：`START_NOT_STICKY`；新增 `isRunning()`。
++
++**默认行为不变**：双三次默认关；不勾选时 RAW 结果应与 v34 逐字节一致（LTO 除外，需验证）。
++
++## 三、与同类项目对比（基于各软件公开文档与常识，非本次实测）
++
++| 能力 | 本项目(v35) | Sequator | Starry Landscape Stacker | Siril | DeepSkyStacker | PixInsight WBPP |
++|---|---|---|---|---|---|---|
++| 平台 | **Android 本机** | Windows | macOS | 全平台桌面 | Windows | 桌面 |
++| 星点对齐 | 三角形匹配 + 仿射/二次/三次畸变模型 | 星点对齐 | 星点对齐 | 全局星点 + 单应(可 SIP) | 星点匹配 | 星点 + 畸变 |
++| 重采样 | 双线性；**新增 Catmull-Rom(可选)** | 未公开 | 未公开 | 默认 Lanczos-4(带钳位)/多种核 | 双线性/双三次 | Lanczos/Mitchell 等 |
++| 逐帧归一化 | ❌（仅可选色度） | — | — | ✅ | ✅ | ✅(含局部归一化) |
++| 质量加权 | ❌ | — | — | ✅(FWHM/噪声/星数) | ✅(质量分) | ✅(PSF 信号) |
++| 像素剔除 | 2.5σ 截断 | 均值/中值类 | 有 | σ/Winsorized/线性拟合/GESDT | κ-σ/中值κ-σ/熵加权 | ESD/Winsorized 等 |
++| 天空/地景分离 | ✅ 蒙版+剪影雕刻 | ✅ | ✅(强项) | 需手动蒙版 | 无 | 需手动蒙版 |
++| 流星/卫星保留 | ✅ 最大值融合+弱流星通道 | 部分 | 部分 | 需专门流程 | 无 | 无 |
++| 银河增强/色调 | ✅ 内置 | 少量 | 有 | 需后期 | 无 | 需后期 |
++| 暗场/偏置/平场 | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
++| RAW 16 位/浮点导出 | ✅ | ✅ | ✅ | ✅(FITS) | ✅ | ✅ |
++
++**读法**：本项目的强项在"手机上一站式出片"（地景分离、流星保留、银河增强、自检）；
++与桌面通用叠加器的差距集中在**重采样核、逐帧归一化、质量加权、校准帧**四项。前一项本次已补（可选），后三项是下一步。
++
++## 四、建议路线图（按收益/风险）
++
++1. **逐帧背景/尺度归一化**（高收益）：每帧天空区域中位数做加性/乘性对齐到参考帧，再进 σ 截断。需用黄昏渐暗/月出序列验证，加开关，默认关→实测后转默认开。
++2. **逐帧质量权重**：检测器已能给 `peak/area/value`，可由星点集估计 FWHM 与噪声，作为 `eff_weights` 的帧级因子（需保持"等值性硬门"，加开关）。
++3. **双三次实测后评估是否转默认**：在 25/66 帧基线上比较星点 FWHM、selfcheck 指标、耗时（预期 warp 段约 3–4 倍）。
++4. **亚像素质心精化**：对检测星点在固定窗口内迭代加权质心，降低对齐残差；注意 `ACCEPT_*` 阈值是按现有质心噪声调过的，改动后需重标。
++5. **JNI 改用 `jni` crate**，去掉手写槽位表；同时把进度回调的 `ExceptionCheck/Clear` 做成标准调用。
++6. **输入帧不再整份复制到缓存**：RAW 帧复制（66 张×25–50MB≈1.6–3.3GB）可改为 fd 直读，省一倍磁盘与启动时间。
++7. **暗场/偏置校准**（可选）、**Android 15 `dataSync` 6 小时超时处理**（升 targetSdk 前必做）、`ndkVersion` 固定与 release 签名配置。
++
++## 五、验证清单（构建机）
++
++```bash
++cargo test --manifest-path rust/Cargo.toml          # 含新增 2 个 cubic 测试 + 既有 5 个 detector 测试
++cargo build --release --manifest-path rust/Cargo.toml
++# 回归: 不勾选双三次时，用既有基线样片比对产物 md5 (LTO 若造成差异，先把 lto 改回 false 定位)
++# A/B: spec 加 interp_cubic=1，对比星点 FWHM / selfcheck / 耗时
++gradle :android-app:assembleDebug
++```
++真机：冷启动清理（先强杀一次重型堆栈，再启动看缓存是否回收）、取消、旋转恢复、超大 RAW 预览内存。
++
++
++---
++
++## 六、run21 实测修正（双三次）
++
++我在第一版里写"星点展宽更小"，那是**未经实测的预期**，run21（66 帧）已证伪：
++
++| 指标 | 结果 |
++|---|---|
++| 星点 FWHM（80 颗，G） | 双线性 2.99 px → 双三次 3.28 px，逐星比中位 1.019，**没变紧** |
++| 峰高比 | 中位 0.883，**更低** |
++| 振铃 | 两版最坏下陷都约 −0.08%，防振铃钳位达标 |
++| 彩点 / 色度高频 / 白颗粒 | 全面上升；D1 RG 四个尺度全部恶化 |
++| 累积 / 总耗时 | 57.0→76.2 s / 297.2→310.0 s |
++
++我核对过：双三次与原双线性采样坐标约定一致（整数像素中心、`floor`），**不是半像素偏移之类的 bug**。更合理的解释是：本管线像素已是去马赛克后的平滑数据，双线性的低通本身就在帮降噪，而 Catmull-Rom 对高频噪声衰减弱得多，噪声指标自然上升；星点没有可恢复的高频。结论：**重采样核不是画质杠杆**。
++处理：默认仍关闭；界面文案已改为"实验：66帧实测无收益，不推荐"；v35 里"星点更锐"的说法作废。
++
++## 七、彩噪方案（v35.1，默认值不变，供 A/B）
++
++### 先弄清指标在量什么（读 `selfcheck.rs` 得到）
++- **彩点 M1**：通道 c 的 σ1.2 高通 hp_c > 5σ_c，且 hp_c > 2·max(其余通道高通)，且亮度高通 < 8σ_lum（非发光源）；统计面积 ≤12 的连通块。
++- **色度高频 M3**：(hp_R−hp_G)、(hp_B−hp_G) 的**稳健 σ（MAD）**/ 背景亮度 ×100。
++- **色斑 M2 mottle**：R−G、B−G 逐级高斯（累计 σ≈4/8/16/32）后的稳健 σ。它量的是**大尺度色度起伏**，D1/D4 约 20–25 且随尺度下降很慢，说明主要是缓变色梯度，不是噪点。
++- 这些指标都量**线性平面 `p_img`**，而 `chroma_smooth_s`（5×5 盒式 Cb/Cr 平滑）作用在 8 位显示平面 ARGB 上——**它对这些指标完全没有影响**。要改指标，只能改堆栈域处理。
++- 同时核实：σ 截断本来就是**按亮度联动三通道**（`clip_sample`），不会逐通道独立剔除造成彩点，这条路径不用动。
++- 现有堆栈域色度金字塔（σ=1.5/3/6/12/24，保留比例 0.03/0.15/0.45/0.80/0.82）已把 σ≤3 的色度压掉 85–97%；σ≥12 只压掉约 20%，所以大尺度色斑（M2）基本原样留下，这就是 D4 BG 长期卡在门限 1.5–2 倍的结构性原因。
++
++### 新增两个开关（均仅 RAW 线性管线）
++1. **`chroma_nr`（0–3）**：整张金字塔增益表可调。0 档 = 现行值（逐字节不变）。
++
++| 档 | σ1.5 | σ3 | σ6 | σ12 | σ24/基底 |
++|---|---|---|---|---|---|
++| 0 标准 | 0.03 | 0.15 | 0.45 | 0.80 | 0.82 |
++| 1 | 0.03 | 0.12 | 0.38 | 0.72 | 0.74 |
++| 2 | 0.02 | 0.09 | 0.30 | 0.62 | 0.64 |
++| 3 | 0.02 | 0.06 | 0.22 | 0.50 | 0.52 |
++
++2. **`chroma_despeckle=1`**：在色度收缩与尖峰清理之后，对满足 M1 同口径条件（k=3.5σ，比指标的 5σ 留余量）的像素，只把该通道"超出部分"拉回其余通道高通水平；参考星 3.5px 圆内整体跳过（避免抹掉暗弱红/蓝星颜色）。σ 按条带取中心行 MAD。
++
++### 预期（**是我按公式推算的，不是实测**）
++- 彩点：despeckle 按构造应显著下降；色度高频(M3)是 MAD 型指标，对孤立尖点不敏感，**despeckle 基本不会动它**，要靠 `chroma_nr`。
++- 色斑：σ16/32 尺度大致按大尺度增益比下降——1 档约 −10%，2 档约 −22%，3 档约 −37%。D4 BG 需要约 −35~50% 才过门，3 档**可能刚够或不够**；若不够，根因在上游（各帧自身的低频色梯度），应再试已有的 `chroma_frame=1`（逐帧低频色度归一化，之前因"场敏感"默认关）。
++- 代价：档位越高越会削弱真实大尺度色彩变化（银河尘埃带偏色），注意 M4 的 H 区色度纹理能量与星点颜色。
++
++### 建议的 A/B 矩阵（在你现有的 run 流程里）
++| run | 设置 | 重点看 |
++|---|---|---|
++| A | `chroma_despeckle=1` | dots_total 是否降；M5 星点指标是否回归 |
++| B1/B2/B3 | `chroma_nr=1/2/3` | mottle 各尺度、chroma_hf、H 区纹理 |
++| C | 最佳 B + A | 叠加是否互相抵消 |
++| D | 最佳 C + `chroma_frame=1` | D1/D4 的低频色斑 |
++
++### 未解决 / 不在本次范围
++- **白颗粒（亮度颗粒）**不是色度问题，上述开关不管它；它主要由帧数与逐帧权重决定，对应路线图的"质量加权/归一化"。
++- 本次**仍未编译、未运行**；新增 `chroma_gains` 单元测试与 `chroma_despeckle_s` 都需要你在构建机验证。
++
++---
++
++## 八、v36 本轮新增（帧质量 / FITS / 体验）
++
++> 仍然**未编译、未运行**。所有"改变成图"的开关默认关闭；默认路径的数值应与 v35.1 一致（`qw=1.0`、偏移 0，乘 1.0 / 加 0 在 IEEE 下精确不变）。
++
++### 已实现
++| 项 | 实现 | 默认 |
++|---|---|---|
++| **帧质量报告** | 检测相位里每帧顺带统计：星点数、亮星二阶矩宽度(FWHM)、稳健噪声、16×12 格的逐通道线性背景中位数。摘要始终输出"星点数中位/范围、宽度中位/范围、疑似劣质帧" | 始终开（只读，不影响成图） |
++| **自动剔帧** `q_reject=1` | 星点数 < 中位数 35%（云遮/失焦）或宽度 > 中位数 1.6 倍（抖动/失焦）；参考帧不剔，最多 25%，至少保留 3 张；被剔帧与原因写入摘要 | 关 |
++| **质量加权** `q_weight=1` | 权重 = 锐度比 × 星点覆盖(√,下限 0.5)，夹在 0.4–1.25；pass A / pass B 同步乘到每像素累加权重（含参考帧分支） | 关 |
++| **逐帧背景归一化** `norm_bg=1` | 只用"天空格"（地景模式按参考帧地平线判定、整格在地平线以上 20px）的逐通道中位数，加性对齐到参考帧；偏移限幅 ±50% 背景；天空格 < 8 时自动跳过；pass A / B 同步应用 | 关 |
++| **FITS 16 位导出** | 新增格式"FITS 16 位（线性）"：BITPIX=16+BZERO=32768、NAXIS=3（R/G/B 三平面）、自下而上、2880 块对齐；单测验证头部与字节序/行序。非 RAW 管线自动降级 PNG 8 位 | 手动选 |
++| **输入帧直读** | 不再整份复制到缓存：经 `/proc/self/fd/N` 直读，要求可寻址普通文件且当场读/寻址自检通过，否则逐帧回退复制；任务结束统一关闭 fd | 自动 |
++| **进度体验** | 进度文案追加"已用 m:ss"；检测阶段（逐帧单调）追加"检测阶段约剩 m:ss"。其余阶段的 done/total 不是单调进度，**故意不估剩余时间**以免误导 | 自动 |
++| **界面整理** | 实验/进阶选项折叠进"▸ 进阶 / 实验选项"，主界面不再被一长串开关淹没 | — |
++| **应用图标** | 自适应图标（深蓝底 + 四芒星）+ 通知栏单色小图标，替换系统占位图 | — |
++
++### 本轮**没有**做的（以及为什么，别指望它们已经在里面）
++| 项 | 原因 |
++|---|---|
++| **自动分批 + 合并** | 先读代码发现 RAW 线性管线已是**磁盘分带流式**（`BandStore`），内存与张数基本无关；"每批 6 张"的提示只是遗留文案对应的 8 位路径。真要分批需要"把批结果当帧再叠"的新子系统，收益不明，不值得先做 |
++| **断点续跑** | 需要把检测/对齐/累积各阶段的中间态（星表、变换、`BandStore` 累加平面）可靠落盘并校验版本，是独立工程，不能在无法编译运行的环境里盲写 |
++| **暗场 / 偏置 / 平场** | 必须改 DNG 解码处的黑电平与逐像素扣除，并加选文件界面；错一位就会让全部 RAW 结果偏色，必须有真机样片回归 |
++| **卫星轨迹处理** | 需要真实卫星/流星样片来定直线长度、方向一致性、亮度判据，凭空定阈值只会误杀流星 |
++| **手动蒙版笔刷** | 需要触摸绘制界面 + 蒙版编辑层，属于界面子系统，单独做 |
++| **星轨渐隐/补缝** | 未读 `MODE_TRAILS` 细节，不盲改 |
++
++### 需要你重点验证
++1. `cargo test`：新增 `quality`(5)、`fits`(2)、`chroma_nr`(1)、`cubic`(2) 共 10 个测试。
++2. 默认路径回归：不勾任何新开关，对比 v35.1 产物 md5（若 LTO 造成差异，先把 `lto` 改回 `false` 定位）。
++3. **剔帧阈值是经验值**（35% / 1.6 倍），务必在含云遮/拖影的真实序列上看被剔帧是否合理；`pass` 后若误剔，先看摘要里每张的比例再调常量（`quality.rs` 顶部）。
++4. **背景归一化**：用黄昏渐暗/月出序列做 A/B，重点看天空渐变与 σ 截断后的白颗粒、色斑。
++5. **直读**：真机确认日志里"直读 N / 复制 M"；若某些相册来源全部回退复制属正常。注意 `MediaStore` 对 `image/fits` 的扩展名处理，确认保存出来是 `.fits`。
++6. 图标/通知：资源是新增的 `res/` 目录，首次构建若 aapt 报资源错误，先看 `res/drawable/*.xml`。
++
++
++---
++
++## 九、阶段 0 地基（v36.1）
++
++> 同样**未编译、未运行**；本节新增的测试首次运行若有红灯，要先判断是"测试口径写错"还是"引擎真有问题"。
++
++### 新增
++| 项 | 位置 | 说明 |
++|---|---|---|
++| 合成星场测试 | `rust/tests/synthetic.rs` | 固定种子、已知答案：检测器召回/精度、对齐器恢复已知变换、无关星表不被接受、帧质量端到端识别云遮帧与糊帧 |
++| CI | `.github/workflows/ci.yml` | 每次提交跑主机测试 + release 构建；另有 `aarch64-linux-android` 的 `cargo check`（只检查不链接，能提前抓住 Android 专属编译错误） |
++| 基线冻结 | `scripts/baseline.sh` | `record` / `check` 通过 `sfcli run` 无界面执行并比对 `argb_file` 的 md5；重构每一步都要 `check` 通过 |
++| 可复现构建 | `android-app/build.gradle.kts` | 可选 `-PndkVersion=<版本>` 固定 NDK（不传沿用原行为） |
++| 文档 | `docs/TESTING.md` | 测试与基线用法 |
++
++### 写测试时发现并修掉的一个真问题
++我自己的星点宽度估计器用 9×9 窗口，对模糊星点**截断压缩**：σ 从 1.5 变到 2.8，估计值只涨约 1.5 倍，而我设的剔帧阈值是 1.8 倍——**几乎永远触发不了**。已改为 13×13 窗口（压缩降到约 6%），阈值同步调为 1.6 倍（对应真实宽度约 1.7 倍）。这个阈值仍是经验值，需要用真实序列校准。合成测试 4 专门守住这一点（σ 加倍时估计比值必须 > 1.6）。
++
++### 阶段 0 的退出条件（你来确认）
++1. 主机 `cargo test` 全绿（若有红灯，把失败信息发我）；
++2. CI 绿；
++3. 用你的 66 帧 spec 跑 `baseline.sh record`，之后任何改动 `check` 都 OK。
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/build.gradle.kts src/starfield-v36-source/android-app/build.gradle.kts
+--- orig/starfield-v34-source/android-app/build.gradle.kts	2026-11-25 02:42:24.000000000 +0000
++++ src/starfield-v36-source/android-app/build.gradle.kts	2026-11-28 00:46:06.417695808 +0000
+@@ -6,6 +6,8 @@
+ android {
+     namespace = "com.muse.starfieldstacker"
+     compileSdk = 35
++    // 可复现构建: 用 -PndkVersion=<已安装的 NDK 版本> 固定 NDK (不传则沿用 AGP 默认)
++    (project.findProperty("ndkVersion") as String?)?.let { ndkVersion = it }
+ 
+     defaultConfig {
+         applicationId = "com.muse.starfieldstacker"
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/src/main/AndroidManifest.xml src/starfield-v36-source/android-app/src/main/AndroidManifest.xml
+--- orig/starfield-v34-source/android-app/src/main/AndroidManifest.xml	2026-11-25 10:38:31.000000000 +0000
++++ src/starfield-v36-source/android-app/src/main/AndroidManifest.xml	2026-11-27 15:13:02.548999252 +0000
+@@ -17,7 +17,8 @@
+     <application
+         android:label="星野堆栈"
+         android:largeHeap="true"
+-        android:icon="@android:drawable/sym_def_app_icon"
++        android:icon="@mipmap/ic_launcher"
++        android:roundIcon="@mipmap/ic_launcher_round"
+         android:theme="@android:style/Theme.Material.Light"
+         android:resizeableActivity="true">
+ 
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/src/main/kotlin/com/muse/starfieldstacker/FrameIo.kt src/starfield-v36-source/android-app/src/main/kotlin/com/muse/starfieldstacker/FrameIo.kt
+--- orig/starfield-v34-source/android-app/src/main/kotlin/com/muse/starfieldstacker/FrameIo.kt	2026-11-25 10:38:27.000000000 +0000
++++ src/starfield-v36-source/android-app/src/main/kotlin/com/muse/starfieldstacker/FrameIo.kt	2026-11-27 15:13:02.553118549 +0000
+@@ -7,6 +7,7 @@
+ import android.media.ExifInterface
+ import android.provider.MediaStore
+ import android.net.Uri
++import android.os.ParcelFileDescriptor
+ import java.io.BufferedInputStream
+ import java.io.BufferedOutputStream
+ import java.io.File
+@@ -125,7 +126,7 @@
+             FileOutputStream(f).use { os ->
+                 val buf = ByteArray(1 shl 16)
+                 var n: Int
+-                while (ins.read(buf).also { n = it } > 0) os.write(buf, 0, n)
++                while (ins.read(buf).also { n = it } != -1) os.write(buf, 0, n)
+             }
+         }
+     }
+@@ -135,9 +136,8 @@
+     fun decodeSampled(cr: ContentResolver, uri: Uri, maxDim: Int): Bitmap? {
+         val bounds = BitmapFactory.Options()
+         bounds.inJustDecodeBounds = true
+-        var ins = cr.openInputStream(uri) ?: return null
+-        BitmapFactory.decodeStream(ins, null, bounds)
+-        ins.close()
++        // use{}: 解码抛异常（OOM/损坏文件）时也关闭流，避免文件描述符泄漏
++        (cr.openInputStream(uri) ?: return null).use { BitmapFactory.decodeStream(it, null, bounds) }
+         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+         var sample = 1
+         while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+@@ -146,10 +146,7 @@
+         val opts = BitmapFactory.Options()
+         opts.inSampleSize = sample
+         opts.inPreferredConfig = Bitmap.Config.ARGB_8888
+-        ins = cr.openInputStream(uri) ?: return null
+-        val bmp = BitmapFactory.decodeStream(ins, null, opts)
+-        ins.close()
+-        return bmp
++        return (cr.openInputStream(uri) ?: return null).use { BitmapFactory.decodeStream(it, null, opts) }
+     }
+ 
+     /** 解码为目标尺寸的 packed ARGB（尺寸不符时缩放，与旧版帧源同口径）。 */
+@@ -227,6 +224,154 @@
+         return bmp
+     }
+ 
++    /**
++     * 让 Rust 直接读取原图而不先整份复制到缓存（RAW 66 张×25–50MB 可省 1.6–3.3GB
++     * 磁盘与启动时间）。做法: 打开只读 fd, 经 /proc/self/fd/N 重新打开 (每个线程得到
++     * 独立文件偏移)。必须是可寻址的普通文件 (statSize > 0) 且当场读/寻址自检通过,
++     * 否则回退为复制到 [fallback]。成功时 fd 放入 [keep], 调用方须在整个任务结束后关闭。
++     */
++    @JvmStatic
++    @Throws(IOException::class)
++    fun openFrameForNative(
++        cr: ContentResolver, uri: Uri, fallback: File, keep: MutableList<ParcelFileDescriptor>
++    ): File {
++        try {
++            val pfd = cr.openFileDescriptor(uri, "r")
++            if (pfd != null) {
++                var ok = false
++                val path = "/proc/self/fd/" + pfd.fd
++                try {
++                    if (pfd.statSize > 0) {
++                        java.io.RandomAccessFile(path, "r").use { raf ->
++                            raf.seek(0)
++                            ok = raf.read() >= 0
++                        }
++                    }
++                } catch (_: Throwable) {
++                    ok = false
++                }
++                if (ok) {
++                    keep.add(pfd)
++                    return File(path)
++                }
++                try {
++                    pfd.close()
++                } catch (_: Throwable) {
++                }
++            }
++        } catch (_: Throwable) {
++            // 回退复制
++        }
++        copyUriToFile(cr, uri, fallback)
++        return fallback
++    }
++
++    /**
++     * 从 argb 产物文件直接生成 <= maxW 宽的预览。
++     * 缩小比 >= 2 时按行带做整数倍盒式平均，不再先建全分辨率 ARGB_8888
++     * Bitmap（24MP≈96MB、50MP≈200MB 的瞬时峰值，是大图 OOM 的主因之一），
++     * 且盒式平均在大缩小比下不像 createScaledBitmap 的双线性那样混叠丢星。
++     * 缩小比 < 2（宽 < 2*maxW）沿用原路径，行为不变。
++     */
++    @JvmStatic
++    @Throws(IOException::class)
++    fun previewFromArgbFile(f: File, w: Int, h: Int, maxW: Int): Bitmap {
++        if (w < 2 * maxW) {
++            val full = bitmapFromArgbFile(f, w, h)
++            val out = scaleDownTo(full, maxW)
++            if (out !== full) full.recycle()
++            return out
++        }
++        val k = (w + maxW - 1) / maxW // 整数缩小因子 (>= 2)
++        val ow = w / k
++        val oh = h / k
++        if (ow <= 0 || oh <= 0) {
++            val full = bitmapFromArgbFile(f, w, h)
++            val out = scaleDownTo(full, maxW)
++            if (out !== full) full.recycle()
++            return out
++        }
++        val bmp = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
++        val outRowsPerBand = 32
++        val bytes = ByteArray(outRowsPerBand * k * w * 4)
++        val outBand = IntArray(outRowsPerBand * ow)
++        val area = k * k
++        BufferedInputStream(FileInputStream(f), 1 shl 16).use { input ->
++            var oy0 = 0
++            while (oy0 < oh) {
++                val outRows = minOf(outRowsPerBand, oh - oy0)
++                readFully(input, bytes, outRows * k * w * 4)
++                for (oy in 0 until outRows) {
++                    for (ox in 0 until ow) {
++                        var sa = 0
++                        var sr = 0
++                        var sg = 0
++                        var sb = 0
++                        for (dy in 0 until k) {
++                            var o = (((oy * k + dy) * w) + ox * k) * 4
++                            for (dx in 0 until k) {
++                                // 小端 packed ARGB: 字节序 B,G,R,A
++                                sb += bytes[o].toInt() and 0xFF
++                                sg += bytes[o + 1].toInt() and 0xFF
++                                sr += bytes[o + 2].toInt() and 0xFF
++                                sa += bytes[o + 3].toInt() and 0xFF
++                                o += 4
++                            }
++                        }
++                        outBand[oy * ow + ox] = ((sa / area) shl 24) or ((sr / area) shl 16) or
++                                ((sg / area) shl 8) or (sb / area)
++                    }
++                }
++                bmp.setPixels(outBand, 0, ow, 0, oy0, ow, outRows)
++                oy0 += outRows
++            }
++        }
++        return bmp
++    }
++
++    /**
++     * 冷启动清理：上次被系统杀掉（低内存 LMK 在重型堆栈中很常见）或崩溃时，
++     * Rust 的 Drop 不会执行，遗留的 starfield_band_*.tmp（约 64 字节/像素，
++     * 24MP 可达 1.5GB）、帧副本与旧产物会一直占用缓存。仅在确认没有任务
++     * 在跑时调用。同时清理 24 小时前的分享打包目录。
++     */
++    @JvmStatic
++    fun purgeStaleWork(cacheDir: File): Long {
++        var freed = 0L
++        try {
++            val fs = File(cacheDir, "starfield-v3").listFiles()
++            if (fs != null) {
++                for (f in fs) {
++                    if (!f.isFile) continue
++                    val nm = f.name
++                    val stale = (nm.startsWith("starfield_band_") && nm.endsWith(".tmp")) ||
++                            (nm.startsWith("frame") && (nm.endsWith(".src") || nm.endsWith(".argb"))) ||
++                            nm.startsWith("result") ||
++                            (nm.startsWith("job") && (nm.endsWith(".spec") || nm.endsWith(".result")))
++                    if (stale) {
++                        val len = f.length()
++                        if (f.delete()) freed += len
++                    }
++                }
++            }
++            val shares = File(cacheDir, "share").listFiles()
++            if (shares != null) {
++                val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
++                for (d in shares) {
++                    if (d.isDirectory && d.lastModified() < cutoff) {
++                        for (x in d.walkBottomUp()) {
++                            val len = if (x.isFile) x.length() else 0L
++                            if (x.delete()) freed += len
++                        }
++                    }
++                }
++            }
++        } catch (_: Throwable) {
++            // 清理失败不影响使用
++        }
++        return freed
++    }
++
+     /** 等比缩到 maxW 宽（已达标则原样返回）。 */
+     @JvmStatic
+     fun scaleDownTo(bmp: Bitmap, maxW: Int): Bitmap {
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/src/main/kotlin/com/muse/starfieldstacker/MainActivity.kt src/starfield-v36-source/android-app/src/main/kotlin/com/muse/starfieldstacker/MainActivity.kt
+--- orig/starfield-v34-source/android-app/src/main/kotlin/com/muse/starfieldstacker/MainActivity.kt	2026-11-25 10:38:27.000000000 +0000
++++ src/starfield-v36-source/android-app/src/main/kotlin/com/muse/starfieldstacker/MainActivity.kt	2026-11-28 00:44:26.625086968 +0000
+@@ -218,6 +218,7 @@
+         const val FMT_PNG = 1
+         const val FMT_TIFF = 2
+         const val FMT_PNG16 = 3
++        const val FMT_FITS = 4
+ 
+         const val PREVIEW_DIM = 1024  // 蒙版预览图单边上限
+     }
+@@ -240,6 +241,12 @@
+     private lateinit var cbGradient: CheckBox
+     private lateinit var cbMeteor: CheckBox
+     private lateinit var cbPurity: CheckBox
++    private lateinit var cbCubic: CheckBox
++    private lateinit var cbDespeckle: CheckBox
++    private lateinit var cbQReject: CheckBox
++    private lateinit var cbQWeight: CheckBox
++    private lateinit var cbNormBg: CheckBox
++    private lateinit var spChromaNr: Spinner
+     private lateinit var spEnhance: Spinner
+     private lateinit var spMw: Spinner
+     private lateinit var spFormat: Spinner
+@@ -289,6 +296,14 @@
+         val verNameF = verName
+         CrashLog.sessionStart(verNameF)
+         CrashLog.mark("启动")
++        // 冷启动清理上次被杀/崩溃遗留的大体积临时文件（无任务在跑时才做）
++        if (savedInstanceState == null && !stackVm.isBusy && !StackService.isRunning()) {
++            val cd = cacheDir
++            Thread {
++                val freed = FrameIo.purgeStaleWork(cd)
++                if (freed > 0) CrashLog.mark("冷启动清理遗留临时文件：" + (freed shr 20) + " MB")
++            }.start()
++        }
+ 
+         val root = LinearLayout(this)
+         root.orientation = LinearLayout.VERTICAL
+@@ -457,6 +472,98 @@
+         purityHint.setTextSize(12f)
+         root.addView(purityHint)
+ 
++        // 进阶 / 实验选项: 默认折叠，避免主界面被一长串开关淹没
++        val advBox = LinearLayout(this)
++        advBox.orientation = LinearLayout.VERTICAL
++        advBox.visibility = View.GONE
++        val advToggle = Button(this)
++        advToggle.text = "▸ 进阶 / 实验选项（点击展开）"
++        advToggle.isAllCaps = false
++        advToggle.setOnClickListener {
++            val open = advBox.visibility != View.VISIBLE
++            advBox.visibility = if (open) View.VISIBLE else View.GONE
++            advToggle.text = if (open) "▾ 进阶 / 实验选项（点击收起）" else "▸ 进阶 / 实验选项（点击展开）"
++        }
++        root.addView(advToggle)
++        root.addView(advBox)
++
++        cbCubic = CheckBox(this)
++        cbCubic.text = "实验：双三次重采样（66帧实测无收益，不推荐）"
++        cbCubic.setTextSize(16f)
++        cbCubic.isChecked = false
++        cbCubic.setPadding(0, dp(6), 0, 0)
++        advBox.addView(cbCubic)
++        val cubicHint = TextView(this)
++        cubicHint.text =
++            "仅对 RAW(DNG) 线性管线生效。实测（66 帧）：星点没有变紧、峰值反而略低，且彩点/色度高频/白颗粒全面上升，累积耗时约 +33%。双线性本身有一定平滑降噪作用，故保持默认关闭，仅供对比实验。"
++        cubicHint.setTextSize(12f)
++        advBox.addView(cubicHint)
++
++        val nrLabel = TextView(this)
++        nrLabel.text = "彩噪抑制（实验）"
++        nrLabel.setTextSize(16f)
++        nrLabel.setPadding(0, dp(10), 0, 0)
++        advBox.addView(nrLabel)
++        spChromaNr = Spinner(this)
++        spChromaNr.adapter = ArrayAdapter(
++            this,
++            android.R.layout.simple_spinner_dropdown_item,
++            arrayOf("标准（默认，与既有结果一致）", "轻度增强", "中度增强", "强力增强")
++        )
++        spChromaNr.setSelection(0)
++        advBox.addView(spChromaNr)
++        val nrHint = TextView(this)
++        nrHint.text =
++            "仅对 RAW(DNG) 线性管线生效。调整堆栈域色度金字塔的保留比例：档位越高，背景里的红/蓝色斑与色度颗粒越少，但真实的大尺度色彩变化（如银河尘埃带的偏色）也会被削弱。建议逐档对比成图。"
++        nrHint.setTextSize(12f)
++        advBox.addView(nrHint)
++
++        cbDespeckle = CheckBox(this)
++        cbDespeckle.text = "单通道彩点抑制（实验）"
++        cbDespeckle.setTextSize(16f)
++        cbDespeckle.isChecked = false
++        cbDespeckle.setPadding(0, dp(6), 0, 0)
++        advBox.addView(cbDespeckle)
++        val dsHint = TextView(this)
++        dsHint.text =
++            "把只在红/绿/蓝单一通道里突出、且并非发亮星点的孤立彩点拉回周围水平；已识别的星点附近不处理。只动彩点本身，不影响亮度结构与大尺度色彩。"
++        dsHint.setTextSize(12f)
++        advBox.addView(dsHint)
++
++        val qLabel = TextView(this)
++        qLabel.text = "帧质量（仅 RAW 线性管线；质量报告始终输出到摘要）"
++        qLabel.setTextSize(16f)
++        qLabel.setPadding(0, dp(10), 0, 0)
++        advBox.addView(qLabel)
++        cbQReject = CheckBox(this)
++        cbQReject.text = "自动剔除劣质帧（云遮 / 失焦 / 抖动）"
++        cbQReject.isChecked = false
++        advBox.addView(cbQReject)
++        val qrHint = TextView(this)
++        qrHint.text =
++            "星点数低于中位数 35%，或星点宽度超过中位数 1.6 倍的帧会被剔除；参考帧（第 1 张）不剔除，最多剔除 25%，至少保留 3 张。被剔除的帧与原因写入摘要。"
++        qrHint.setTextSize(12f)
++        advBox.addView(qrHint)
++        cbQWeight = CheckBox(this)
++        cbQWeight.text = "按帧质量加权叠加"
++        cbQWeight.isChecked = false
++        cbQWeight.setPadding(0, dp(6), 0, 0)
++        advBox.addView(cbQWeight)
++        val qwHint = TextView(this)
++        qwHint.text = "星点更锐、覆盖更完整的帧权重更高（范围 0.4–1.25）。"
++        qwHint.setTextSize(12f)
++        advBox.addView(qwHint)
++        cbNormBg = CheckBox(this)
++        cbNormBg.text = "逐帧天空背景归一化"
++        cbNormBg.isChecked = false
++        cbNormBg.setPadding(0, dp(6), 0, 0)
++        advBox.addView(cbNormBg)
++        val nbHint = TextView(this)
++        nbHint.text =
++            "把每帧天空背景（逐通道）加性对齐到参考帧，再做 σ 截断。适合黄昏渐暗、月出、气辉变化的长序列；背景稳定的拍摄几乎无影响。"
++        nbHint.setTextSize(12f)
++        advBox.addView(nbHint)
++
+         val enhanceLabel = TextView(this)
+         enhanceLabel.text = "后期调性"
+         enhanceLabel.setTextSize(16f)
+@@ -509,7 +616,8 @@
+             android.R.layout.simple_spinner_dropdown_item,
+             arrayOf(
+                 "JPG（默认 · 有损小体积）", "PNG（无损）",
+-                "TIFF 16 位（线性 · 供电脑后期）", "PNG 16 位（线性 · 供电脑后期）"
++                "TIFF 16 位（线性 · 供电脑后期）", "PNG 16 位（线性 · 供电脑后期）",
++                "FITS 16 位（线性 · 供 Siril/PixInsight）"
+             )
+         )
+         spFormat.adapter = fmtAdapter
+@@ -517,7 +625,7 @@
+         root.addView(spFormat)
+         val formatHint = TextView(this)
+         formatHint.text =
+-            "保存到 Pictures/StarField。JPG 有损小体积；PNG 无损 8 位；TIFF/PNG 16 位保存调性映射前的线性结果（RAW 管线含流星融合与线性增强；4096×3072 时 TIFF 约 75 MB），供电脑端二次处理。格式在开始堆栈时确定；非 RAW 输入选 PNG 16 位将自动降级为 PNG 8 位。"
++            "保存到 Pictures/StarField。JPG 有损小体积；PNG 无损 8 位；TIFF/PNG 16 位保存调性映射前的线性结果（RAW 管线含流星融合与线性增强；4096×3072 时 TIFF 约 75 MB），供电脑端二次处理。格式在开始堆栈时确定；FITS 16 位为三平面线性数据，可直接导入 Siril/PixInsight/DSS（仅 RAW 管线；非 RAW 输入选 FITS 或 PNG 16 位将自动降级为 PNG 8 位）。"
+         formatHint.setTextSize(12f)
+         root.addView(formatHint)
+ 
+@@ -1325,6 +1433,12 @@
+         opt.removeGradient = cbGradient.isChecked
+         opt.meteor = cbMeteor.isChecked
+         opt.purity = cbPurity.isChecked
++        opt.interpCubic = cbCubic.isChecked
++        opt.chromaNr = spChromaNr.selectedItemPosition.coerceIn(0, 3)
++        opt.chromaDespeckle = cbDespeckle.isChecked
++        opt.qualityReject = cbQReject.isChecked
++        opt.qualityWeight = cbQWeight.isChecked
++        opt.normalizeBg = cbNormBg.isChecked
+         opt.enhanceMode = if (spEnhance.selectedItemPosition == 0)
+             NativeEngine.ENHANCE_NATURAL
+         else if (spEnhance.selectedItemPosition == 1)
+@@ -1336,7 +1450,7 @@
+             NativeEngine.MW_STRONG
+         else NativeEngine.MW_OFF
+         val fmt = spFormat.selectedItemPosition
+-        opt.exportFloat = fmt == FMT_TIFF || fmt == FMT_PNG16
++        opt.exportFloat = fmt == FMT_TIFF || fmt == FMT_PNG16 || fmt == FMT_FITS
+         opt.horizonOffsetFrac = horizonOffsetFrac()
+         val selCopy = ArrayList(selected)
+         CrashLog.mark("点开始堆栈：${selCopy.size} 张")
+@@ -1508,8 +1622,9 @@
+ 
+     private fun doSave() {
+         val bmp = resultBitmap
+-        val fmt = resultFormat
+         val res = lastResult
++        // FITS 只在 RAW 线性管线有 16 位平面；否则降级为 PNG 8 位（与 PNG16 的降级一致）
++        val fmt = if (resultFormat == FMT_FITS && res?.lin16R == null) FMT_PNG else resultFormat
+         // v3.0.7-diag3: 保存前先验产物归属 (REPORT §14: 旧版曾把上一趟
+         // lin16 平面写成新 PNG)。校验不过明确报错、不写任何文件, 并把
+         // 原因记进诊断记录, 方便随记录一并发回。
+@@ -1524,12 +1639,15 @@
+         }
+         // v3.0.3: 大栈线程 (32MB), 保存时 16 位导出也会调原生
+         Thread(null, Runnable {
+-            val ext = if (fmt == FMT_TIFF) ".tif" else if (fmt == FMT_JPG) ".jpg" else ".png"
++            val ext = if (fmt == FMT_TIFF) ".tif" else if (fmt == FMT_JPG) ".jpg"
++            else if (fmt == FMT_FITS) ".fits" else ".png"
+             val mime = if (fmt == FMT_TIFF) "image/tiff"
+-            else if (fmt == FMT_JPG) "image/jpeg" else "image/png"
++            else if (fmt == FMT_JPG) "image/jpeg"
++            else if (fmt == FMT_FITS) "image/fits" else "image/png"
+             val fmtName = when {
+                 fmt == FMT_PNG -> "PNG（无损）"
+                 fmt == FMT_TIFF -> "TIFF 16 位（线性）"
++                fmt == FMT_FITS -> "FITS 16 位（线性）"
+                 fmt == FMT_PNG16 ->
+                     if (res != null && res.linearPipeline) "PNG 16 位（线性）"
+                     else "PNG（无损，16 位已降级）"
+@@ -1546,7 +1664,7 @@
+                 // v2.0.2: 16 位线性导出附带一份调性 JPG 成品。16 位文件
+                 // 是调性前的线性数据, 相册直接打开必然近黑 (v2.0.1 真机
+                 // "死黑"反馈即此); 附带成品并写明分工, 避免误解。
+-                if ((fmt == FMT_TIFF || fmt == FMT_PNG16)
++                if ((fmt == FMT_TIFF || fmt == FMT_PNG16 || fmt == FMT_FITS)
+                     && res != null && res.linearPipeline && res.argbFile != null
+                 ) {
+                     val cn = name.substring(0, name.length - ext.length) + "_view.jpg"
+@@ -1645,6 +1763,13 @@
+                 copyFileToStream(out, os)
+                 return true
+             }
++            FMT_FITS -> {
++                if (res == null || res.lin16R == null) return false
++                val out = File(workDir, "export.fits")
++                NativeEngine.exportFits(workDir, res, out)
++                copyFileToStream(out, os)
++                return true
++            }
+             FMT_PNG16 -> {
+                 if (res == null) return false
+                 if (res.lin16R == null) {
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/src/main/kotlin/com/muse/starfieldstacker/NativeEngine.kt src/starfield-v36-source/android-app/src/main/kotlin/com/muse/starfieldstacker/NativeEngine.kt
+--- orig/starfield-v34-source/android-app/src/main/kotlin/com/muse/starfieldstacker/NativeEngine.kt	2026-11-24 16:17:30.000000000 +0000
++++ src/starfield-v36-source/android-app/src/main/kotlin/com/muse/starfieldstacker/NativeEngine.kt	2026-11-27 15:13:02.551771161 +0000
+@@ -189,6 +189,12 @@
+             sb.append("horizon_offset=").append(o.horizonOffsetFrac).append('\n')
+             if (o.threads > 0) sb.append("threads=").append(o.threads).append('\n')
+             if (o.threadsDecode > 0) sb.append("threads_decode=").append(o.threadsDecode).append('\n')
++            if (o.interpCubic) sb.append("interp_cubic=1\n")
++            if (o.chromaNr > 0) sb.append("chroma_nr=").append(o.chromaNr.coerceIn(0, 3)).append('\n')
++            if (o.chromaDespeckle) sb.append("chroma_despeckle=1\n")
++            if (o.qualityReject) sb.append("q_reject=1\n")
++            if (o.qualityWeight) sb.append("q_weight=1\n")
++            if (o.normalizeBg) sb.append("norm_bg=1\n")
+             if (width > 0 && height > 0) {
+                 sb.append("width=").append(width).append('\n')
+                 sb.append("height=").append(height).append('\n')
+@@ -304,6 +310,17 @@
+             runJobSpec(workDir, spec, null)
+         }
+ 
++        /** 16 位线性 FITS 导出（lin16 三平面文件 -> FITS，供 Siril/PixInsight）。 */
++        @JvmStatic
++        @Throws(IOException::class)
++        fun exportFits(workDir: File, r: Result, outFile: File) {
++            val spec = "job=export_fits16\n" +
++                "width=${r.w}\nheight=${r.h}\n" +
++                "lin16r=${r.lin16R}\nlin16g=${r.lin16G}\nlin16b=${r.lin16B}\n" +
++                "out_file=${outFile.absolutePath}\n"
++            runJobSpec(workDir, spec, null)
++        }
++
+         /** 8 位管线浮点导出（float 三平面文件 -> TIFF16）。 */
+         @JvmStatic
+         @Throws(IOException::class)
+@@ -337,6 +354,18 @@
+         @JvmField var horizonOffsetFrac: Float = 0f
+         @JvmField var threads: Int = 0
+         @JvmField var threadsDecode: Int = 0
++        /** 重采样核: true = Catmull-Rom 双三次（仅 RAW 线性管线生效）；false = 双线性（默认基线）。 */
++        @JvmField var interpCubic: Boolean = false
++        /** 彩噪：色度收缩档位 0=标准(现行基线) 1/2/3=渐强（仅 RAW 线性管线）。 */
++        @JvmField var chromaNr: Int = 0
++        /** 彩噪：单通道彩点抑制（仅 RAW 线性管线），默认关。 */
++        @JvmField var chromaDespeckle: Boolean = false
++        /** 帧质量：自动剔除云遮/失焦/抖动帧（仅 RAW 线性管线）。 */
++        @JvmField var qualityReject: Boolean = false
++        /** 帧质量：按锐度×星点覆盖加权（仅 RAW 线性管线）。 */
++        @JvmField var qualityWeight: Boolean = false
++        /** 逐帧天空背景归一化（仅 RAW 线性管线）。 */
++        @JvmField var normalizeBg: Boolean = false
+         @JvmField var displayNames: Array<String>? = null
+     }
+ 
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/src/main/kotlin/com/muse/starfieldstacker/StackService.kt src/starfield-v36-source/android-app/src/main/kotlin/com/muse/starfieldstacker/StackService.kt
+--- orig/starfield-v34-source/android-app/src/main/kotlin/com/muse/starfieldstacker/StackService.kt	2026-11-24 16:05:34.000000000 +0000
++++ src/starfield-v36-source/android-app/src/main/kotlin/com/muse/starfieldstacker/StackService.kt	2026-11-27 15:13:02.549454105 +0000
+@@ -32,10 +32,12 @@
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+         startForeground(NOTIF_ID, buildNotification(this))
+-        return START_STICKY
++        // 非粘滞: 进程被系统杀掉后不要重启一个没有任务的“幽灵”前台服务（常驻通知无人清除）。
++        return START_NOT_STICKY
+     }
+ 
+     override fun onDestroy() {
++        running = false
+         if (Build.VERSION.SDK_INT >= 24) {
+             stopForeground(STOP_FOREGROUND_REMOVE)
+         } else {
+@@ -55,12 +57,19 @@
+         @Volatile private var lastDone = 0
+         @Volatile private var lastTotal = 0
+ 
++        /** 堆栈保活服务是否在运行（进程重启后自动归 false，用于判断是否有任务在跑）。 */
++        @Volatile private var running = false
++
++        @JvmStatic
++        fun isRunning(): Boolean = running
++
+         /** 保持原 Java 静态调用形式：StackService.start(context)。 */
+         @JvmStatic
+         fun start(context: Context) {
+             lastText = "正在处理…"
+             lastDone = 0
+             lastTotal = 0
++            running = true
+             val intent = Intent(context, StackService::class.java)
+             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+             else context.startService(intent)
+@@ -68,6 +77,7 @@
+ 
+         @JvmStatic
+         fun stop(context: Context) {
++            running = false
+             context.stopService(Intent(context, StackService::class.java))
+         }
+ 
+@@ -99,7 +109,7 @@
+             }
+             builder.setContentTitle("星野堆栈 · 正在堆栈")
+                 .setContentText(lastText)
+-                .setSmallIcon(android.R.drawable.sym_def_app_icon)
++                .setSmallIcon(com.muse.starfieldstacker.R.drawable.ic_stat_star)
+                 .setContentIntent(pendingIntent)
+                 .setOngoing(true)
+                 .setOnlyAlertOnce(true)
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/src/main/kotlin/com/muse/starfieldstacker/StackViewModel.kt src/starfield-v36-source/android-app/src/main/kotlin/com/muse/starfieldstacker/StackViewModel.kt
+--- orig/starfield-v34-source/android-app/src/main/kotlin/com/muse/starfieldstacker/StackViewModel.kt	2026-11-25 10:38:27.000000000 +0000
++++ src/starfield-v36-source/android-app/src/main/kotlin/com/muse/starfieldstacker/StackViewModel.kt	2026-11-27 15:13:02.553709188 +0000
+@@ -6,6 +6,7 @@
+ import android.net.Uri
+ import android.os.Handler
+ import android.os.Looper
++import android.os.ParcelFileDescriptor
+ import android.os.PowerManager
+ import androidx.lifecycle.AndroidViewModel
+ import java.io.File
+@@ -239,6 +240,7 @@
+     fun startPipeline(taskId: Long, opt: NativeEngine.Options, fmt: Int, uris: List<Uri>) {
+         Thread(null, Runnable {
+             var workDir: File? = null
++            val pfds = ArrayList<ParcelFileDescriptor>()
+             try {
+                 CrashLog.mark("保活服务启动前")
+                 beginKeepAlive()
+@@ -253,13 +255,34 @@
+                 if (reordered) {
+                     opt.displayNames = Array(origPos.size) { k -> "原选择第 ${origPos[k] + 1} 张" }
+                 }
++                val tStart = System.currentTimeMillis()
++                var detT0 = 0L
+                 val progress = object : NativeEngine.ProgressCallback {
+                     override fun onProgress(done: Int, total: Int, text: String): Boolean {
+                         // v3.0.1: 通知工作线程直调（应用上下文，V6.2 不再捕获页面）；
+                         // 第 3 项: 取消中通知栏同步显示“正在取消…”，不再空转刷进度。
+-                        StackService.updateProgress(app, done, total,
+-                                if (isCancelRequested()) "正在取消…" else text)
+-                        publishProgress(taskId, done, total, text)
++                        // 回调由 JNI 线程调用: 任何异常都不得带着 pending exception
++                        // 返回 native（其后的 JNI 调用会 abort），故整体 try/catch。
++                        try {
++                            // 体验: 追加已用时间; 检测阶段(逐帧、done 单调)再按已完成比例估计本阶段剩余。
++                            // 其余阶段的 done/total 不是单调进度, 不做剩余时间估计, 以免误导。
++                            val now = System.currentTimeMillis()
++                            val el = (now - tStart) / 1000
++                            var shown = text + " · 已用 " + (el / 60) + ":" +
++                                    (el % 60).toString().padStart(2, '0')
++                            if (text.startsWith("正在检测")) {
++                                if (detT0 == 0L) detT0 = now
++                                if (done >= 2 && done < total) {
++                                    val rem = (now - detT0) / 1000 * (total - done) / done
++                                    shown += " · 检测阶段约剩 " + (rem / 60) + ":" +
++                                            (rem % 60).toString().padStart(2, '0')
++                                }
++                            }
++                            StackService.updateProgress(app, done, total,
++                                    if (isCancelRequested()) "正在取消…" else shown)
++                            publishProgress(taskId, done, total, shown)
++                        } catch (_: Throwable) {
++                        }
+                         // V6.1: false -> 引擎在下一进度检查点中断
+                         return !isCancelRequested()
+                     }
+@@ -272,11 +295,12 @@
+                 val srcFiles = ArrayList<File>(n)
+                 for (i in 0 until n) {
+                     checkCancelled(taskId) // V6: 阶段边界取消（逐帧复制间隙）
+-                    val f = File(wd, "frame$i.src")
+-                    FrameIo.copyUriToFile(app.contentResolver, sorted[i], f)
++                    // 优先直读 (/proc/self/fd), 不可用时回退复制到缓存
++                    val f = FrameIo.openFrameForNative(
++                            app.contentResolver, sorted[i], File(wd, "frame$i.src"), pfds)
+                     srcFiles.add(f)
+                 }
+-                CrashLog.mark("帧文件复制完成：$n 张")
++                CrashLog.mark("帧文件就绪：$n 张（直读 ${pfds.size} / 复制 ${n - pfds.size}）")
+                 checkCancelled(taskId) // V6: 阶段边界取消（probe 前）
+                 CrashLog.mark("调用 native probe 前（$n 帧）")
+                 val probes = NativeEngine.probe(wd, srcFiles)
+@@ -350,9 +374,8 @@
+                 }
+                 checkCancelled(taskId) // V6: native 返回后若已请求取消 -> 丢弃结果
+                 // 预览: 从 argb 产物文件按带重建全分辨率 Bitmap 后缩到 <=2048 宽
+-                val full = FrameIo.bitmapFromArgbFile(File(res.argbFile!!), res.w, res.h)
+-                val out = FrameIo.scaleDownTo(full, 2048)
+-                if (out !== full) full.recycle()
++                // 大图直接按带盒式降采样，避免先建全分辨率 Bitmap 的内存峰值
++                val out = FrameIo.previewFromArgbFile(File(res.argbFile!!), res.w, res.h, 2048)
+                 // v3.1.6 线三: 自检存储/对照/判定 (线程内做文件 IO)，自检段写进诊断记录
+                 val runId = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                 val scSection = SelfCheck.process(app, res.selfcheckJson, res.summary, runId)
+@@ -383,6 +406,12 @@
+                     clearResult() // V6.1: 失败使上一趟产物随文件清理一并失效
+                 }
+             } finally {
++                for (p in pfds) {
++                    try {
++                        p.close()
++                    } catch (_: Throwable) {
++                    }
++                }
+                 endKeepAlive()
+                 cleanFrameFiles(workDir) // V6.2 第 4 项: 终态清帧临时文件
+             }
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/src/main/res/drawable/ic_launcher_foreground.xml src/starfield-v36-source/android-app/src/main/res/drawable/ic_launcher_foreground.xml
+--- orig/starfield-v34-source/android-app/src/main/res/drawable/ic_launcher_foreground.xml	1970-01-01 00:00:00.000000000 +0000
++++ src/starfield-v36-source/android-app/src/main/res/drawable/ic_launcher_foreground.xml	2026-11-27 15:13:02.488538230 +0000
+@@ -0,0 +1,21 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="108dp"
++    android:height="108dp"
++    android:viewportWidth="108"
++    android:viewportHeight="108">
++    <!-- 四芒星 (安全区内) -->
++    <path
++        android:fillColor="#FFF4D6"
++        android:pathData="M54,26 L59.5,48.5 L82,54 L59.5,59.5 L54,82 L48.5,59.5 L26,54 L48.5,48.5 Z" />
++    <!-- 小星点 -->
++    <path
++        android:fillColor="#9FB8FF"
++        android:pathData="M34,34 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
++    <path
++        android:fillColor="#FFD9A0"
++        android:pathData="M76,36 m-1.8,0 a1.8,1.8 0 1,0 3.6,0 a1.8,1.8 0 1,0 -3.6,0" />
++    <path
++        android:fillColor="#FFFFFF"
++        android:pathData="M72,76 m-1.6,0 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0" />
++</vector>
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/src/main/res/drawable/ic_stat_star.xml src/starfield-v36-source/android-app/src/main/res/drawable/ic_stat_star.xml
+--- orig/starfield-v34-source/android-app/src/main/res/drawable/ic_stat_star.xml	1970-01-01 00:00:00.000000000 +0000
++++ src/starfield-v36-source/android-app/src/main/res/drawable/ic_stat_star.xml	2026-11-27 15:13:02.489573865 +0000
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#FFFFFFFF"
++        android:pathData="M12,2 L14.2,9.8 L22,12 L14.2,14.2 L12,22 L9.8,14.2 L2,12 L9.8,9.8 Z" />
++</vector>
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml src/starfield-v36-source/android-app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+--- orig/starfield-v34-source/android-app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml	1970-01-01 00:00:00.000000000 +0000
++++ src/starfield-v36-source/android-app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml	2026-11-27 15:13:02.490746754 +0000
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@color/ic_launcher_background" />
++    <foreground android:drawable="@drawable/ic_launcher_foreground" />
++</adaptive-icon>
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml src/starfield-v36-source/android-app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+--- orig/starfield-v34-source/android-app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml	1970-01-01 00:00:00.000000000 +0000
++++ src/starfield-v36-source/android-app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml	2026-11-27 15:13:02.491857436 +0000
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@color/ic_launcher_background" />
++    <foreground android:drawable="@drawable/ic_launcher_foreground" />
++</adaptive-icon>
+diff -ruN -x '*.patch' orig/starfield-v34-source/android-app/src/main/res/values/colors.xml src/starfield-v36-source/android-app/src/main/res/values/colors.xml
+--- orig/starfield-v34-source/android-app/src/main/res/values/colors.xml	1970-01-01 00:00:00.000000000 +0000
++++ src/starfield-v36-source/android-app/src/main/res/values/colors.xml	2026-11-27 15:13:02.487561932 +0000
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <color name="ic_launcher_background">#0B1026</color>
++</resources>
+diff -ruN -x '*.patch' orig/starfield-v34-source/docs/TESTING.md src/starfield-v36-source/docs/TESTING.md
+--- orig/starfield-v34-source/docs/TESTING.md	1970-01-01 00:00:00.000000000 +0000
++++ src/starfield-v36-source/docs/TESTING.md	2026-11-28 00:46:06.421092900 +0000
+@@ -0,0 +1,30 @@
++# 测试与基线（阶段 0）
++
++## 自动测试（主机，无需外部数据）
++```bash
++cargo test --manifest-path rust/Cargo.toml --lib --tests
++```
++- 库内单元测试：检测器边界、`quality`、FITS 头与字节序、色度增益表、双三次权重。
++- `rust/tests/synthetic.rs` 合成星场（固定种子，已知答案）：
++  1. 检测器：亮星召回率 ≥ 90%，位置误差中位数 < 0.5 px，无大量误检。
++  2. 对齐器：恢复已知旋转+缩放+平移，残差中位数 < 0.3 px、P90 < 1.0 px，并通过验收门。
++  3. 对齐器：两组无关星表不得被接受。
++  4. 帧质量：星点宽度估计随模糊单调，且 σ 加倍时比值 > 1.6（否则剔帧阈值形同虚设）。
++  5. 帧质量：端到端识别云遮帧与糊帧。
++
++CI（`.github/workflows/ci.yml`）在每次提交跑上述测试，并做 Android 目标的 `cargo check`。
++
++> 这些测试写于无法编译运行的环境，**首次运行若有红灯，先判断是测试口径写错还是引擎真有问题**；失败信息里带了实测数字。
++
++## 输出基线（重构前先冻结）
++```bash
++cargo build --release --bin sfcli --manifest-path rust/Cargo.toml
++scripts/baseline.sh record my66.spec run66     # 记录当前输出 md5
++# ... 做任何重构 ...
++scripts/baseline.sh check  my66.spec run66     # 必须 OK, 否则逐字节不一致
++```
++基线存放在 `baselines/`，建议把 md5 文件提交进仓库（样片本身不进仓库）。
++
++## 可复现构建
++- NDK：`gradle -PndkVersion=<已安装版本> :android-app:assembleDebug`。
++- Rust：建议在 CI 日志里记录 `rustc --version`，确认后再加 `rust-toolchain.toml` 固定。
+diff -ruN -x '*.patch' orig/starfield-v34-source/rust/Cargo.toml src/starfield-v36-source/rust/Cargo.toml
+--- orig/starfield-v34-source/rust/Cargo.toml	2026-11-24 16:05:34.000000000 +0000
++++ src/starfield-v36-source/rust/Cargo.toml	2026-11-27 05:18:52.796684640 +0000
+@@ -14,4 +14,8 @@
+ [profile.release]
+ opt-level = 3
+ debug = false
+-lto = false
++lto = "fat"
++codegen-units = 1
++
++# 注意: 严禁设置 panic = "abort"。取消机制 (lib.rs __USER_CANCEL__) 与
++# 引擎 panic 拦截都依赖 catch_unwind; abort 会把取消/内部错误变成闪退。
+diff -ruN -x '*.patch' orig/starfield-v34-source/rust/src/aligner.rs src/starfield-v36-source/rust/src/aligner.rs
+--- orig/starfield-v34-source/rust/src/aligner.rs	2026-11-24 16:05:34.000000000 +0000
++++ src/starfield-v36-source/rust/src/aligner.rs	2026-11-27 05:18:47.827799037 +0000
+@@ -1972,3 +1972,161 @@
+         b[j] = (vb / wsum) as f32;
+     }
+ }
++
++// ======================================================================
++// Catmull-Rom 双三次重采样 (opt-in: LinOptions::interp_cubic)
++// ----------------------------------------------------------------------
++// 动机: 双线性对每个采样点只用 2x2 邻域, 等价于一次低通, 多帧在随机亚
++// 像素相位下叠加后星点 FWHM 明显展宽 (Siril/PixInsight/DSS 默认均为
++// 双三次或 Lanczos)。Catmull-Rom 保持插值性 (通过采样点) 且权重和为 1。
++// 防振铃: 结果钳在中心 2x2 邻域 [min,max] 内 (同 Siril 的 clamping 思路),
++// 星点周围不会出现负值暗环, 也不会引入线性域之外的过冲。
++// 边界: 抽头坐标钳到有效范围 (复制边缘); 与 feather 权重配合, 边缘样本
++// 权重趋零, 影响可忽略。默认关闭, 不影响既有数值基线。
++// ======================================================================
++
++/// Catmull-Rom (a = -0.5) 四抽头权重, t ∈ [0,1) 为中心两点间的小数偏移。
++#[inline]
++fn catmull_rom_w(t: f64) -> [f64; 4] {
++    let t2 = t * t;
++    let t3 = t2 * t;
++    [
++        -0.5 * t3 + t2 - 0.5 * t,
++        1.5 * t3 - 2.5 * t2 + 1.0,
++        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
++        0.5 * t3 - 0.5 * t2,
++    ]
++}
++
++/// 对单个平面做 4x4 Catmull-Rom 采样 (带中心 2x2 钳位)。
++/// `src` 只含全图行 [src_y0, src_y0 + src_rows)。
++#[allow(clippy::too_many_arguments)]
++#[inline]
++fn cubic_plane_sub(
++    src: &[f32],
++    src_y0: i32,
++    src_rows: i32,
++    w: i32,
++    h: i32,
++    ix: i32,
++    iy: i32,
++    wxs: &[f64; 4],
++    wys: &[f64; 4],
++) -> f64 {
++    let mut acc = 0f64;
++    let mut lo = f64::MAX;
++    let mut hi = f64::MIN;
++    for k in 0..4i32 {
++        let yy = (iy - 1 + k).clamp(0, h - 1);
++        let ly = (yy - src_y0).clamp(0, src_rows - 1);
++        let row = (ly * w) as usize;
++        let mut racc = 0f64;
++        for i in 0..4i32 {
++            let xx = (ix - 1 + i).clamp(0, w - 1);
++            let v = src[row + xx as usize] as f64;
++            racc += v * wxs[i as usize];
++            if (k == 1 || k == 2) && (i == 1 || i == 2) {
++                if v < lo {
++                    lo = v;
++                }
++                if v > hi {
++                    hi = v;
++                }
++            }
++        }
++        acc += racc * wys[k as usize];
++    }
++    // 源含 NaN 时 lo/hi 保持初值 (lo > hi), f64::clamp 会 panic: 直接返回未钳位值
++    if !(lo <= hi) || acc.is_nan() {
++        return acc;
++    }
++    acc.clamp(lo, hi)
++}
++
++/// 子矩形源 warp 的双三次版本: 接口、feather 权重与输出布局与
++/// `warp_band_sub_f` 完全一致, 仅图像采样核不同。
++#[allow(clippy::too_many_arguments)]
++pub fn warp_band_sub_f_cubic(
++    src_r: &[f32],
++    src_g: Option<&[f32]>,
++    src_b: Option<&[f32]>,
++    src_y0: i32,
++    w: i32,
++    h: i32,
++    t: &Transform,
++    feather_px: f32,
++    y0: i32,
++    y1: i32,
++) -> WarpResultF {
++    let bh = y1 - y0;
++    let mut r = WarpResultF {
++        r: vec![0f32; (bh * w) as usize],
++        g: src_g.map(|_| vec![0f32; (bh * w) as usize]),
++        b: src_b.map(|_| vec![0f32; (bh * w) as usize]),
++        weight: vec![0f32; (bh * w) as usize],
++        y0,
++    };
++    let src_rows = (src_r.len() as i32) / w;
++    if src_rows <= 0 || h <= 0 {
++        return r;
++    }
++    for y in y0..y1 {
++        let base = ((y - y0) * w) as usize;
++        for x in 0..w {
++            let s = t.map(x as f64, y as f64);
++            let (sx, sy) = (s.0, s.1);
++            let d = sx.min(sy).min((w - 1) as f64 - sx).min((h - 1) as f64 - sy);
++            if d < -1.0 {
++                continue;
++            }
++            let j = base + x as usize;
++            r.weight[j] = (d / (feather_px as f64)).clamp(0.0, 1.0) as f32;
++            let ix = sx.floor() as i32;
++            let iy = sy.floor() as i32;
++            let wxs = catmull_rom_w(sx - (ix as f64));
++            let wys = catmull_rom_w(sy - (iy as f64));
++            r.r[j] = cubic_plane_sub(src_r, src_y0, src_rows, w, h, ix, iy, &wxs, &wys) as f32;
++            if let (Some(sg), Some(og)) = (src_g, r.g.as_mut()) {
++                og[j] = cubic_plane_sub(sg, src_y0, src_rows, w, h, ix, iy, &wxs, &wys) as f32;
++            }
++            if let (Some(sb), Some(ob)) = (src_b, r.b.as_mut()) {
++                ob[j] = cubic_plane_sub(sb, src_y0, src_rows, w, h, ix, iy, &wxs, &wys) as f32;
++            }
++        }
++    }
++    r
++}
++
++#[cfg(test)]
++mod cubic_tests {
++    use super::*;
++
++    #[test]
++    fn catmull_rom_weights_sum_to_one_and_interpolate() {
++        for k in 0..=20 {
++            let t = (k as f64) / 20.0;
++            let w = catmull_rom_w(t);
++            assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-12);
++        }
++        let w0 = catmull_rom_w(0.0);
++        assert!((w0[1] - 1.0).abs() < 1e-12 && w0[0].abs() < 1e-12 && w0[2].abs() < 1e-12);
++    }
++
++    #[test]
++    fn cubic_is_exact_on_integer_grid_and_clamped_near_edges() {
++        let (w, h) = (8, 8);
++        let mut img = vec![0f32; (w * h) as usize];
++        img[(3 * w + 4) as usize] = 100.0; // 单个亮点
++        let wx = catmull_rom_w(0.0);
++        let wy = catmull_rom_w(0.0);
++        let v = cubic_plane_sub(&img, 0, h, w, h, 4, 3, &wx, &wy);
++        assert!((v - 100.0).abs() < 1e-9);
++        // 亮点旁的半像素位置: 结果不得为负 (防振铃钳位), 也不得超过 100
++        let wx = catmull_rom_w(0.5);
++        let v = cubic_plane_sub(&img, 0, h, w, h, 4, 3, &wx, &wy);
++        assert!(v >= 0.0 && v <= 100.0);
++        // 边角处不得越界 panic
++        let _ = cubic_plane_sub(&img, 0, h, w, h, -3, -3, &wx, &wy);
++        let _ = cubic_plane_sub(&img, 0, h, w, h, w + 2, h + 2, &wx, &wy);
++    }
++}
+diff -ruN -x '*.patch' orig/starfield-v34-source/rust/src/job.rs src/starfield-v36-source/rust/src/job.rs
+--- orig/starfield-v34-source/rust/src/job.rs	2026-11-24 16:05:34.000000000 +0000
++++ src/starfield-v36-source/rust/src/job.rs	2026-11-27 10:32:28.314155921 +0000
+@@ -258,6 +258,7 @@
+         "export_png16" => job_export(&spec, &mut result, true),
+         "export_tiff16" => job_export(&spec, &mut result, false),
+         "export_tiff16_float" => job_export_float(&spec, &mut result),
++        "export_fits16" => job_export_fits(&spec, &mut result),
+         _ => Err(format!("未知任务类型: {}", job)),
+     };
+     match outcome {
+@@ -422,6 +423,24 @@
+     rc
+ }
+ 
++fn job_export_fits(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
++    let w = spec.get_i32("width", 0);
++    let h = spec.get_i32("height", 0);
++    let paths = [
++        PathBuf::from(spec.get("lin16r").ok_or("缺 lin16r")?),
++        PathBuf::from(spec.get("lin16g").ok_or("缺 lin16g")?),
++        PathBuf::from(spec.get("lin16b").ok_or("缺 lin16b")?),
++    ];
++    let out = Path::new(spec.get("out_file").ok_or("缺 out_file")?);
++    let t_exp = std::time::Instant::now();
++    let rc = writers::write_fits16_files(paths, w, h, out);
++    result.set(
++        "phase_timing",
++        &format!("导出编码 (FITS16): {:.1}s", t_exp.elapsed().as_secs_f64()),
++    );
++    rc
++}
++
+ fn job_export_float(spec: &Spec, result: &mut JobResult) -> Result<(), String> {
+     let w = spec.get_i32("width", 0);
+     let h = spec.get_i32("height", 0);
+@@ -472,6 +491,15 @@
+         opt.chroma_frame = false;
+     }
+     opt.corr_grid = spec.get_bool("corr_grid", false);
++    // 重采样核: interp_cubic=1 启用 Catmull-Rom 双三次 (默认 0 = 双线性基线)。
++    opt.interp_cubic = spec.get_bool("interp_cubic", false);
++    // 彩噪: 色度收缩档位 0..3 (0 = 现行基线) / 单通道彩点抑制。
++    opt.chroma_nr = spec.get_i32("chroma_nr", 0).clamp(0, 3);
++    opt.chroma_despeckle = spec.get_bool("chroma_despeckle", false);
++    // 帧质量: 剔帧 / 加权 / 逐帧背景归一化 (均默认关; 质量报告始终只读输出)。
++    opt.quality_reject = spec.get_bool("q_reject", false);
++    opt.quality_weight = spec.get_bool("q_weight", false);
++    opt.normalize_bg = spec.get_bool("norm_bg", false);
+     // v3.1.5 逐帧并行 worker 数 (0 = 自动; 1 = 强制单线程)。
+     // 环境变量 SF_THREADS 优先于 spec (见 linear::par_threads)。
+     opt.threads = spec.get_i32("threads", 0);
+diff -ruN -x '*.patch' orig/starfield-v34-source/rust/src/lib.rs src/starfield-v36-source/rust/src/lib.rs
+--- orig/starfield-v34-source/rust/src/lib.rs	2026-11-25 10:38:27.000000000 +0000
++++ src/starfield-v36-source/rust/src/lib.rs	2026-11-27 10:30:06.123774059 +0000
+@@ -7,6 +7,7 @@
+ pub mod job;
+ pub mod linear;
+ pub mod post;
++pub mod quality;
+ pub mod posts;
+ pub mod selfcheck;
+ pub mod skymask;
+diff -ruN -x '*.patch' orig/starfield-v34-source/rust/src/linear.rs src/starfield-v36-source/rust/src/linear.rs
+--- orig/starfield-v34-source/rust/src/linear.rs	2026-11-24 16:05:34.000000000 +0000
++++ src/starfield-v36-source/rust/src/linear.rs	2026-11-27 10:31:09.499902484 +0000
+@@ -4,7 +4,8 @@
+ //! 堆栈后孤立尖峰清理 (修复 #2, posts::clean_spikes_s)、银河强档新
+ //! 增益 (修复 #3, posts::MW_GAINS_STRONG)。
+ 
+-use crate::aligner::{accept_transform, align_refined, align_with_init, warp_band_sub_f, PtMap, Transform};
++use crate::aligner::{accept_transform, align_refined, align_with_init, warp_band_sub_f, warp_band_sub_f_cubic, PtMap, Transform};
++use crate::quality::{self, FrameQuality, QOptions};
+ use crate::detector::{detect, Star, DEFAULT_THRESHOLD_COEFF};
+ use crate::dng;
+ use crate::post::{clamp255, gauss_blur_sep, median_of};
+@@ -70,6 +71,21 @@
+     /// v3.1.6 线三: 应用内自检开关 (spec selfcheck=0 或环境变量
+     /// SF_NO_SELFCHECK 关闭)。自检只读度量, 不影响任何产物。
+     pub selfcheck: bool,
++    /// 重采样核: false = 双线性 (默认, 与既有基线逐字节一致);
++    /// true = Catmull-Rom 双三次 + 邻域 min/max 钳位 (防振铃), 星点
++    /// 展宽更小。仅作用于图像本体的 warp, 门控/标志平面仍用双线性。
++    /// spec: interp_cubic=1。
++    pub interp_cubic: bool,
++    /// 彩噪: 色度金字塔收缩档位 (0 = 标准/现行, 1..3 渐强; spec chroma_nr)。
++    pub chroma_nr: i32,
++    /// 彩噪: 单通道彩点抑制 (spec chroma_despeckle=1), 默认关。
++    pub chroma_despeckle: bool,
++    /// 帧质量 (见 quality.rs): 自动剔除云遮/失焦/抖动帧 (spec q_reject=1)。
++    pub quality_reject: bool,
++    /// 帧质量: 按锐度×星点覆盖对帧加权 (spec q_weight=1)。
++    pub quality_weight: bool,
++    /// 逐帧天空背景归一化: 加性对齐到参考帧 (spec norm_bg=1)。
++    pub normalize_bg: bool,
+ }
+ 
+ impl Default for LinOptions {
+@@ -102,6 +118,12 @@
+             threads: 0,
+             threads_decode: 0,
+             selfcheck: true,
++            interp_cubic: false,
++            chroma_nr: 0,
++            chroma_despeckle: false,
++            quality_reject: false,
++            quality_weight: false,
++            normalize_bg: false,
+         }
+     }
+ }
+@@ -238,6 +260,7 @@
+     pub median_residual: f64,
+     pub raw: bool,
+     pub transform: Option<Transform>,
++    pub quality: FrameQuality,
+ }
+ 
+ impl FrameInfo {
+@@ -286,6 +309,8 @@
+     pub store_peak_bytes: i64,
+     /// v3.1.4: 堆栈域色度收缩调整过的像素数 (R 通道 |ΔC|>1e-5 计数)。
+     pub chroma_managed_px: i64,
++    /// 单通道彩点抑制改写的 (像素,通道) 数 (0 = 未开启或无命中)。
++    pub chroma_despeckled: i64,
+     /// v3.1.4: 逐帧色度归一化实际应用的帧数 (参考帧不计)。
+     pub chroma_frames: i32,
+     /// v3.1.4-diag: 分阶段计时 (秒)。只读 Instant 打点, 不参与任何
+@@ -357,6 +382,7 @@
+             fp_flagged: 0,
+             store_peak_bytes: 0,
+             chroma_managed_px: 0,
++            chroma_despeckled: 0,
+             chroma_frames: 0,
+             phase_decode: 0.0,
+             phase_detect: 0.0,
+@@ -895,6 +921,8 @@
+     pub cgw: i32,
+     pub cgh: i32,
+     pub ccell: f64,
++    /// 帧质量: QG_X×QG_Y 格每通道线性背景中位数 (quality::QG_*), 取走后为空。
++    pub cells: Vec<[f32; 3]>,
+ }
+ 
+ pub struct ProxyBuilder {
+@@ -1066,6 +1094,45 @@
+                 }
+             }
+         }
++        // 帧质量: 格背景中位数 (x/y 步长 2 抽样, 抗星点)
++        let mut cells = vec![[0f32; 3]; (quality::QG_X * quality::QG_Y) as usize];
++        {
++            let mut buf: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
++            for gy in 0..quality::QG_Y {
++                for gx in 0..quality::QG_X {
++                    let x0 = gx * self.pw / quality::QG_X;
++                    let x1 = (gx + 1) * self.pw / quality::QG_X;
++                    let y0 = gy * self.ph / quality::QG_Y;
++                    let y1 = (gy + 1) * self.ph / quality::QG_Y;
++                    for b in buf.iter_mut() {
++                        b.clear();
++                    }
++                    let mut yy = y0;
++                    while yy < y1 {
++                        let mut xx = x0;
++                        while xx < x1 {
++                            let j = (yy * self.pw + xx) as usize;
++                            if self.acc_w[j] > 0.0 {
++                                let inv = 1.0 / self.acc_w[j];
++                                buf[0].push(self.acc_r[j] * inv);
++                                buf[1].push(self.acc_g[j] * inv);
++                                buf[2].push(self.acc_b[j] * inv);
++                            }
++                            xx += 2;
++                        }
++                        yy += 2;
++                    }
++                    let k = (gy * quality::QG_X + gx) as usize;
++                    for c in 0..3 {
++                        if !buf[c].is_empty() {
++                            let mid = buf[c].len() / 2;
++                            buf[c].select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
++                            cells[k][c] = buf[c][mid];
++                        }
++                    }
++                }
++            }
++        }
+         Proxy {
+             gray,
+             pw: self.pw,
+@@ -1077,6 +1144,7 @@
+             cgw,
+             cgh,
+             ccell: cpx as f64 * kx,
++            cells,
+         }
+     }
+ }
+@@ -1129,6 +1197,10 @@
+     /// v3.1.4: 逐帧低频色度归一化的校正格 (参考系坐标, 两通道
+     /// (R−G, B−G) 差面, 已平滑+鲁棒钳制); 累加 warp 后逐像素扣减。
+     pub chroma_corr: Option<[Vec<f32>; 2]>,
++    /// 帧质量权重 (默认 1.0, 乘在每像素累加权重上; 1.0 时与基线逐位一致)。
++    pub qw: f32,
++    /// 逐帧逐通道加性背景偏移 (线性域, 默认 0)。
++    pub off: [f32; 3],
+ }
+ 
+ fn gate_grid(plan: &mut LPlan, w: i32, h: i32) -> &skymask::GateGrid {
+@@ -1826,6 +1898,7 @@
+     h: i32,
+ ) -> LRes<()> {
+     let purity = opt.purity;
++    let cubic = opt.interp_cubic;
+     let meteor = acc.p_max_r >= 0;
+     // 修复 #5: 有 flagged 平面时, max 累加对 flagged 源足迹否决注入
+     let fp = meteor && acc.p_fp_flag >= 0;
+@@ -1930,7 +2003,7 @@
+                             None
+                         };
+                         for j in 0..bn {
+-                            let wgt = gate.as_ref().map_or(1.0, |g| g[j]);
++                            let wgt = gate.as_ref().map_or(1.0, |g| g[j]) * plan.qw;
+                             if wgt <= 0.0 {
+                                 continue;
+                             }
+@@ -1966,18 +2039,11 @@
+                         let mut s_g = vec![0f32; sn];
+                         let mut s_b = vec![0f32; sn];
+                         s.read_band(sy0, sy1, &mut s_r, &mut s_g, &mut s_b)?;
+-                        let mut wr = warp_band_sub_f(
+-                            &s_r,
+-                            Some(&s_g),
+-                            Some(&s_b),
+-                            sy0,
+-                            w,
+-                            h,
+-                            tf,
+-                            FEATHER_PX,
+-                            y0,
+-                            y1,
+-                        );
++                        let mut wr = if cubic {
++                            warp_band_sub_f_cubic(&s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1)
++                        } else {
++                            warp_band_sub_f(&s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1)
++                        };
+                         // v3.1.4: 逐帧低频色度归一化 (warp 后、累加前扣减)
+                         if let Some(corr) = &plan.chroma_corr {
+                             if let Some(bp) = wr.b.as_mut() {
+@@ -1994,6 +2060,22 @@
+                                 );
+                             }
+                         }
++                        // 帧质量: 逐帧天空背景归一化 (加性, 线性域; 参考帧偏移恒为 0)
++                        if plan.off != [0.0f32; 3] {
++                            for v in wr.r.iter_mut() {
++                                *v += plan.off[0];
++                            }
++                            if let Some(gp) = wr.g.as_mut() {
++                                for v in gp.iter_mut() {
++                                    *v += plan.off[1];
++                                }
++                            }
++                            if let Some(bp) = wr.b.as_mut() {
++                                for v in bp.iter_mut() {
++                                    *v += plan.off[2];
++                                }
++                            }
++                        }
+                         let gw = gg.map(|g| {
+                             let mut gate = vec![0f32; sn];
+                             skymask::gate_band_from_grid(g, w, h, sy0, sy1, &mut gate);
+@@ -2009,7 +2091,7 @@
+                         let wr_g = wr.g.as_ref().unwrap();
+                         let wr_b = wr.b.as_ref().unwrap();
+                         for j in 0..bn {
+-                            let mut wgt = wr.weight[j];
++                            let mut wgt = wr.weight[j] * plan.qw;
+                             if wgt <= 0.0 {
+                                 continue;
+                             }
+@@ -2217,6 +2299,7 @@
+     let (p_mean_r, p_mean_g, p_mean_b, p_sig) =
+         (acc.p_mean_r, acc.p_mean_g, acc.p_mean_b, acc.p_sig);
+     let (cgw, cgh, ccell) = (acc.chroma_gw, acc.chroma_gh, acc.chroma_cell);
++    let cubic = opt.interp_cubic;
+     let st_ref: &BandStore = store;
+     let n_bands = (h + BAND_B - 1) / BAND_B;
+     let job = |bi: usize, s: &mut dyn LinearSource| -> LRes<f64> {
+@@ -2251,7 +2334,7 @@
+                         gv
+                     });
+                     for j in 0..bn {
+-                        let wgt = gate.as_ref().map_or(1.0, |g| g[j]);
++                        let wgt = gate.as_ref().map_or(1.0, |g| g[j]) * plan.qw;
+                         if wgt <= 0.0 {
+                             continue;
+                         }
+@@ -2277,18 +2360,11 @@
+                     let mut s_g = vec![0f32; sn];
+                     let mut s_b = vec![0f32; sn];
+                     s.read_band(sy0, sy1, &mut s_r, &mut s_g, &mut s_b)?;
+-                    let mut wr = warp_band_sub_f(
+-                        &s_r,
+-                        Some(&s_g),
+-                        Some(&s_b),
+-                        sy0,
+-                        w,
+-                        h,
+-                        tf,
+-                        FEATHER_PX,
+-                        y0,
+-                        y1,
+-                    );
++                    let mut wr = if cubic {
++                        warp_band_sub_f_cubic(&s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1)
++                    } else {
++                        warp_band_sub_f(&s_r, Some(&s_g), Some(&s_b), sy0, w, h, tf, FEATHER_PX, y0, y1)
++                    };
+                     // v3.1.4: 与 pass A 相同的逐帧色度归一化
+                     if let Some(corr) = &plan.chroma_corr {
+                         if let Some(bp) = wr.b.as_mut() {
+@@ -2305,6 +2381,22 @@
+                             );
+                         }
+                     }
++                    // 帧质量: 逐帧天空背景归一化 (加性, 线性域; 参考帧偏移恒为 0)
++                    if plan.off != [0.0f32; 3] {
++                        for v in wr.r.iter_mut() {
++                            *v += plan.off[0];
++                        }
++                        if let Some(gp) = wr.g.as_mut() {
++                            for v in gp.iter_mut() {
++                                *v += plan.off[1];
++                            }
++                        }
++                        if let Some(bp) = wr.b.as_mut() {
++                            for v in bp.iter_mut() {
++                                *v += plan.off[2];
++                            }
++                        }
++                    }
+                     let gw = gg.map(|g| {
+                         let mut gate = vec![0f32; sn];
+                         skymask::gate_band_from_grid(g, w, h, sy0, sy1, &mut gate);
+@@ -2313,7 +2405,7 @@
+                     let wr_g = wr.g.as_ref().unwrap();
+                     let wr_b = wr.b.as_ref().unwrap();
+                     for j in 0..bn {
+-                        let mut wgt = wr.weight[j];
++                        let mut wgt = wr.weight[j] * plan.qw;
+                         if wgt <= 0.0 {
+                             continue;
+                         }
+@@ -3056,6 +3148,7 @@
+             raw: bool,
+             dec: f64,
+             det: f64,
++            q: FrameQuality,
+         }
+         if fp_on {
+             fp_shared = Some(FpShared::new((w * h) as usize));
+@@ -3121,6 +3214,8 @@
+             let geom = (proxy.cgw, proxy.cgh, proxy.ccell);
+             let expo = proxy.expo;
+             let det = detect(&proxy.gray, proxy.pw, proxy.ph, DEFAULT_THRESHOLD_COEFF);
++            let q_cells = std::mem::take(&mut proxy.cells);
++            let fq = quality::measure(&proxy.gray, proxy.pw, proxy.ph, q_cells, &det.stars, det.sigma_robust);
+             let stars = scale_stars(&det.stars, proxy.kx, proxy.ky);
+             let det_secs = t_det.elapsed().as_secs_f64();
+             *slots_ref[i].lock().unwrap() = Some(DetSlot {
+@@ -3132,6 +3227,7 @@
+                 raw: s.is_raw(idx),
+                 dec,
+                 det: det_secs,
++                q: fq,
+             });
+             Ok(0.0)
+         };
+@@ -3169,6 +3265,7 @@
+             fi.star_count = stars.len() as i32;
+             fi.level = slot.level;
+             fi.raw = slot.raw;
++            fi.quality = slot.q;
+             infos.push(fi);
+             if i == 0 {
+                 if landscape {
+@@ -3273,11 +3370,14 @@
+             ref_expo = proxy.expo;
+         }
+         let det = detect(&proxy.gray, proxy.pw, proxy.ph, DEFAULT_THRESHOLD_COEFF);
++        let q_cells = std::mem::take(&mut proxy.cells);
++        let fq = quality::measure(&proxy.gray, proxy.pw, proxy.ph, q_cells, &det.stars, det.sigma_robust);
+         let stars = scale_stars(&det.stars, proxy.kx, proxy.ky);
+         let mut fi = FrameInfo::new(i);
+         fi.star_count = stars.len() as i32;
+         fi.level = det.level;
+         fi.raw = src.is_raw(i);
++        fi.quality = fq;
+         infos.push(fi);
+         if i == 0 {
+             if stars.len() < 20 {
+@@ -3329,6 +3429,32 @@
+         });
+     }
+ 
++    // ---- 帧质量评估 (默认只读报告; 剔帧/加权/背景归一化各自开关) ----
++    let qplan = {
++        let quals: Vec<FrameQuality> = infos.iter().map(|f| f.quality.clone()).collect();
++        let mut sky_cells: Vec<bool> = Vec::with_capacity((quality::QG_X * quality::QG_Y) as usize);
++        for gy in 0..quality::QG_Y {
++            for gx in 0..quality::QG_X {
++                let cx = ((gx as f32) + 0.5) * (w as f32) / (quality::QG_X as f32);
++                let cy_bottom = ((gy + 1) as f32) * (h as f32) / (quality::QG_Y as f32);
++                sky_cells.push(match &model {
++                    Some(m) => m.is_sky_star(cx, cy_bottom, -20.0),
++                    None => true,
++                });
++            }
++        }
++        let proxy_scale = (2048.0 / w as f64).min(2048.0 / h as f64).min(1.0);
++        let fwhm_scale = (1.0 / proxy_scale) as f32;
++        let qo = QOptions {
++            reject: opt.quality_reject,
++            weight: opt.quality_weight,
++            normalize: opt.normalize_bg,
++        };
++        quality::plan(&quals, &sky_cells, &qo, fwhm_scale, &|i| frame_name(i, opt))
++    };
++    sum.push_str(&qplan.note);
++    let q_rejected: HashSet<i32> = qplan.rejected.iter().map(|(i, _)| *i).collect();
++
+     // ---- 对齐相位 ----
+     let t_align_start = std::time::Instant::now();
+     report(prog, 1, n, "正在对齐星点…");
+@@ -3338,6 +3464,7 @@
+         tf: None,
+     }];
+     let mut pendings: Vec<LPending> = (1..n)
++        .filter(|i| !q_rejected.contains(i))
+         .map(|i| LPending {
+             index: i,
+             align_stars: align_stars_list[i as usize].clone(),
+@@ -3353,6 +3480,8 @@
+         gate_stars: ref_stars.clone(),
+         gate_grid: None,
+         chroma_corr: None,
++        qw: 1.0,
++        off: [0.0; 3],
+     }];
+     let mut failed: Vec<i32> = Vec::new();
+     let mut progress_made = true;
+@@ -3371,6 +3500,8 @@
+                         gate_stars: all_stars[p.index as usize].clone(),
+                         gate_grid: none_gate(),
+                         chroma_corr: None,
++                        qw: 1.0,
++                        off: [0.0; 3],
+                     });
+                     anchors.push(LAnchor {
+                         index: p.index,
+@@ -3398,6 +3529,10 @@
+         infos[p.index as usize].ok = false;
+         r.skipped_indices.push(p.index);
+     }
++    for (qi, _) in &qplan.rejected {
++        infos[*qi as usize].ok = false;
++        r.skipped_indices.push(*qi);
++    }
+     {
+         let ref_fi = &mut infos[0];
+         ref_fi.ok = true;
+@@ -3408,6 +3543,13 @@
+     r.skipped_frames = n - r.valid_frames;
+     r.mask_model = if landscape { model.clone() } else { None };
+     r.mw_level = opt.mw_enhance;
++    for p in plans.iter_mut() {
++        let k = p.index as usize;
++        if k < qplan.qw.len() {
++            p.qw = qplan.qw[k];
++            p.off = qplan.off[k];
++        }
++    }
+     plans.sort_by_key(|p| p.index);
+     let failed_indices: Vec<i32> = pendings.iter().map(|p| p.index).collect();
+ 
+@@ -3892,7 +4034,7 @@
+             }
+         }
+         let t_ch = std::time::Instant::now();
+-        let cs = posts::chroma_manage_s(store, p_img, &ref_stars, w, h, p_exempt, par_threads(opt))?;
++        let cs = posts::chroma_manage_s(store, p_img, &ref_stars, w, h, p_exempt, par_threads(opt), opt.chroma_nr)?;
+         t_chroma += t_ch.elapsed().as_secs_f64();
+         r.chroma_managed_px = cs.adjusted_px;
+         if let Some(dir) = &dump_dir {
+@@ -3920,6 +4062,12 @@
+         r.spike_cleaned = posts::clean_spikes_s(store, p_img, p_protect, w, h)?;
+         t_spike += t_sp.elapsed().as_secs_f64();
+     }
++    // 彩噪: 单通道彩点抑制 (在色度收缩与尖峰清理之后, 调性映射之前)
++    if opt.chroma_despeckle {
++        let t_cd = std::time::Instant::now();
++        r.chroma_despeckled = posts::chroma_despeckle_s(store, p_img, &ref_stars, w, h, 3.5)?;
++        t_chroma += t_cd.elapsed().as_secs_f64();
++    }
+     store.free_plane(p_protect);
+     p_protect = -1;
+     let _ = p_protect;
+@@ -4048,6 +4196,17 @@
+         sum.push_str(&meteor_summary(&changed));
+     }
+     sum.push_str(&purity_summary(opt, acc.clip_applied, acc.valid));
++    if opt.chroma_nr > 0 || opt.chroma_despeckle {
++        sum.push_str(&format!(
++            "彩噪抑制: 色度收缩档位 {}{}\n",
++            opt.chroma_nr,
++            if opt.chroma_despeckle {
++                format!(" · 彩点抑制已执行 (改写 {} 处)", r.chroma_despeckled)
++            } else {
++                String::new()
++            }
++        ));
++    }
+     if !landscape && opt.purity && opt.sky_flatten && flat_corr > 0.0 {
+         sum.push_str(&format!("背景拉平: 已执行 (粗网格校正峰值 {:.0}%)\n", flat_corr * 100.0));
+     }
+diff -ruN -x '*.patch' orig/starfield-v34-source/rust/src/posts.rs src/starfield-v36-source/rust/src/posts.rs
+--- orig/starfield-v34-source/rust/src/posts.rs	2026-11-24 16:05:34.000000000 +0000
++++ src/starfield-v36-source/rust/src/posts.rs	2026-11-27 10:17:44.873863266 +0000
+@@ -3506,6 +3506,169 @@
+     pub adjusted_px: i64,
+ }
+ 
++/// 色度金字塔收缩增益表 (σ = 1.5/3/6/12/24 + 基底)。增益 = 该尺度色度
++/// 保留比例; 0 档为现行定版值 (F1f/simE), 1..3 档整体下调, 其中 σ≥12 的
++/// 大尺度两带与基底下调最多: 该两带只改"色斑"(M2 mottle, σ4–32 的 R−G/B−G
++/// 起伏), 下调越多越接近"背景色度中性化", 代价是弱化真实的大尺度色彩
++/// 变化 (银河尘埃带偏红等)。预设值为按增益比例的推算起点, 需用 selfcheck
++/// 的 mottle / chroma_hf 实测挑档, 不是已验证最优。
++pub fn chroma_gains(level: i32) -> [f32; 5] {
++    match level {
++        1 => [0.03, 0.12, 0.38, 0.72, 0.74],
++        2 => [0.02, 0.09, 0.30, 0.62, 0.64],
++        3 => [0.02, 0.06, 0.22, 0.50, 0.52],
++        _ => [0.03, 0.15, 0.45, 0.80, 0.82],
++    }
++}
++
++/// 单通道彩点抑制 (线性域, 色度收缩与尖峰清理之后)。
++/// 判据与 selfcheck M1 彩点同口径: 通道 c 的 σ1.2 高通 hp_c 超过
++/// k·σ_c, 且 hp_c > 2·max(其余两通道高通), 且亮度高通 < 8σ_lum
++/// (非发光源)。命中像素只把该通道的"超出部分"拉回到其余通道高通
++/// 的水平 (hp_c' = max(other, 0)), 其余通道与低频不动。参考星位置
++/// 3.5px 圆内整体跳过, 避免把暗弱红/蓝星的颜色抹掉。
++/// σ 按条带取中心行的稳健估计 (MAD), 地景模式下地面/天空噪声不同也能
++/// 各自适配。返回被改写的 (像素,通道) 数。
++pub fn chroma_despeckle_s(
++    st: &mut BandStore,
++    p_img: [i32; 3],
++    stars: &[Star],
++    w: i32,
++    h: i32,
++    k: f32,
++) -> PRes<i64> {
++    const BAND: i32 = 256;
++    const HALO: i32 = 5;
++    const SIGMA_HP: f64 = 1.2;
++    const STAR_R: f64 = 3.5;
++    const LUM_K: f32 = 8.0;
++    let wu = w as usize;
++    let mut changed = 0i64;
++
++    // 稳健 σ: 中心行、x 步长 3 抽样的 1.4826·MAD
++    fn rsig_rows(v: &[f32], w: usize, r0: usize, r1: usize) -> f32 {
++        let mut s: Vec<f32> = Vec::new();
++        for y in r0..r1 {
++            let mut x = 0usize;
++            while x < w {
++                s.push(v[y * w + x]);
++                x += 3;
++            }
++        }
++        if s.is_empty() {
++            return 0.0;
++        }
++        s.sort_by(|a, b| a.total_cmp(b));
++        let med = s[s.len() / 2];
++        let mut d: Vec<f32> = s.iter().map(|x| (x - med).abs()).collect();
++        d.sort_by(|a, b| a.total_cmp(b));
++        1.4826 * d[d.len() / 2]
++    }
++
++    for y0 in (0..h).step_by(BAND as usize) {
++        let y1 = (y0 + BAND).min(h);
++        let sy0 = (y0 - HALO).max(0);
++        let sy1 = (y1 + HALO).min(h);
++        let sh = sy1 - sy0;
++        let sn = (sh * w) as usize;
++        let mut ch: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
++        for c in 0..3 {
++            ch[c] = band_f(st, p_img[c], w, sy0, sh)?;
++        }
++        let mut hp: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
++        for c in 0..3 {
++            let g = gauss_blur_sep(&ch[c], w, sh, SIGMA_HP);
++            let mut v = vec![0f32; sn];
++            for j in 0..sn {
++                v[j] = ch[c][j] - g[j];
++            }
++            hp[c] = v;
++        }
++        let mut lumhp = vec![0f32; sn];
++        for j in 0..sn {
++            lumhp[j] = 0.299 * hp[0][j] + 0.587 * hp[1][j] + 0.114 * hp[2][j];
++        }
++        let r0 = (y0 - sy0) as usize;
++        let r1 = (y1 - sy0) as usize;
++        let sig = [
++            rsig_rows(&hp[0], wu, r0, r1),
++            rsig_rows(&hp[1], wu, r0, r1),
++            rsig_rows(&hp[2], wu, r0, r1),
++        ];
++        let sig_l = rsig_rows(&lumhp, wu, r0, r1);
++        if sig[0] <= 0.0 && sig[1] <= 0.0 && sig[2] <= 0.0 {
++            continue;
++        }
++        // 参考星保护盘
++        let mut prot = vec![false; sn];
++        for s in stars {
++            let cx = s.x as f64;
++            let cy = s.y as f64;
++            let ya = ((cy - STAR_R).floor() as i32).max(sy0);
++            let yb = ((cy + STAR_R).ceil() as i32).min(sy1 - 1);
++            if yb < ya {
++                continue;
++            }
++            let xa = ((cx - STAR_R).floor() as i32).max(0);
++            let xb = ((cx + STAR_R).ceil() as i32).min(w - 1);
++            for yy in ya..=yb {
++                let dy = yy as f64 - cy;
++                let row = ((yy - sy0) * w) as usize;
++                for xx in xa..=xb {
++                    let dx = xx as f64 - cx;
++                    if dx * dx + dy * dy <= STAR_R * STAR_R {
++                        prot[row + xx as usize] = true;
++                    }
++                }
++            }
++        }
++        let rows = y1 - y0;
++        let off = ((y0 - sy0) * w) as usize;
++        let cnt = (rows * w) as usize;
++        let mut out: [Vec<f32>; 3] = [
++            ch[0][off..off + cnt].to_vec(),
++            ch[1][off..off + cnt].to_vec(),
++            ch[2][off..off + cnt].to_vec(),
++        ];
++        let mut dirty = false;
++        for y in y0..y1 {
++            let sbase = ((y - sy0) * w) as usize;
++            let obase = ((y - y0) * w) as usize;
++            for x in 0..wu {
++                let sj = sbase + x;
++                if prot[sj] {
++                    continue;
++                }
++                if sig_l > 0.0 && lumhp[sj] >= LUM_K * sig_l {
++                    continue;
++                }
++                for c in 0..3 {
++                    if sig[c] <= 0.0 {
++                        continue;
++                    }
++                    let hc = hp[c][sj];
++                    if hc <= k * sig[c] {
++                        continue;
++                    }
++                    let other = hp[(c + 1) % 3][sj].max(hp[(c + 2) % 3][sj]);
++                    if hc > 2.0 * other {
++                        let target = other.max(0.0);
++                        out[c][obase + x] = ch[c][sj] - (hc - target);
++                        changed += 1;
++                        dirty = true;
++                    }
++                }
++            }
++        }
++        if dirty {
++            for c in 0..3 {
++                st.write_band_f(p_img[c], y0, &out[c], rows)?;
++            }
++        }
++    }
++    Ok(changed)
++}
++
+ /// 背景色度治理 (BGNOISE 诊断 §4 立项, 成品域实验 F1f/simE 定版带表):
+ /// 对 R−G、B−G 两个色度场做 5 级高斯金字塔收缩, 只改 R/B 平面,
+ /// G 与亮度结构零改动。带增益 [0.03, 0.15, 0.45, 0.80, 0.82]
+@@ -3532,9 +3695,10 @@
+     y0: i32,
+     y1: i32,
+     count: bool,
++    gains: &[f32; 5],
+ ) -> i64 {
+-    const GAINS: [f32; 5] = [0.03, 0.15, 0.45, 0.80, 0.82];
+-    const BASE_GAIN: f32 = 0.82;
++    let gn = *gains;
++    let base_gain: f32 = gn[4];
+     let wu = w as usize;
+     let mut adjusted = 0i64;
+     for y in y0..y1 {
+@@ -3545,12 +3709,12 @@
+                 continue;
+             }
+             let wv = wgt[j];
+-            let mut nc = dcc + (blurs[4][j] - dcc) * BASE_GAIN;
+-            nc += (c[j] - blurs[0][j]) * (GAINS[0] + (1.0 - GAINS[0]) * wv);
+-            nc += (blurs[0][j] - blurs[1][j]) * (GAINS[1] + (1.0 - GAINS[1]) * wv);
+-            nc += (blurs[1][j] - blurs[2][j]) * (GAINS[2] + (1.0 - GAINS[2]) * wv);
+-            nc += (blurs[2][j] - blurs[3][j]) * GAINS[3];
+-            nc += (blurs[3][j] - blurs[4][j]) * GAINS[4];
++            let mut nc = dcc + (blurs[4][j] - dcc) * base_gain;
++            nc += (c[j] - blurs[0][j]) * (gn[0] + (1.0 - gn[0]) * wv);
++            nc += (blurs[0][j] - blurs[1][j]) * (gn[1] + (1.0 - gn[1]) * wv);
++            nc += (blurs[1][j] - blurs[2][j]) * (gn[2] + (1.0 - gn[2]) * wv);
++            nc += (blurs[2][j] - blurs[3][j]) * gn[3];
++            nc += (blurs[3][j] - blurs[4][j]) * gn[4];
+             let d = nc - c[j];
+             chan[j] += d;
+             if count && d.abs() > 1e-5 {
+@@ -3569,7 +3733,9 @@
+     h: i32,
+     p_exempt: i32, // >=0: 该 F32 掩膜平面 <=0 的像素豁免 (地景冻结地面)
+     threads: usize, // v3.1.6 线四: 条带内并行 worker 数 (1 = 串行同路径)
++    nr_level: i32, // 彩噪收缩档位: 0 = 标准 (现行增益表, 逐字节不变), 1..3 = 渐强
+ ) -> PRes<ChromaStats> {
++    let gains = chroma_gains(nr_level);
+     const STRIP: i32 = 256;
+     const HALO: i32 = 96;
+     const SIGMAS: [f64; 5] = [1.5, 3.0, 6.0, 12.0, 24.0];
+@@ -3747,11 +3913,11 @@
+             let (mut br_m, mut bb_m) = (std::mem::take(&mut br), std::mem::take(&mut bb));
+             let (adj_r, adj_b) = std::thread::scope(|sc| {
+                 let h1 = sc.spawn(move || {
+-                    let a = chroma_apply(&mut br_m, cr_ref, br_ref, dc[0], wgt_ref, ex_ref, has_ex, w, sy0, y0, y1, true);
++                    let a = chroma_apply(&mut br_m, cr_ref, br_ref, dc[0], wgt_ref, ex_ref, has_ex, w, sy0, y0, y1, true, &gains);
+                     (a, br_m)
+                 });
+                 let h2 = sc.spawn(move || {
+-                    let a = chroma_apply(&mut bb_m, cb_ref, bb_ref, dc[1], wgt_ref, ex_ref, has_ex, w, sy0, y0, y1, false);
++                    let a = chroma_apply(&mut bb_m, cb_ref, bb_ref, dc[1], wgt_ref, ex_ref, has_ex, w, sy0, y0, y1, false, &gains);
+                     (a, bb_m)
+                 });
+                 (h1.join().unwrap(), h2.join().unwrap())
+@@ -3760,8 +3926,8 @@
+             br = adj_r.1;
+             bb = adj_b.1;
+         } else {
+-            adjusted += chroma_apply(&mut br, &c_r, &blurs_r, dc[0], &wgt, &ex, has_ex, w, sy0, y0, y1, true);
+-            let _ = chroma_apply(&mut bb, &c_b, &blurs_b, dc[1], &wgt, &ex, has_ex, w, sy0, y0, y1, false);
++            adjusted += chroma_apply(&mut br, &c_r, &blurs_r, dc[0], &wgt, &ex, has_ex, w, sy0, y0, y1, true, &gains);
++            let _ = chroma_apply(&mut bb, &c_b, &blurs_b, dc[1], &wgt, &ex, has_ex, w, sy0, y0, y1, false, &gains);
+         }
+         let rows = y1 - y0;
+         let off = ((y0 - sy0) * w) as usize;
+@@ -3773,3 +3939,21 @@
+         adjusted_px: adjusted,
+     })
+ }
++
++#[cfg(test)]
++mod chroma_nr_tests {
++    use super::*;
++
++    #[test]
++    fn gains_level0_is_baseline_and_levels_are_monotone() {
++        assert_eq!(chroma_gains(0), [0.03, 0.15, 0.45, 0.80, 0.82]);
++        assert_eq!(chroma_gains(-5), chroma_gains(0));
++        assert_eq!(chroma_gains(99), chroma_gains(0));
++        for lv in 1..=3 {
++            let (a, b) = (chroma_gains(lv - 1), chroma_gains(lv));
++            for k in 0..5 {
++                assert!(b[k] <= a[k] + 1e-9, "level {} band {} not tighter", lv, k);
++            }
++        }
++    }
++}
+diff -ruN -x '*.patch' orig/starfield-v34-source/rust/src/quality.rs src/starfield-v36-source/rust/src/quality.rs
+--- orig/starfield-v34-source/rust/src/quality.rs	1970-01-01 00:00:00.000000000 +0000
++++ src/starfield-v36-source/rust/src/quality.rs	2026-11-28 00:44:26.623364519 +0000
+@@ -0,0 +1,382 @@
++//! 帧质量评估 / 逐帧背景归一化 / 自动剔帧 / 质量权重 (纯函数, 不碰 BandStore)。
++//!
++//! 数据来源: 检测相位里每帧的代理图 (`Proxy`)。检测相位本来就要读整帧并
++//! 建代理, 这里只多做几项 O(代理像素) 的统计, 不增加解码次数。
++//!
++//! 度量:
++//! - `stars`  : 检测到的星点数 (云遮/失焦时骤降)
++//! - `fwhm`   : 亮星二阶矩宽度中位数 (代理分辨率 px; 抖动/失焦时变大)
++//! - `noise`  : 检测器稳健 σ (代理灰度域, 仅供报告)
++//! - `cells`  : QG_X×QG_Y 格、每格每通道的线性背景中位数 (抗星点), 供背景归一化
++//!
++//! 全部决策逻辑 (剔帧阈值、权重、偏移) 集中在 `plan`, 便于单测与调参。
++
++use crate::detector::Star;
++
++pub const QG_X: i32 = 16;
++pub const QG_Y: i32 = 12;
++
++#[derive(Clone, Debug, Default)]
++pub struct FrameQuality {
++    pub stars: i32,
++    pub fwhm: f32,
++    pub noise: f32,
++    pub cells: Vec<[f32; 3]>,
++}
++
++fn median_f32(v: &mut [f32]) -> f32 {
++    if v.is_empty() {
++        return 0.0;
++    }
++    let mid = v.len() / 2;
++    v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
++    v[mid]
++}
++
++/// 亮星二阶矩宽度的中位数 (FWHM = 2.3548σ), 代理分辨率 px。
++/// 有效样本 < 8 时返回 0 (表示无法估计)。
++pub fn measure_fwhm(gray: &[f32], pw: i32, ph: i32, stars: &[Star]) -> f32 {
++    // 窗口必须足够大: 9x9 (HALF=4) 时, σ 从 1.5 变到 2.8 的估计值只涨约 1.5 倍
++    // (截断压缩), 剔帧的宽度比阈值会几乎触发不了; 13x13 把压缩降到约 6%。
++    const HALF: i32 = 6; // 13x13 窗
++    const RING: i32 = 8; // 背景环 (切比雪夫距离)
++    if pw < 16 || ph < 16 || gray.len() < (pw * ph) as usize {
++        return 0.0;
++    }
++    let mut order: Vec<usize> = (0..stars.len()).collect();
++    order.sort_by(|&a, &b| stars[b].value.total_cmp(&stars[a].value));
++    let mut widths: Vec<f32> = Vec::new();
++    for &si in order.iter() {
++        if widths.len() >= 80 {
++            break;
++        }
++        let s = &stars[si];
++        let ix = s.x.round() as i32;
++        let iy = s.y.round() as i32;
++        if ix < RING || iy < RING || ix >= pw - RING - 1 || iy >= ph - RING - 1 {
++            continue;
++        }
++        if s.peak >= 250.0 {
++            continue; // 饱和 (代理灰度钳在 255)
++        }
++        // 背景: 环上像素中位
++        let mut ring: Vec<f32> = Vec::with_capacity(48);
++        for dy in -RING..=RING {
++            for dx in -RING..=RING {
++                if dx.abs().max(dy.abs()) == RING {
++                    ring.push(gray[((iy + dy) * pw + (ix + dx)) as usize]);
++                }
++            }
++        }
++        let bg = median_f32(&mut ring);
++        // 局部质心
++        let (mut sw, mut sx, mut sy) = (0f64, 0f64, 0f64);
++        for dy in -HALF..=HALF {
++            for dx in -HALF..=HALF {
++                let v = (gray[((iy + dy) * pw + (ix + dx)) as usize] - bg).max(0.0) as f64;
++                sw += v;
++                sx += v * (dx as f64);
++                sy += v * (dy as f64);
++            }
++        }
++        if sw <= 1e-6 {
++            continue;
++        }
++        let (cx, cy) = (sx / sw, sy / sw);
++        let mut m2 = 0f64;
++        for dy in -HALF..=HALF {
++            for dx in -HALF..=HALF {
++                let v = (gray[((iy + dy) * pw + (ix + dx)) as usize] - bg).max(0.0) as f64;
++                let rx = dx as f64 - cx;
++                let ry = dy as f64 - cy;
++                m2 += v * (rx * rx + ry * ry);
++            }
++        }
++        let sigma = (m2 / sw / 2.0).sqrt();
++        if sigma.is_finite() && sigma > 0.0 {
++            widths.push((2.3548 * sigma) as f32);
++        }
++    }
++    if widths.len() < 8 {
++        return 0.0;
++    }
++    median_f32(&mut widths)
++}
++
++/// 由代理灰度/星表/格背景组装一帧的质量度量。
++pub fn measure(
++    gray: &[f32],
++    pw: i32,
++    ph: i32,
++    cells: Vec<[f32; 3]>,
++    stars: &[Star],
++    sigma: f32,
++) -> FrameQuality {
++    FrameQuality {
++        stars: stars.len() as i32,
++        fwhm: measure_fwhm(gray, pw, ph, stars),
++        noise: sigma,
++        cells,
++    }
++}
++
++#[derive(Clone, Copy, Debug, Default)]
++pub struct QOptions {
++    pub reject: bool,
++    pub weight: bool,
++    pub normalize: bool,
++}
++
++#[derive(Clone, Debug, Default)]
++pub struct QPlan {
++    /// 被剔除的帧 (索引, 原因)
++    pub rejected: Vec<(i32, String)>,
++    /// 逐帧权重 (默认 1.0)
++    pub qw: Vec<f32>,
++    /// 逐帧逐通道加性偏移 (线性域, 默认 0)
++    pub off: Vec<[f32; 3]>,
++    pub note: String,
++}
++
++const REJECT_STAR_RATIO: f32 = 0.35;
++// 估计器对宽度比仍有轻微压缩 (约 6%), 1.6 对应真实宽度约 1.7 倍; 经验值, 需实测校准。
++const REJECT_FWHM_RATIO: f32 = 1.6;
++const REJECT_MAX_FRAC: f32 = 0.25;
++const MIN_KEPT: usize = 3;
++const MIN_SKY_CELLS: usize = 8;
++const MAX_OFF_FRAC: f32 = 0.5;
++
++/// 制定质量方案。`fwhm_scale` 把代理 px 换算为全分辨率 px (仅用于报告);
++/// `sky_cells` 长度 QG_X*QG_Y, true = 该格属天空 (背景统计只用天空格)。
++pub fn plan(
++    q: &[FrameQuality],
++    sky_cells: &[bool],
++    o: &QOptions,
++    fwhm_scale: f32,
++    name: &dyn Fn(i32) -> String,
++) -> QPlan {
++    let n = q.len();
++    let mut p = QPlan {
++        rejected: Vec::new(),
++        qw: vec![1.0; n],
++        off: vec![[0.0; 3]; n],
++        note: String::new(),
++    };
++    if n == 0 {
++        return p;
++    }
++    let mut st: Vec<f32> = q.iter().map(|x| x.stars as f32).collect();
++    let med_stars = median_f32(&mut st).max(1.0);
++    let mut fw: Vec<f32> = q.iter().filter(|x| x.fwhm > 0.0).map(|x| x.fwhm).collect();
++    let med_fwhm = if fw.len() >= 3 { median_f32(&mut fw) } else { 0.0 };
++    let (smin, smax) = q.iter().fold((i32::MAX, 0), |a, x| (a.0.min(x.stars), a.1.max(x.stars)));
++    let (mut fmin, mut fmax) = (f32::MAX, 0f32);
++    for x in q.iter().filter(|x| x.fwhm > 0.0) {
++        fmin = fmin.min(x.fwhm);
++        fmax = fmax.max(x.fwhm);
++    }
++    p.note.push_str(&format!("帧质量: 星点数中位 {:.0} (范围 {}–{})", med_stars, smin, smax));
++    if med_fwhm > 0.0 {
++        p.note.push_str(&format!(
++            ", 星点宽度中位 {:.1}px (范围 {:.1}–{:.1})",
++            med_fwhm * fwhm_scale,
++            fmin * fwhm_scale,
++            fmax * fwhm_scale
++        ));
++    }
++    p.note.push('\n');
++
++    // 严重度与原因 (帧 0 为参考帧, 不参与剔除)
++    let mut sev: Vec<(f32, usize, String)> = Vec::new();
++    for i in 1..n {
++        let sr = q[i].stars as f32 / med_stars;
++        let fr = if med_fwhm > 0.0 && q[i].fwhm > 0.0 { q[i].fwhm / med_fwhm } else { 1.0 };
++        let mut why = String::new();
++        if sr < REJECT_STAR_RATIO {
++            why.push_str(&format!("星点数仅为中位数的 {:.0}% (疑似云遮/失焦)", sr * 100.0));
++        }
++        if fr > REJECT_FWHM_RATIO {
++            if !why.is_empty() {
++                why.push_str("; ");
++            }
++            why.push_str(&format!("星点宽度为中位数的 {:.1} 倍 (疑似抖动/失焦)", fr));
++        }
++        if !why.is_empty() {
++            let s = (1.0 / sr.max(0.01)).max(fr);
++            sev.push((s, i, why));
++        }
++    }
++    sev.sort_by(|a, b| b.0.total_cmp(&a.0));
++    if o.reject && n >= 4 {
++        let cap = ((n as f32) * REJECT_MAX_FRAC).floor() as usize;
++        let mut kept = n;
++        for (_, i, why) in sev.iter() {
++            if p.rejected.len() >= cap || kept <= MIN_KEPT {
++                break;
++            }
++            p.rejected.push((*i as i32, why.clone()));
++            kept -= 1;
++        }
++        p.rejected.sort_by_key(|(i, _)| *i);
++        if p.rejected.is_empty() {
++            p.note.push_str("自动剔帧: 已开启, 未发现劣质帧\n");
++        } else {
++            p.note.push_str(&format!("自动剔帧: 剔除 {} 张\n", p.rejected.len()));
++            for (i, why) in p.rejected.iter() {
++                p.note.push_str(&format!("  · {}: {}\n", name(*i), why));
++            }
++            if sev.len() > p.rejected.len() {
++                p.note.push_str(&format!(
++                    "  (另有 {} 张偏差较大但受 25% 上限保护未剔除)\n",
++                    sev.len() - p.rejected.len()
++                ));
++            }
++        }
++    } else if !sev.is_empty() {
++        p.note.push_str(&format!("疑似劣质帧 {} 张 (未开启自动剔帧): ", sev.len()));
++        for (k, (_, i, _)) in sev.iter().take(5).enumerate() {
++            if k > 0 {
++                p.note.push('、');
++            }
++            p.note.push_str(&name(*i as i32));
++        }
++        p.note.push('\n');
++    }
++
++    // 质量权重: 锐度 × 星点覆盖; 夹在 [0.4, 1.25]
++    if o.weight {
++        let (mut wmin, mut wmax) = (f32::MAX, 0f32);
++        for i in 0..n {
++            let sharp = if med_fwhm > 0.0 && q[i].fwhm > 0.0 {
++                (med_fwhm / q[i].fwhm).clamp(0.5, 1.5)
++            } else {
++                1.0
++            };
++            let sf = (q[i].stars as f32 / med_stars).clamp(0.0, 1.0).sqrt().max(0.5);
++            let w = (sharp * sf).clamp(0.4, 1.25);
++            p.qw[i] = w;
++            wmin = wmin.min(w);
++            wmax = wmax.max(w);
++        }
++        p.note.push_str(&format!("质量加权: 已开启 (权重范围 {:.2}–{:.2})\n", wmin, wmax));
++    }
++
++    // 逐帧背景归一化: 天空格、逐通道中位, 相对帧 0 的加性偏移
++    if o.normalize {
++        let sky: Vec<usize> = (0..sky_cells.len()).filter(|&k| sky_cells[k]).collect();
++        let ok = sky.len() >= MIN_SKY_CELLS && q.iter().all(|x| x.cells.len() == sky_cells.len());
++        if !ok {
++            p.note.push_str("背景归一化: 已开启但天空区域过小/数据缺失, 已跳过\n");
++        } else {
++            let bg_of = |i: usize| -> [f32; 3] {
++                let mut out = [0f32; 3];
++                for c in 0..3 {
++                    let mut v: Vec<f32> = sky.iter().map(|&k| q[i].cells[k][c]).collect();
++                    out[c] = median_f32(&mut v);
++                }
++                out
++            };
++            let bg0 = bg_of(0);
++            let mut max_frac = 0f32;
++            for i in 1..n {
++                let b = bg_of(i);
++                let mut off = [0f32; 3];
++                for c in 0..3 {
++                    let lim = MAX_OFF_FRAC * bg0[c].abs().max(1e-6);
++                    off[c] = (bg0[c] - b[c]).clamp(-lim, lim);
++                    max_frac = max_frac.max(off[c].abs() / bg0[c].abs().max(1e-6));
++                }
++                p.off[i] = off;
++            }
++            p.note.push_str(&format!(
++                "背景归一化: 已开启 (相对参考帧的最大背景偏移 {:.1}%)\n",
++                max_frac * 100.0
++            ));
++        }
++    }
++    p
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn fq(stars: i32, fwhm: f32, bg: f32) -> FrameQuality {
++        FrameQuality { stars, fwhm, noise: 1.0, cells: vec![[bg, bg, bg]; (QG_X * QG_Y) as usize] }
++    }
++
++    #[test]
++    fn rejects_cloudy_and_blurry_but_never_reference() {
++        let mut q: Vec<FrameQuality> = (0..10).map(|_| fq(100, 3.0, 0.02)).collect();
++        q[0] = fq(10, 9.0, 0.02); // 参考帧很差也不剔
++        q[4] = fq(20, 3.0, 0.02); // 云
++        q[7] = fq(100, 7.0, 0.02); // 糊
++        let o = QOptions { reject: true, weight: false, normalize: false };
++        let sky = vec![true; (QG_X * QG_Y) as usize];
++        let p = plan(&q, &sky, &o, 1.0, &|i| format!("#{}", i));
++        let ids: Vec<i32> = p.rejected.iter().map(|x| x.0).collect();
++        assert_eq!(ids, vec![4, 7]);
++    }
++
++    #[test]
++    fn reject_is_capped_and_keeps_minimum() {
++        let mut q: Vec<FrameQuality> = (0..4).map(|_| fq(100, 3.0, 0.02)).collect();
++        for i in 1..4 {
++            q[i] = fq(5, 3.0, 0.02);
++        }
++        let o = QOptions { reject: true, weight: false, normalize: false };
++        let sky = vec![true; (QG_X * QG_Y) as usize];
++        let p = plan(&q, &sky, &o, 1.0, &|i| format!("#{}", i));
++        assert!(p.rejected.len() <= 1); // 4 帧 * 25% = 1
++    }
++
++    #[test]
++    fn weights_are_one_when_off_and_bounded_when_on() {
++        let q: Vec<FrameQuality> = vec![fq(100, 3.0, 0.02), fq(100, 4.5, 0.02), fq(30, 3.0, 0.02), fq(100, 3.0, 0.02)];
++        let sky = vec![true; (QG_X * QG_Y) as usize];
++        let off = plan(&q, &sky, &QOptions::default(), 1.0, &|i| format!("#{}", i));
++        assert!(off.qw.iter().all(|&w| w == 1.0));
++        let on = plan(&q, &sky, &QOptions { reject: false, weight: true, normalize: false }, 1.0, &|i| format!("#{}", i));
++        assert!(on.qw.iter().all(|&w| (0.4..=1.25).contains(&w)));
++        assert!(on.qw[1] < on.qw[0]); // 糊的帧权重更低
++    }
++
++    #[test]
++    fn normalize_offsets_match_background_difference() {
++        let q = vec![fq(100, 3.0, 0.020), fq(100, 3.0, 0.026), fq(100, 3.0, 0.018)];
++        let sky = vec![true; (QG_X * QG_Y) as usize];
++        let o = QOptions { reject: false, weight: false, normalize: true };
++        let p = plan(&q, &sky, &o, 1.0, &|i| format!("#{}", i));
++        assert_eq!(p.off[0], [0.0; 3]);
++        assert!((p.off[1][0] + 0.006).abs() < 1e-6);
++        assert!((p.off[2][1] - 0.002).abs() < 1e-6);
++        // 天空格不足时跳过
++        let few = vec![false; (QG_X * QG_Y) as usize];
++        let p2 = plan(&q, &few, &o, 1.0, &|i| format!("#{}", i));
++        assert!(p2.off.iter().all(|v| *v == [0.0; 3]));
++    }
++
++    #[test]
++    fn fwhm_tracks_star_width() {
++        let (pw, ph) = (64, 64);
++        let mk = |sigma: f64| -> Vec<f32> {
++            let mut g = vec![10f32; (pw * ph) as usize];
++            for (cx, cy) in [(16, 16), (40, 16), (16, 40), (40, 40), (28, 28), (50, 50), (10, 50), (50, 10), (30, 50), (50, 30)] {
++                for y in 0..ph {
++                    for x in 0..pw {
++                        let r2 = ((x - cx) * (x - cx) + (y - cy) * (y - cy)) as f64;
++                        g[(y * pw + x) as usize] += (120.0 * (-r2 / (2.0 * sigma * sigma)).exp()) as f32;
++                    }
++                }
++            }
++            g
++        };
++        let stars: Vec<Star> = [(16, 16), (40, 16), (16, 40), (40, 40), (28, 28), (50, 50), (10, 50), (50, 10), (30, 50), (50, 30)]
++            .iter()
++            .map(|&(x, y)| Star { x: x as f32, y: y as f32, value: 100.0, peak: 130.0, area: 10 })
++            .collect();
++        let a = measure_fwhm(&mk(1.2), pw, ph, &stars);
++        let b = measure_fwhm(&mk(2.0), pw, ph, &stars);
++        assert!(a > 0.0 && b > a, "a={} b={}", a, b);
++    }
++}
+diff -ruN -x '*.patch' orig/starfield-v34-source/rust/src/writers.rs src/starfield-v36-source/rust/src/writers.rs
+--- orig/starfield-v34-source/rust/src/writers.rs	2026-11-24 16:05:34.000000000 +0000
++++ src/starfield-v36-source/rust/src/writers.rs	2026-11-27 10:32:28.313154815 +0000
+@@ -359,3 +359,154 @@
+     file.flush().map_err(|e| e.to_string())?;
+     Ok(())
+ }
++
++
++// ================= FITS 16 位 (线性, 供 Siril / PixInsight / DSS) =================
++// 布局: 单 HDU, BITPIX=16 + BZERO=32768 (无符号 16 位约定), NAXIS=3
++// (宽 × 高 × 3: R、G、B 三个平面顺序存放), 数据大端; FITS 规定首行为
++// 图像底边, 故各平面按自下而上写出, 软件打开后方向与原图一致。
++// 头与数据各自补齐到 2880 字节整块。
++
++fn fits_card(key: &str, val: &str) -> [u8; 80] {
++    let mut s = format!("{:<8}= {:>20}", key, val);
++    if s.len() > 80 {
++        s.truncate(80);
++    }
++    let mut out = [b' '; 80];
++    out[..s.len()].copy_from_slice(s.as_bytes());
++    out
++}
++
++fn fits_text_card(key: &str, text: &str) -> [u8; 80] {
++    let mut s = format!("{:<8}= '{:<8}'", key, text);
++    if s.len() > 80 {
++        s.truncate(80);
++    }
++    let mut out = [b' '; 80];
++    out[..s.len()].copy_from_slice(s.as_bytes());
++    out
++}
++
++fn fits_header(w: i32, h: i32) -> Vec<u8> {
++    let mut cards: Vec<[u8; 80]> = Vec::new();
++    cards.push(fits_card("SIMPLE", "T"));
++    cards.push(fits_card("BITPIX", "16"));
++    cards.push(fits_card("NAXIS", "3"));
++    cards.push(fits_card("NAXIS1", &w.to_string()));
++    cards.push(fits_card("NAXIS2", &h.to_string()));
++    cards.push(fits_card("NAXIS3", "3"));
++    cards.push(fits_card("BZERO", "32768"));
++    cards.push(fits_card("BSCALE", "1"));
++    cards.push(fits_text_card("CREATOR", "StarField"));
++    cards.push(fits_text_card("COLORSPC", "RGB"));
++    let mut end = [b' '; 80];
++    end[..3].copy_from_slice(b"END");
++    cards.push(end);
++    let mut out: Vec<u8> = Vec::with_capacity(cards.len() * 80 + 2880);
++    for c in &cards {
++        out.extend_from_slice(c);
++    }
++    while out.len() % 2880 != 0 {
++        out.push(b' ');
++    }
++    out
++}
++
++/// 从三个平面文件 (u16 LE) 写 FITS16。
++pub fn write_fits16_files(
++    paths: [std::path::PathBuf; 3],
++    w: i32,
++    h: i32,
++    path: &std::path::Path,
++) -> WRes<()> {
++    if w <= 0 || h <= 0 {
++        return Err("FITS 导出: 图像尺寸无效".to_string());
++    }
++    let mut files: Vec<std::fs::File> = Vec::new();
++    for p in &paths {
++        files.push(std::fs::File::open(p).map_err(|e| e.to_string())?);
++    }
++    use std::io::{Read, Seek, SeekFrom};
++    let mut file = std::io::BufWriter::new(
++        std::fs::File::create(path).map_err(|e| e.to_string())?,
++    );
++    file.write_all(&fits_header(w, h)).map_err(|e| e.to_string())?;
++    let mut buf = vec![0u8; (w * 2) as usize];
++    let mut row = vec![0u8; (w * 2) as usize];
++    let mut written: u64 = 0;
++    for c in 0..3 {
++        for y in (0..h).rev() {
++            files[c]
++                .seek(SeekFrom::Start((y as u64) * (w as u64) * 2))
++                .map_err(|e| e.to_string())?;
++            files[c].read_exact(&mut buf).map_err(|e| e.to_string())?;
++            for x in 0..w as usize {
++                let v = u16::from_le_bytes([buf[x * 2], buf[x * 2 + 1]]);
++                let s = (v as i32 - 32768) as i16;
++                let be = s.to_be_bytes();
++                row[x * 2] = be[0];
++                row[x * 2 + 1] = be[1];
++            }
++            file.write_all(&row).map_err(|e| e.to_string())?;
++            written += row.len() as u64;
++        }
++    }
++    let pad = (2880 - (written % 2880)) % 2880;
++    if pad > 0 {
++        file.write_all(&vec![0u8; pad as usize]).map_err(|e| e.to_string())?;
++    }
++    file.flush().map_err(|e| e.to_string())?;
++    Ok(())
++}
++
++#[cfg(test)]
++mod fits_tests {
++    use super::*;
++
++    #[test]
++    fn header_is_block_aligned_and_has_required_cards() {
++        let h = fits_header(6000, 4000);
++        assert_eq!(h.len() % 2880, 0);
++        let text = String::from_utf8(h.clone()).unwrap();
++        assert!(text.starts_with("SIMPLE  =                    T"));
++        assert!(text.contains("BITPIX  =                   16"));
++        assert!(text.contains("NAXIS1  =                 6000"));
++        assert!(text.contains("NAXIS3  =                    3"));
++        assert!(text.contains("END"));
++        for i in 0..(h.len() / 80) {
++            assert_eq!(h[i * 80..(i + 1) * 80].len(), 80);
++        }
++    }
++
++    #[test]
++    fn writes_bottom_up_big_endian_with_bzero() {
++        let dir = std::env::temp_dir();
++        let tag = format!("sf_fits_test_{}", std::process::id());
++        let (w, h) = (3i32, 2i32);
++        let mut ps = Vec::new();
++        for c in 0..3u16 {
++            let p = dir.join(format!("{}_{}.u16", tag, c));
++            // 行0: 0,1,2 ; 行1: 65535,32768,100 (各通道叠加 c)
++            let vals: [u16; 6] = [c, 1 + c, 2 + c, 65535 - c, 32768, 100 + c];
++            let mut bytes = Vec::new();
++            for v in vals {
++                bytes.extend_from_slice(&v.to_le_bytes());
++            }
++            std::fs::write(&p, bytes).unwrap();
++            ps.push(p);
++        }
++        let out = dir.join(format!("{}.fits", tag));
++        write_fits16_files([ps[0].clone(), ps[1].clone(), ps[2].clone()], w, h, &out).unwrap();
++        let data = std::fs::read(&out).unwrap();
++        assert_eq!(data.len() % 2880, 0);
++        let hdr = fits_header(w, h).len();
++        // R 平面首个像素 = 原图最后一行第 0 列 (65535) -> 65535-32768 = 32767
++        assert_eq!(&data[hdr..hdr + 2], &32767i16.to_be_bytes());
++        // 第 3 个像素 (最后一行第 2 列, 100) -> 100-32768
++        assert_eq!(&data[hdr + 4..hdr + 6], &((100i32 - 32768) as i16).to_be_bytes());
++        for p in ps {
++            let _ = std::fs::remove_file(p);
++        }
++        let _ = std::fs::remove_file(out);
++    }
++}
+diff -ruN -x '*.patch' orig/starfield-v34-source/rust/tests/synthetic.rs src/starfield-v36-source/rust/tests/synthetic.rs
+--- orig/starfield-v34-source/rust/tests/synthetic.rs	1970-01-01 00:00:00.000000000 +0000
++++ src/starfield-v36-source/rust/tests/synthetic.rs	2026-11-28 00:46:27.525231412 +0000
+@@ -0,0 +1,284 @@
++//! 合成星场确定性测试 (阶段 0 地基)。
++//!
++//! 不依赖任何外部数据: 固定种子的伪随机数生成器造出"已知答案"的星场,
++//! 检验 检测器 / 对齐器 / 帧质量 三个核心环节。随提交在主机上自动跑 (见
++//! .github/workflows/ci.yml)。
++//!
++//! 注意: 这些测试写于无法编译运行的环境, 第一次在构建机上跑若有红灯,
++//! 先判断是"测试口径写错"还是"引擎真有问题" —— 失败信息里带了实测数字。
++//! 坐标约定 (读 detector.rs 得到): 像素 i 的中心在 i+0.5 (边缘坐标系),
++//! 检测质心按此约定输出; Transform::map 是 ref 坐标 -> target 坐标。
++
++use sfengine::aligner::{accept_transform, align_refined};
++use sfengine::detector::{detect, Star, DEFAULT_THRESHOLD_COEFF};
++use sfengine::quality::{measure, measure_fwhm, plan, QOptions, QG_X, QG_Y};
++
++// ---------------- 确定性伪随机 (xorshift64*) ----------------
++struct Rng(u64);
++
++impl Rng {
++    fn new(seed: u64) -> Rng {
++        Rng(seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) | 1)
++    }
++    fn next_u64(&mut self) -> u64 {
++        let mut x = self.0;
++        x ^= x >> 12;
++        x ^= x << 25;
++        x ^= x >> 27;
++        self.0 = x;
++        x.wrapping_mul(0x2545F4914F6CDD1D)
++    }
++    fn uniform(&mut self) -> f64 {
++        ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
++    }
++    fn range(&mut self, a: f64, b: f64) -> f64 {
++        a + (b - a) * self.uniform()
++    }
++    fn gauss(&mut self) -> f64 {
++        let u1 = self.uniform().max(1e-12);
++        let u2 = self.uniform();
++        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
++    }
++}
++
++/// (cx, cy, 峰值幅度), 互相至少 min_sep 像素。
++fn random_stars(
++    rng: &mut Rng,
++    n: usize,
++    w: i32,
++    h: i32,
++    margin: f64,
++    amp: (f64, f64),
++    min_sep: f64,
++) -> Vec<(f64, f64, f64)> {
++    let mut out: Vec<(f64, f64, f64)> = Vec::new();
++    let mut guard = 0;
++    while out.len() < n && guard < n * 400 {
++        guard += 1;
++        let x = rng.range(margin, w as f64 - margin);
++        let y = rng.range(margin, h as f64 - margin);
++        if out.iter().any(|s| (s.0 - x).hypot(s.1 - y) < min_sep) {
++            continue;
++        }
++        out.push((x, y, rng.range(amp.0, amp.1)));
++    }
++    out
++}
++
++fn render(
++    w: i32,
++    h: i32,
++    stars: &[(f64, f64, f64)],
++    sigma: f64,
++    bg: f32,
++    noise: f64,
++    rng: &mut Rng,
++) -> Vec<f32> {
++    let mut g = vec![0f32; (w * h) as usize];
++    for v in g.iter_mut() {
++        *v = bg + (noise * rng.gauss()) as f32;
++    }
++    let r = (sigma * 5.0).ceil() as i32;
++    for &(cx, cy, amp) in stars {
++        let x0 = ((cx - r as f64).floor() as i32).max(0);
++        let x1 = ((cx + r as f64).ceil() as i32).min(w - 1);
++        let y0 = ((cy - r as f64).floor() as i32).max(0);
++        let y1 = ((cy + r as f64).ceil() as i32).min(h - 1);
++        for y in y0..=y1 {
++            for x in x0..=x1 {
++                let dx = (x as f64 + 0.5) - cx;
++                let dy = (y as f64 + 0.5) - cy;
++                g[(y * w + x) as usize] +=
++                    (amp * (-(dx * dx + dy * dy) / (2.0 * sigma * sigma)).exp()) as f32;
++            }
++        }
++    }
++    for v in g.iter_mut() {
++        *v = v.clamp(0.0, 255.0);
++    }
++    g
++}
++
++fn to_star(x: f64, y: f64, amp: f64) -> Star {
++    Star { x: x as f32, y: y as f32, value: (amp * 100.0) as f32, peak: amp as f32, area: 12 }
++}
++
++fn percentile(v: &mut Vec<f64>, p: f64) -> f64 {
++    v.sort_by(|a, b| a.total_cmp(b));
++    let k = (((v.len() - 1) as f64) * p).round() as usize;
++    v[k]
++}
++
++// ---------------- 1. 检测器: 召回率与位置精度 ----------------
++#[test]
++fn detector_finds_injected_stars_with_subpixel_accuracy() {
++    let (w, h) = (640, 480);
++    let mut rng = Rng::new(7);
++    let stars = random_stars(&mut rng, 60, w, h, 24.0, (90.0, 220.0), 18.0);
++    let img = render(w, h, &stars, 1.5, 40.0, 1.5, &mut rng);
++    let det = detect(&img, w, h, DEFAULT_THRESHOLD_COEFF);
++
++    let bright: Vec<&(f64, f64, f64)> = stars.iter().filter(|s| s.2 >= 120.0).collect();
++    assert!(bright.len() >= 20, "测试自身: 亮星样本太少 {}", bright.len());
++    let mut errs: Vec<f64> = Vec::new();
++    let mut hit = 0usize;
++    for s in &bright {
++        let best = det
++            .stars
++            .iter()
++            .map(|d| ((d.x as f64) - s.0).hypot((d.y as f64) - s.1))
++            .fold(f64::MAX, f64::min);
++        if best <= 2.0 {
++            hit += 1;
++            errs.push(best);
++        }
++    }
++    let recall = hit as f64 / bright.len() as f64;
++    assert!(
++        recall >= 0.9,
++        "亮星召回率 {:.2} ({}/{}), 检测到 {} 颗, level={}",
++        recall,
++        hit,
++        bright.len(),
++        det.stars.len(),
++        det.level
++    );
++    let med = percentile(&mut errs, 0.5);
++    assert!(med < 0.5, "位置误差中位数 {:.3}px 过大", med);
++    assert!(
++        det.stars.len() <= stars.len() * 2,
++        "疑似大量噪声误检: 检测 {} 颗 / 注入 {} 颗",
++        det.stars.len(),
++        stars.len()
++    );
++}
++
++// ---------------- 2. 对齐器: 恢复已知的旋转+缩放+平移 ----------------
++fn true_map(x: f64, y: f64, w: f64, h: f64) -> (f64, f64) {
++    let (cx, cy) = (w / 2.0, h / 2.0);
++    let (th, s) = (0.0035f64, 1.0002f64);
++    let (tx, ty) = (23.4f64, -17.9f64);
++    let (dx, dy) = (x - cx, y - cy);
++    (
++        s * (th.cos() * dx - th.sin() * dy) + cx + tx,
++        s * (th.sin() * dx + th.cos() * dy) + cy + ty,
++    )
++}
++
++#[test]
++fn aligner_recovers_known_rotation_scale_translation() {
++    let (w, h) = (6000, 4000);
++    let mut rng = Rng::new(11);
++    let mut base = random_stars(&mut rng, 160, w, h, 0.0, (20.0, 255.0), 30.0);
++    base.sort_by(|a, b| b.2.total_cmp(&a.2));
++    let refs: Vec<Star> = base.iter().map(|s| to_star(s.0, s.1, s.2)).collect();
++
++    // 目标帧: 真变换 + 0.08px 抖动, 漏检 8%, 加 6 颗伪星, 出界的丢掉
++    let mut tg: Vec<(f64, f64, f64)> = Vec::new();
++    for s in &base {
++        if rng.uniform() < 0.08 {
++            continue;
++        }
++        let (tx, ty) = true_map(s.0, s.1, w as f64, h as f64);
++        let (jx, jy) = (tx + 0.08 * rng.gauss(), ty + 0.08 * rng.gauss());
++        if jx < 0.0 || jy < 0.0 || jx >= w as f64 || jy >= h as f64 {
++            continue;
++        }
++        tg.push((jx, jy, s.2));
++    }
++    for _ in 0..6 {
++        tg.push((rng.range(0.0, w as f64), rng.range(0.0, h as f64), rng.range(15.0, 25.0)));
++    }
++    tg.sort_by(|a, b| b.2.total_cmp(&a.2));
++    let targets: Vec<Star> = tg.iter().map(|s| to_star(s.0, s.1, s.2)).collect();
++
++    let tf = align_refined(&refs, &targets, w, h, false).expect("对齐失败: 返回 None");
++    assert!(
++        accept_transform(&tf, refs.len(), targets.len()),
++        "验收门拒绝了正确变换: pairs={} med_resid={:.3} val_med={:.3} val_frac2={:.3}",
++        tf.pair_count,
++        tf.median_residual,
++        tf.val_median,
++        tf.val_frac2
++    );
++    let mut errs: Vec<f64> = Vec::new();
++    for s in &base {
++        let (ex, ey) = true_map(s.0, s.1, w as f64, h as f64);
++        if ex < 0.0 || ey < 0.0 || ex >= w as f64 || ey >= h as f64 {
++            continue;
++        }
++        let (mx, my) = tf.map(s.0, s.1);
++        errs.push((mx - ex).hypot(my - ey));
++    }
++    assert!(errs.len() > 100, "测试自身: 可评估星太少 {}", errs.len());
++    let med = percentile(&mut errs.clone(), 0.5);
++    let p90 = percentile(&mut errs, 0.9);
++    assert!(med < 0.3, "对齐残差中位数 {:.3}px (要求 < 0.3)", med);
++    assert!(p90 < 1.0, "对齐残差 P90 {:.3}px (要求 < 1.0)", p90);
++}
++
++// ---------------- 3. 对齐器: 无关星表不得被接受 ----------------
++#[test]
++fn aligner_rejects_unrelated_star_fields() {
++    let (w, h) = (6000, 4000);
++    let mut rng = Rng::new(23);
++    let mut a = random_stars(&mut rng, 150, w, h, 0.0, (20.0, 255.0), 30.0);
++    let mut b = random_stars(&mut rng, 150, w, h, 0.0, (20.0, 255.0), 30.0);
++    a.sort_by(|x, y| y.2.total_cmp(&x.2));
++    b.sort_by(|x, y| y.2.total_cmp(&x.2));
++    let ra: Vec<Star> = a.iter().map(|s| to_star(s.0, s.1, s.2)).collect();
++    let rb: Vec<Star> = b.iter().map(|s| to_star(s.0, s.1, s.2)).collect();
++    if let Some(tf) = align_refined(&ra, &rb, w, h, false) {
++        assert!(
++            !accept_transform(&tf, ra.len(), rb.len()),
++            "两组无关星表竟被接受: pairs={} med_resid={:.3}",
++            tf.pair_count,
++            tf.median_residual
++        );
++    }
++}
++
++// ---------------- 4. 帧质量: 宽度估计随模糊单调, 且比值不被压缩过头 ----------------
++#[test]
++fn fwhm_estimate_tracks_blur_without_over_compression() {
++    let (w, h) = (640, 480);
++    let mut rng = Rng::new(31);
++    let stars = random_stars(&mut rng, 45, w, h, 24.0, (100.0, 200.0), 24.0);
++    let mut fw = Vec::new();
++    for &sigma in &[1.5f64, 2.2, 3.0] {
++        let img = render(w, h, &stars, sigma, 40.0, 1.5, &mut rng);
++        let det = detect(&img, w, h, DEFAULT_THRESHOLD_COEFF);
++        let f = measure_fwhm(&img, w, h, &det.stars);
++        assert!(f > 0.0, "σ={} 时无法估计宽度 (检测 {} 颗)", sigma, det.stars.len());
++        fw.push(f as f64);
++    }
++    assert!(fw[0] < fw[1] && fw[1] < fw[2], "宽度估计不单调: {:?}", fw);
++    // 真实宽度比 2.0 (σ 1.5 -> 3.0); 估计器压缩后仍应 > 1.6, 否则剔帧阈值形同虚设
++    assert!(fw[2] / fw[0] > 1.6, "σ 加倍时宽度比仅 {:.2}: {:?}", fw[2] / fw[0], fw);
++}
++
++// ---------------- 5. 帧质量: 端到端识别云遮帧与糊帧 ----------------
++#[test]
++fn quality_plan_rejects_cloudy_and_blurry_frames_end_to_end() {
++    let (w, h) = (640, 480);
++    let mut rng = Rng::new(41);
++    let stars = random_stars(&mut rng, 60, w, h, 24.0, (100.0, 220.0), 18.0);
++    let n = 9usize;
++    let mut quals = Vec::new();
++    for i in 0..n {
++        let img = match i {
++            // 云遮: 只剩约 15% 的星
++            3 => render(w, h, &stars[..9], 1.5, 48.0, 1.5, &mut rng),
++            // 失焦/抖动: 星点宽度加倍
++            6 => render(w, h, &stars, 3.3, 40.0, 1.5, &mut rng),
++            _ => render(w, h, &stars, 1.5, 40.0, 1.5, &mut rng),
++        };
++        let det = detect(&img, w, h, DEFAULT_THRESHOLD_COEFF);
++        quals.push(measure(&img, w, h, Vec::new(), &det.stars, det.sigma_robust));
++    }
++    let sky = vec![true; (QG_X * QG_Y) as usize];
++    let o = QOptions { reject: true, weight: false, normalize: false };
++    let p = plan(&quals, &sky, &o, 1.0, &|i| format!("第{}张", i + 1));
++    let ids: Vec<i32> = p.rejected.iter().map(|x| x.0).collect();
++    assert_eq!(ids, vec![3, 6], "剔帧结果不符; 报告:\n{}", p.note);
++}
+diff -ruN -x '*.patch' orig/starfield-v34-source/scripts/baseline.sh src/starfield-v36-source/scripts/baseline.sh
+--- orig/starfield-v34-source/scripts/baseline.sh	1970-01-01 00:00:00.000000000 +0000
++++ src/starfield-v36-source/scripts/baseline.sh	2026-11-28 00:46:06.401092899 +0000
+@@ -0,0 +1,57 @@
++#!/usr/bin/env bash
++# 输出基线冻结 / 比对。重构每一步之后都跑一次 check, 必须逐字节一致。
++#
++#   scripts/baseline.sh record <spec文件> <基线名>   记录当前输出的 md5
++#   scripts/baseline.sh check  <spec文件> <基线名>   与已记录的基线比对 (不一致退出码 1)
++#
++# <spec文件> 是与 App/JNI 同一格式的任务规格 (job=stack, 帧路径, 选项...),
++# 通过 `sfcli run <spec> <result>` 无界面执行, 取结果里 argb_file 的 md5。
++# 提示: 建议在 spec 里固定线程相关选项, 使基线可复现。
++set -Eeuo pipefail
++
++MODE="${1:?用法: baseline.sh record|check <spec> <name>}"
++SPEC="${2:?缺 spec 文件}"
++NAME="${3:?缺基线名}"
++ROOT="$(cd "$(dirname "$0")/.." && pwd)"
++BASE_DIR="$ROOT/baselines"
++SFCLI="${SFCLI:-$ROOT/rust/target/release/sfcli}"
++mkdir -p "$BASE_DIR"
++
++if [[ ! -x "$SFCLI" ]]; then
++  (cd "$ROOT/rust" && cargo build --release --bin sfcli)
++fi
++
++md5_of() {
++  if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | cut -d' ' -f1; else md5 -q "$1"; fi
++}
++
++RES="$(mktemp)"
++trap 'rm -f "$RES"' EXIT
++"$SFCLI" run "$SPEC" "$RES"
++if ! grep -q '^ok=1' "$RES"; then
++  echo "任务失败, 结果文件:" >&2
++  cat "$RES" >&2
++  exit 1
++fi
++ARGB="$(grep '^argb_file=' "$RES" | head -1 | cut -d= -f2-)"
++[[ -n "$ARGB" && -f "$ARGB" ]] || { echo "结果里没有可用的 argb_file" >&2; exit 1; }
++SUM="$(md5_of "$ARGB")"
++FILE="$BASE_DIR/$NAME.md5"
++
++case "$MODE" in
++  record)
++    echo "$SUM" > "$FILE"
++    echo "已记录基线 $NAME = $SUM"
++    ;;
++  check)
++    [[ -f "$FILE" ]] || { echo "没有基线 $NAME, 先 record" >&2; exit 2; }
++    OLD="$(cat "$FILE")"
++    if [[ "$OLD" == "$SUM" ]]; then
++      echo "OK  基线 $NAME 一致 ($SUM)"
++    else
++      echo "FAIL 基线 $NAME 不一致: 基线 $OLD, 当前 $SUM" >&2
++      exit 1
++    fi
++    ;;
++  *) echo "未知模式 $MODE" >&2; exit 2 ;;
++esac

@@ -1,0 +1,313 @@
+{
+  "schema_version": 1,
+  "policy": "Do not redistribute downloaded source images in the StarStack source ZIP. Record source, license, checksum, capture metadata and exact processing settings alongside each local test run.",
+  "datasets": [
+    {
+      "id": "astropix-cr2-deepsky",
+      "category": "deep_sky_raw_calibration",
+      "source": "https://www.astropix.com/html/processing/practice_files.html",
+      "targets": [
+        "M31",
+        "M42",
+        "M45",
+        "M46-M47",
+        "M13"
+      ],
+      "formats": [
+        "CR2"
+      ],
+      "contents": "RAW light frames; separate dark and bias archives; reference processed results on source page.",
+      "known_capture": "Canon EOS 700D/T5i, AT65Q f/6.5 420mm, ISO 800; lights 8-minute for M31/M42/M45.",
+      "license_note": "Author permits practice and posting results with a link/credit. Verify current terms before redistribution.",
+      "test_use": "RAW decode, star detection, registration, calibration where matching dark/bias data exists, integration and output comparison."
+    },
+    {
+      "id": "sr-astrophysics-cr2-fits",
+      "category": "deep_sky_raw_calibration",
+      "source": "https://amor.cms.hu-berlin.de/~rodrigus/datasets.html",
+      "targets": [
+        "Orion Nebula",
+        "Whirlpool Galaxy",
+        "Leo Triplett",
+        "Pleiades",
+        "Rosette Nebula",
+        "Horsehead Nebula",
+        "Jellyfish Nebula",
+        "Heart Nebula",
+        "Andromeda Galaxy"
+      ],
+      "formats": [
+        "CR2",
+        "JPG",
+        "FIT"
+      ],
+      "contents": "Original light, dark, flat and bias frames are listed for several targets, plus processed FITS files; exact per-target formats vary.",
+      "license_note": "Page is copyrighted; use for private benchmarking only unless permission/license is confirmed. Do not redistribute.",
+      "test_use": "Camera RAW path, calibration-frame matching, processed-FITS reference comparison, mixed target coverage."
+    },
+    {
+      "id": "siril-nightscape-raw-calibration",
+      "category": "nightscape_raw_calibration",
+      "source": "https://discuss.pixls.us/t/processing-a-nightscape-in-siril-a-tutorial/10996",
+      "download": "https://drive.google.com/drive/folders/1sBvwkm948kJNjinGirDVNc0QLAiA4fTP?usp=drive_open",
+      "targets": [
+        "Milky Way nightscape"
+      ],
+      "formats": [
+        "camera RAW (exact camera format should be confirmed after download)"
+      ],
+      "contents": "10 light frames, 15 dark frames, 15 flat frames and 20 bias/offset frames; Siril scripts and example FIT/TIFF output are included according to the tutorial.",
+      "license_note": "The forum post shares the files for tutorial use but does not state a blanket redistribution license; use for private evaluation and retain source attribution unless permission is confirmed.",
+      "test_use": "Primary real nightscape calibration dataset for sky registration, foreground preservation, dark/flat/bias handling and RAW input."
+    },
+    {
+      "id": "nocturne-seestar-fits",
+      "category": "deep_sky_fits_subframes",
+      "source": "https://nocturneastro.com/sample-data.html",
+      "targets": [
+        "8 Seestar targets including M8 and IC 1805"
+      ],
+      "formats": [
+        "FITS"
+      ],
+      "contents": "Individual subframes and already-integrated masters; 6h27m total across the published sample set.",
+      "license_note": "CC BY 4.0; attribution to nocturneastro.com required.",
+      "test_use": "FITS reading, frame grading, registration and integration; master files provide a reference endpoint.",
+      "source_status": "page_and_license_verified_2026-12-19",
+      "source_evidence": {
+        "page_updated": "2026-10-04",
+        "published_total_integration": "6h 27m",
+        "targets_count": 8,
+        "format": "FITS",
+        "camera_family": "ZWO Seestar S30 Pro (specified on IC 1805; other targets list dimensions/exposure on page)",
+        "license": "CC BY 4.0",
+        "attribution": "Nocturne (nocturneastro.com)",
+        "usage": "Subframes can be used to test stacking and frame grading; stacked masters are reference endpoints.",
+        "source_page_evidence": "https://nocturneastro.com/sample-data.html"
+      },
+      "source_items": [
+        {
+          "target": "IC 1805",
+          "stacked_frames": 331,
+          "source_subframes": 420,
+          "exposure_seconds": 10,
+          "integration": "55 min",
+          "master_dimensions": "4320x7680",
+          "master_drizzle": "2x",
+          "subframes_url": "https://drive.google.com/drive/folders/1ez_cU9fXscv6w01hFFs_wqIEKxkonhJr?usp=drive_link",
+          "note": "Published master uses 331 frames while the subframe folder contains 420."
+        },
+        {
+          "target": "M 16 / M 17 field",
+          "stacked_frames": 92,
+          "source_subframes": 92,
+          "exposure_seconds": 20,
+          "integration": "31 min",
+          "master_dimensions": "1704x3640",
+          "subframes_url": "https://drive.google.com/drive/folders/1q_idG0_7X4qjTFAZDokZmll6r0isUzw9?usp=sharing"
+        },
+        {
+          "target": "M 31",
+          "stacked_frames": 302,
+          "source_subframes": 302,
+          "exposure_seconds": 10,
+          "integration": "50 min",
+          "master_dimensions": "8548x4618",
+          "subframes_url": "https://drive.google.com/drive/folders/1gsMoVSp5snlOxkBLIevrzdiND8rskUBN?usp=sharing",
+          "note": "Published master is a multi-panel mosaic; use individual subframes for registration/integration tests."
+        },
+        {
+          "target": "M 45",
+          "stacked_frames": 300,
+          "source_subframes": 300,
+          "exposure_seconds": 10,
+          "integration": "50 min",
+          "master_dimensions": "2160x3840",
+          "subframes_url": "https://drive.google.com/drive/folders/1XKZTa1qCEyi7cNIYfdjayb0ZpDBe-fbr?usp=sharing"
+        },
+        {
+          "target": "M 8",
+          "stacked_frames": 460,
+          "source_subframes": 460,
+          "exposure_seconds": 10,
+          "integration": "1h 17m",
+          "master_dimensions": "2180x3683",
+          "subframes_url": "https://drive.google.com/file/d/1WALb5OuqxNTyxAV4EFJf48iBpkW3yk5S/view?usp=sharing"
+        },
+        {
+          "target": "NGC 281",
+          "stacked_frames": 91,
+          "source_subframes": 91,
+          "exposure_seconds": 20,
+          "integration": "30 min",
+          "master_dimensions": "2160x3840",
+          "subframes_url": "https://drive.google.com/drive/folders/1ZFW-9ap2dlg9PHSSirUlvRybLN5NXmtc?usp=sharing"
+        },
+        {
+          "target": "NGC 7000",
+          "stacked_frames": 163,
+          "source_subframes": 163,
+          "exposure_seconds": 20,
+          "integration": "54 min",
+          "master_dimensions": "2160x3840",
+          "subframes_url": "https://drive.google.com/drive/folders/1-CGv6HUMB6NIEM5spsL9y23ZRpSvQWkh?usp=sharing"
+        },
+        {
+          "target": "Sh2-108 / Sadr region",
+          "stacked_frames": 238,
+          "source_subframes": 253,
+          "exposure_seconds": 10,
+          "integration": "40 min",
+          "master_dimensions": "2160x3840",
+          "subframes_url": "https://drive.google.com/drive/folders/1IJgHw-gu3fe5IqJ2KbEr1QQz_lH3L6-J?usp=drive_link",
+          "note": "Published master uses 238 frames while the subframe folder lists 253."
+        }
+      ],
+      "limitations": [
+        "Public page provides subframe folders and master endpoints, but the files were not downloaded in this R27 environment.",
+        "Folder frame counts and master integration counts differ for IC 1805 and Sh2-108; retain all source frames and independently record actual file inventory.",
+        "These are Seestar FITS datasets, not DSLR Bayer RAW; they do not validate CR2/CR3/DNG decoding."
+      ]
+    },
+    {
+      "id": "originstack-sample-sessions",
+      "category": "deep_sky_and_widefield_fits",
+      "source": "https://originstack.site/sample-sessions.html",
+      "targets": [
+        "M51",
+        "M24 Sagittarius Star Cloud",
+        "Comet C/2025 R2 SWAN and additional sessions"
+      ],
+      "formats": [
+        "FITS"
+      ],
+      "contents": "Real subframes with associated flats/darks/bias for many sessions; page gives reference outputs and checksums for selected archives.",
+      "license_note": "Confirm the linked archive's license and attribution conditions before redistribution.",
+      "test_use": "FITS subframe workflow, wide-field registration, calibration, reference-output comparison."
+    },
+    {
+      "id": "startrail-streak-tiles",
+      "category": "streak_detection_only",
+      "source": "https://startrailstacker.com/credits/",
+      "targets": [
+        "Hand-labelled streak tiles"
+      ],
+      "formats": [
+        "image tiles"
+      ],
+      "contents": "512px tiles with hand-labelled streaks, plus credited public example images.",
+      "license_note": "Training set release is listed as MIT; individual example photos have separate licenses and must retain their own attribution.",
+      "test_use": "Line/streak detector precision and recall only; not a full multi-frame meteor-stack dataset."
+    },
+    {
+      "id": "raw-pixls-camera-samples",
+      "category": "raw_decoder_compatibility",
+      "source": "https://raw.pixls.us/",
+      "targets": [
+        "Multiple camera models"
+      ],
+      "formats": [
+        "CR2",
+        "CR3",
+        "NEF",
+        "RAF",
+        "ORF",
+        "RW2",
+        "PEF",
+        "DNG"
+      ],
+      "contents": "Camera RAW compatibility samples; not all samples are astrophotography exposures.",
+      "license_note": "CC0 1.0 as listed by Star Trail Stacker credits for its contributed camera RAW sample corpus; confirm the exact downloaded sample's metadata.",
+      "test_use": "RAW parser compatibility and metadata edge cases, not astrophotographic image-quality scoring."
+    },
+    {
+      "id": "siril-official-practical-cases",
+      "category": "deep_sky_reference_workflows",
+      "source": "https://siril.us/practicalcases/",
+      "targets": [
+        "NGC2359",
+        "M27",
+        "NGC3572",
+        "Didymos",
+        "OU4",
+        "Comet C/2023 E3 ZTF"
+      ],
+      "formats": [
+        "FITS",
+        "camera RAW (target dependent)"
+      ],
+      "contents": "Official Siril practical-case archives: NGC2359 8.7GB, M27 1.8GB, NGC3572 7.8GB, Didymos 4.4GB, OU4 4.2GB, comet 2.9GB.",
+      "license_note": "The page identifies contributors and describes the datasets, but a blanket redistribution license was not established. Use for local evaluation only unless rights are separately confirmed; never bundle the archive.",
+      "test_use": "Deep-sky sequence and reference workflow comparison; prioritize M27 for DSLR RAW/FITS path and Didymos for moving-object handling.",
+      "source_status": "page_verified_2026-12-19",
+      "priority_pick": {
+        "target": "M27",
+        "archive_size": "1.8 GB",
+        "capture": "Canon 60D DSLR + Astronomik CLS, 250 mm aperture, 1000 mm focal length",
+        "reason": "Most direct DSLR RAW workflow in the official practical-case list; choose this before multi-GB mono-camera sets."
+      }
+    },
+    {
+      "id": "imo-video-meteor-database",
+      "category": "meteor_frame_sequence_reference",
+      "source": "https://www.imonet.org/",
+      "targets": [
+        "Video meteor events from the IMO Video Meteor Network"
+      ],
+      "formats": [
+        "per-frame position/brightness records",
+        "sum images",
+        "short animations"
+      ],
+      "contents": "The public database describes per-frame meteor positions and brightness, a sum image and short animation; the full internal archive exceeds 1TB.",
+      "license_note": "The network states data are available without restriction for meteor-shower research with proper citation; verify exact item access and terms.",
+      "test_use": "Meteor event timing and trajectory reference; not a substitute for wide-field DSLR RAW bursts.",
+      "limitations": [
+        "The public description exposes event measurements/sum images/animations, not a compact, labeled DSLR RAW burst sequence suitable for end-to-end meteor stacking benchmark."
+      ]
+    },
+    {
+      "id": "starfans-current-reference",
+      "category": "desktop_software_reference",
+      "source": "https://starfans.cn/",
+      "targets": [
+        "Wide-field nightscape",
+        "deep sky",
+        "star trails",
+        "stacked timelapse",
+        "meteor stacking"
+      ],
+      "formats": [
+        "RAW",
+        "FIT",
+        "image sequences"
+      ],
+      "contents": "Official site lists StarFans 1.1.7 and describes wide-field/deep-sky stacking, sky/ground masks, star trails, stacked timelapse, meteor extraction/stacking, narrowband composition and post-processing.",
+      "license_note": "Software is free to download; source page says its star alignment references Siril and mentions third-party tools. It says open-source release is planned, not that the complete source is currently available.",
+      "test_use": "Functional benchmark checklist and manual desktop output comparison; record exact app version and settings."
+    },
+    {
+      "id": "eso-public-archive-fits",
+      "category": "scientific_fits_compatibility",
+      "source": "https://www.eso.org/public/science/archive/",
+      "targets": [
+        "public optical/infrared observatory observations and calibration frames"
+      ],
+      "formats": [
+        "FITS"
+      ],
+      "contents": "Public raw observations and calibration data after proprietary periods, plus processed science products; programmatic access is documented by ESO.",
+      "license_note": "ESO archive data retain ESO copyright and are distributed under CC BY 4.0; preserve provenance and acknowledge ESO. Check each dataset and policy before reuse.",
+      "test_use": "FITS header/scaling/invalid-pixel and calibration-file compatibility; scientific instrument frames are not a substitute for DSLR nightscape or consumer astrophotography sequences.",
+      "source_status": "official_archive_and_license_policy_verified_2026-12-19",
+      "access_notes": "Browsing public assets does not require authentication; proprietary science files are generally released after a typical one-year period. Programmatic access methods are documented in ESO archive FAQ."
+    }
+  ],
+  "coverage_gaps": [
+    "No full-resolution, openly licensed DSLR RAW Milky Way/nightscape burst with matching ground-truth sky/foreground masks has been downloaded and audited.",
+    "No compact public DSLR meteor RAW burst with per-frame labels has been identified; IMO public event records are scientific references, not a camera-RAW sequence.",
+    "No same-camera full star-trail source sequence with permission for redistribution has been downloaded; a finished composite or isolated detector tiles are insufficient for end-to-end stacking tests.",
+    "No real source dataset has yet been processed by StarStack and a desktop reference application from identical original frames in this environment.",
+    "Nocturne provides a useful CC BY 4.0 Seestar FITS subframe corpus and master references, but it does not test Bayer RAW decoding or DSLR lens/foreground behavior."
+  ]
+}

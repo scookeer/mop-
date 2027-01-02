@@ -1,0 +1,65 @@
+{
+  "schema_version": 2,
+  "source_sequence_id": "public-dataset/target-sequence-01",
+  "source_frames": [
+    {
+      "file": "source_frames/frame_0001.fits",
+      "sha256": "REPLACE_WITH_REAL_64_CHARACTER_SHA256"
+    },
+    {
+      "file": "source_frames/frame_0002.fits",
+      "sha256": "REPLACE_WITH_REAL_64_CHARACTER_SHA256"
+    }
+  ],
+  "source_frame_sha256": [
+    "REPLACE_WITH_REAL_64_CHARACTER_SHA256",
+    "REPLACE_WITH_REAL_64_CHARACTER_SHA256"
+  ],
+  "outputs": [
+    {
+      "software": "StarStack",
+      "version": "record-exact-version",
+      "file": "outputs/starstack_linear.tif",
+      "consumed_source_frame_sha256": [
+        "REPLACE_WITH_REAL_64_CHARACTER_SHA256",
+        "REPLACE_WITH_REAL_64_CHARACTER_SHA256"
+      ],
+      "settings": {
+        "registration": "record-exact-mode",
+        "stack_method": "record-exact-method",
+        "normalization": "record-exact-setting",
+        "post_processing": "disabled-or-record-exact-setting"
+      }
+    },
+    {
+      "software": "Siril",
+      "version": "record-exact-version",
+      "file": "outputs/siril_linear.tif",
+      "consumed_source_frame_sha256": [
+        "REPLACE_WITH_REAL_64_CHARACTER_SHA256",
+        "REPLACE_WITH_REAL_64_CHARACTER_SHA256"
+      ],
+      "settings": {
+        "registration": "record-exact-mode",
+        "stack_method": "record-exact-method",
+        "normalization": "record-exact-setting",
+        "post_processing": "disabled-or-record-exact-setting"
+      }
+    },
+    {
+      "software": "StarFans",
+      "version": "record-exact-version",
+      "file": "outputs/starfans_linear.tif",
+      "consumed_source_frame_sha256": [
+        "REPLACE_WITH_REAL_64_CHARACTER_SHA256",
+        "REPLACE_WITH_REAL_64_CHARACTER_SHA256"
+      ],
+      "settings": {
+        "registration": "record-exact-mode",
+        "stack_method": "record-exact-method",
+        "normalization": "record-exact-setting",
+        "post_processing": "disabled-or-record-exact-setting"
+      }
+    }
+  ]
+}

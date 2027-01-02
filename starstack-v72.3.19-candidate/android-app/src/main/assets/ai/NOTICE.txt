@@ -1,0 +1,18 @@
+AI denoise model asset (experimental, default off)
+File: denoise_fp16.onnx
+Bytes: 2194382
+MD5: bd8939fc98fcef412b5f6ec0f492c281
+SHA256: d546969d600d6928e2096e7308180bf6fcce7ff9a21ebd6b972498faca3efff4
+IO: [1,4,512,512] fp16 -> [1,3,512,512] fp16 (40 nodes)
+
+PROVENANCE / LICENSE: NOT PROVIDED with the material.
+Author, source, training data, derivation chain and license
+terms are unknown; no redistribution basis is established.
+Copy advancement is not blocked per the local machine's
+judgment on the provenance material received there; the
+unknown fields above remain recorded as-is. Formal
+distribution follows that judgment and the completed
+provenance record (see provenance.json). The nox MIT license does not cover
+this model. ONNX Runtime is MIT (Microsoft); its AAR
+telemetry/INTERNET manifest entries are removed by the app
+manifest merger.

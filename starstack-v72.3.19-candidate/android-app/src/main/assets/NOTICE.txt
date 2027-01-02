@@ -1,0 +1,54 @@
+星野堆栈 (StarField Stacker) — 开源署名与许可证
+
+本应用的星点检测与星点对齐算法移植自 OpenSkyStacker:
+  项目: OpenSkyStacker — Multi-platform stacker for deep-sky astrophotography
+  仓库: https://github.com/BenJuan26/OpenSkyStacker
+  作者: Benjamin Schubert
+  许可证: MIT License (全文如下)
+  移植范围: libstacker 中的 StarDetector (stardetector.cpp / adjoiningpixel.cpp)
+            与 FOCAS 三角形匹配对齐 (focas.cpp / util.cpp generateAlignedImage)
+            及 ImageStacker 的平均堆栈流程 (imagestacker.cpp)
+
+本应用的"地景堆栈"工作流 (天空对齐堆栈 + 地面冻结 + 地平线羽化融合)
+在功能思路上借鉴了 Windows 软件 Sequator 的 freeze ground 合成方式,
+仅为功能借鉴: 未使用 Sequator 的任何代码、名称或素材, 实现为独立编写。
+
+相机原生 RAW 直读使用 LibRaw:
+  项目: LibRaw — library for reading RAW files from digital photo cameras
+  版本: 0.23.0-Snapshot202611 (master snapshot c000f42d)
+  仓库: https://github.com/LibRaw/LibRaw
+  许可证: CDDL-1.0 (Common Development and Distribution License 1.0);
+          LibRaw 亦可按 LGPL-2.1 使用, 本应用选择 CDDL-1.0
+  形式: 独立动态库 libsfraw.so 随包分发; LibRaw 源码以 vendored 形式
+        位于源码包 third_party/libraw (含 LICENSE.CDDL / LICENSE.LGPL
+        全文), 本应用仅经 C API 调用, 未修改 LibRaw 源码。
+  CDDL-1.0 全文: https://opensource.org/license/cddl-1-0
+
+SPCC 基础星表包 (assets/spcc/gaia_dr3_g11.spccpack) 为 Gaia DR3
+抽取子集 (G<=11, 1,247,240 星)。Credit: ESA/Gaia/DPAC。
+Gaia 数据许可证 CC BY-NC 3.0 IGO (非商业, 须署名); 商业使用须
+事先向 ESA 申请授权 (data.licences@esa.int), 商用授权尚未确认。
+全文见 assets/spcc/NOTICE-GAIA.txt。
+
+----------------------------------------------------------------
+MIT License
+
+Copyright (c) 2017-2018 Benjamin Schubert
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
