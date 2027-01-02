@@ -8,8 +8,11 @@ class DeepskyDiagTest {
         val base = StarStackParameterState()
         val deep = StackModeEntry.applyTo(StackModeEntry.DEEPSKY, base)
             .withBoolean("ai_denoise", true).withBoolean("star_shrink_nox", true)
+            .withBoolean("star_shrink_s1exceed", true)
         val eff = PhotographyWorkflowPolicy.resolve(deep)
-        assertTrue(eff.toneDeepsky); assertTrue(eff.aiDenoise); assertTrue(eff.starShrinkNox)
+        // AI/noX 开关已砍恒 false; 深空 tone 与 S1 实验档不被 aligned 清零
+        assertTrue(eff.toneDeepsky); assertFalse(eff.aiDenoise); assertFalse(eff.starShrinkNox)
+        assertTrue(eff.starShrinkS1Exceed)
     }
     @Test fun landscapeToneZeroedWithExplicitReason() {
         val spec = mapOf("mode" to "0", "tone_deepsky" to "0", "tone_deepsky_requested" to "1")

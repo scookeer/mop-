@@ -15,6 +15,9 @@ object AiVmWire {
     fun cloneOptions(src: NativeEngine.Options): NativeEngine.Options {
         val dst = NativeEngine.Options()
         for (f in NativeEngine.Options::class.java.fields) {
+            // 跳过 static/final (Compose 编译器 $stable 等合成字段 set 抛 IllegalAccess)
+            if (java.lang.reflect.Modifier.isStatic(f.modifiers) ||
+                java.lang.reflect.Modifier.isFinal(f.modifiers)) continue
             f.set(dst, f.get(src))
         }
         return dst

@@ -184,7 +184,7 @@ data class StarStackParameterState(
             "bg_extract" to false,
             // S1超峰实验档默认关: ncnn full25 内置模型二趟供给
             // starless; 无资产/失败 eff0 明示 reason。已知副作用:
-            // 密星组弱星尾 <0.9 占比约 41% (宿主同门)。
+            // 组合臂弱星尾 <0.9 占比 NGC 0.26%/SmallTree 2.37% (宿主五组)。
             "star_shrink_s1exceed" to false,
             // AI二期: 缩星(noX)/AI降噪开关与入口已砍, 引擎键恒 0
             // (NativeEngine 默认 false); 代码分支保留待二期可选包。

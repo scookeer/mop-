@@ -5,29 +5,32 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** AI双开串联接线: 两开关独立默认关、模式门控、持久化往返。
- *  mi li 材料缺失, 降噪 effective=0 no_model 由引擎明示。 */
+/** AI二期砍键后口径: star_shrink_nox/ai_denoise 开关已砍 (cut-ort),
+ *  旧存档键忽略、withBoolean 不生效、effective 恒 false; S1 实验档独立。 */
 class AiChainWireTest {
 
     @Test fun bothDefaultOffAndIndependent() {
-        assertEquals(false, StarStackParameterState.defaultOptions["ai_denoise"])
-        assertEquals(false, StarStackParameterState.defaultOptions["star_shrink_nox"])
-        val legacy = StarStackParameterState.fromPersistedValues(mapOf("mode_idx" to "1"))
+        // 砍键: 默认表无此二键, 旧存档键读回忽略
+        assertEquals(null, StarStackParameterState.defaultOptions["ai_denoise"])
+        assertEquals(null, StarStackParameterState.defaultOptions["star_shrink_nox"])
+        val legacy = StarStackParameterState.fromPersistedValues(
+            mapOf("mode_idx" to "1", "ai_denoise" to "1", "star_shrink_nox" to "1"))
         assertFalse(PhotographyWorkflowPolicy.resolve(legacy).aiDenoise)
-        val denoiseOnly = StarStackParameterState(mode = 1).withBoolean("ai_denoise", true)
-        val eff = PhotographyWorkflowPolicy.resolve(denoiseOnly)
-        assertTrue(eff.aiDenoise); assertFalse(eff.starShrinkNox)
-        val both = denoiseOnly.withBoolean("star_shrink_nox", true)
-        val eff2 = PhotographyWorkflowPolicy.resolve(both)
-        assertTrue(eff2.aiDenoise); assertTrue(eff2.starShrinkNox)
+        assertFalse(PhotographyWorkflowPolicy.resolve(legacy).starShrinkNox)
+        val tried = StarStackParameterState(mode = 1)
+            .withBoolean("ai_denoise", true).withBoolean("star_shrink_nox", true)
+        val eff = PhotographyWorkflowPolicy.resolve(tried)
+        assertFalse(eff.aiDenoise); assertFalse(eff.starShrinkNox)
     }
 
     @Test fun onStatePersists() {
+        // 旧键不持久化; S1 实验档开关持久化往返
         val on = StarStackParameterState(mode = 1)
-            .withBoolean("ai_denoise", true).withBoolean("star_shrink_nox", true)
+            .withBoolean("ai_denoise", true).withBoolean("star_shrink_s1exceed", true)
         val restored = StarStackParameterState.fromPersistedValues(on.toPersistedValues())
-        assertTrue(restored.options["ai_denoise"]!!)
-        assertTrue(PhotographyWorkflowPolicy.resolve(restored).aiDenoise)
+        assertEquals(null, restored.options["ai_denoise"])
+        assertTrue(restored.options["star_shrink_s1exceed"]!!)
+        assertTrue(PhotographyWorkflowPolicy.resolve(restored).starShrinkS1Exceed)
     }
 
     @Test fun trailsModeForcesOffButKeepsPreference() {

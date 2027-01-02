@@ -14,7 +14,7 @@ import kotlin.math.pow
  * x=(rgb/255)^(1/1.45), 输出 clip[0,1]^1.45*255, 线性 ramp 拼接。
  * 失败抛带 reason 键的 IllegalStateException, 调用方回退首趟
  * 像素不动并明示, 不静默。已知副作用: 密星组弱星尾
- * <0.9 占比约 41% (NGC/SmallTree 宿主同门), 开关说明明示。
+ * 组合臂弱星尾 <0.9 占比 NGC 0.26%/SmallTree 2.37% (宿主五组), 开关说明明示。
  */
 object NcnnStarlessProvider {
     const val PARAM_ASSET = "ncnn/full25_ncnn_fp16.param"

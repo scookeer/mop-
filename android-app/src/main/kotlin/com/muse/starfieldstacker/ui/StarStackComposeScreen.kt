@@ -1373,9 +1373,9 @@ Text("校准帧在第①步选图页的折叠槽里选（暗/偏/平各显张数
                 description = "关（默认）：成片与既往版本一致。开：多项式+RBF 提取并扣除背景梯度（光污染/月光渐变），星云与星点保留；摘要明示 requested/effective。",
                 enabled = !locked)
             ToggleRow("缩星S1超峰（实验）", "star_shrink_s1exceed", state, onBooleanOption,
-                description = "关（默认）：成片与既往版本一致。开（实验态）：内置 ncnn full25 模型（1.85MB，复用已有 ncnn 运行时）二趟分离 starless 后做峰值钳制缩星+环带流量返还，超峰中位 0DN、半高降约 6.6–8.9%（宿主同门）；已知副作用：密星组弱星尾 <0.9 占比约 41%、changed 最高约 12%，流量尾 <0.9 占 1.3–7.8%。资产缺失/推理失败/16位导出冲突时明示 effective=0 与原因并降级回首趟，像素不动；真机未验，摘要核 requested/effective/changed。",
+                description = "关（默认）：成片与既往版本一致。开（实验态）：内置 ncnn full25 模型（1.85MB，复用已有 ncnn 运行时）二趟分离 starless 后做峰值钳制缩星+环带流量返还，超峰中位 0DN（p99 ≤2.31DN）、半高降约 7.8–11.8%（组合臂宿主四组）；已知副作用：密星组弱星尾 <0.9 占比约 0.3–2.4%（非零，稀疏组 0%）、changed 密星组约 15–16%（稀疏组约 2.0–2.5%），强星流量尾 <0.9 占 0–6.3%。资产缺失/推理失败/16位导出冲突时明示 effective=0 与原因并降级回首趟，像素不动；真机未验，摘要核 requested/effective/changed。",
                 warning = if (state.options["star_shrink_s1exceed"] == true)
-                    "实验项已开：密星弱星尾约41%副作用、真机未验；失败将明示降级回首趟。" else null,
+                    "实验项已开：密星 changed 约15–16%、弱星尾约0.3–2.4%副作用、真机未验；失败将明示降级回首趟。" else null,
                 enabled = !locked)
             ToggleRow("Winsorized 离群拒绝（实验）", "reject_winsor", state, onBooleanOption,
                 description = "关（默认）：旧单遍 σ 截断，成片与既往版本一致。开：迭代 Winsorized 中心/分通道 σ 再拒绝，强离群（卫星/飞机轨迹）拒绝更干净、误拒大降，但全量验证弱星峰计数下降（M45 prom40 188→165）、耗时增加（Pass B 多读 2 趟帧），收益未定版。",

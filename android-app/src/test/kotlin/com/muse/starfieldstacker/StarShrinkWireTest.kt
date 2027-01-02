@@ -5,21 +5,24 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 缩星候选 UI 接线: 默认关、模式门控、持久化往返。翼收益未保留, 验收线未定。 */
+/** noX 缩星开关已砍 (AI二期): 旧键忽略/effective 恒 false; S1 实验档默认关持久化。 */
 class StarShrinkWireTest {
 
     @Test fun defaultsOffAndLegacyArchiveStaysOff() {
-        assertEquals(false, StarStackParameterState.defaultOptions["star_shrink_nox"])
-        val legacy = StarStackParameterState.fromPersistedValues(mapOf("mode_idx" to "1"))
-        assertFalse(legacy.options["star_shrink_nox"]!!)
+        assertEquals(null, StarStackParameterState.defaultOptions["star_shrink_nox"])
+        assertEquals(false, StarStackParameterState.defaultOptions["star_shrink_s1exceed"])
+        val legacy = StarStackParameterState.fromPersistedValues(
+            mapOf("mode_idx" to "1", "star_shrink_nox" to "1"))
+        assertEquals(null, legacy.options["star_shrink_nox"])
         assertFalse(PhotographyWorkflowPolicy.resolve(legacy).starShrinkNox)
     }
 
     @Test fun onStatePersists() {
-        val on = StarStackParameterState(mode = 1).withBoolean("star_shrink_nox", true)
+        val on = StarStackParameterState(mode = 1).withBoolean("star_shrink_s1exceed", true)
         val restored = StarStackParameterState.fromPersistedValues(on.toPersistedValues())
-        assertTrue(restored.options["star_shrink_nox"]!!)
-        assertTrue(PhotographyWorkflowPolicy.resolve(restored).starShrinkNox)
+        assertTrue(restored.options["star_shrink_s1exceed"]!!)
+        assertTrue(PhotographyWorkflowPolicy.resolve(restored).starShrinkS1Exceed)
+        assertFalse(PhotographyWorkflowPolicy.resolve(restored).starShrinkNox)
     }
 
     @Test fun trailsModeForcesOffButKeepsPreference() {
